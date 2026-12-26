@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="330" viewBox="0 0 1120 330" role="img" aria-labelledby="title desc">
+  <title id="title">初次接入的三个步骤</title>
+  <desc id="desc">从 SnowLuma 找到 WS 地址和登录账号。在向导直接粘贴令牌。经过只读验证后按需开启两种通知。</desc>
+  <style>
+    text {font-family:"DejaVu Sans", "Noto Sans CJK SC", "Droid Sans Fallback", sans-serif;fill:#203349}
+    .h {font-size:21px;font-weight:bold}
+    .p {font-size:16px;fill:#486076}
+    .n {font-size:16px;fill:#fff;font-weight:bold}
+    .k {font-family:"DejaVu Sans Mono",monospace;font-size:15px;fill:#115d51}
+    .box {fill:#fff;stroke:#d7e2e7;stroke-width:1.5}
+    .tag {fill:#e3f4ef}
+  </style>
+  <rect width="1120" height="330" rx="18" fill="#f1f6f8"/>
+  <g transform="translate(22 22)">
+    <rect width="344" height="286" rx="14" class="box"/>
+    <circle cx="37" cy="40" r="18" fill="#127564"/><text class="n" x="26" y="46">01</text>
+    <text x="68" y="48" class="h">核对 SnowLuma</text>
+    <text x="22" y="97" class="p">正向 WebSocket 地址</text>
+    <rect x="22" y="111" width="300" height="40" rx="7" class="tag"/>
+    <text x="34" y="136" class="k">wss://qq.example.invalid/ws</text>
+    <text x="22" y="187" class="p">记下登录账号，确认服务允许</text>
+    <text x="22" y="214" class="p">Bearer 请求头和事件上报。</text>
+    <text x="22" y="258" class="p">示意地址，需要替换。</text>
+  </g>
+  <g transform="translate(388 22)">
+    <rect width="344" height="286" rx="14" class="box"/>
+    <circle cx="37" cy="40" r="18" fill="#127564"/><text class="n" x="26" y="46">02</text>
+    <text x="68" y="48" class="h">运行配置向导</text>
+    <text x="22" y="97" class="p">pnpm run setup</text>
+    <rect x="22" y="111" width="300" height="40" rx="7" class="tag"/>
+    <text x="34" y="136" class="k">Token   ••••••••••••</text>
+    <text x="22" y="187" class="p">直接粘贴访问令牌。</text>
+    <text x="22" y="214" class="p">向导自动保存到 .env。</text>
+    <text x="22" y="258" class="p">文本项可输入 ? 查看说明。</text>
+  </g>
+  <g transform="translate(754 22)">
+    <rect width="344" height="286" rx="14" class="box"/>
+    <circle cx="37" cy="40" r="18" fill="#127564"/><text class="n" x="26" y="46">03</text>
+    <text x="68" y="48" class="h">先验证，再开启</text>
+    <text x="22" y="97" class="p">向导检查连接后，运行</text>
+    <rect x="22" y="111" width="300" height="40" rx="7" class="tag"/>
+    <text x="34" y="136" class="k">pnpm start</text>
+    <text x="22" y="187" class="p">HTTP 模式会打印 MCP 地址。</text>
+    <text x="22" y="214" class="p">stdio 前端由客户端启动。</text>
+    <text x="22" y="258" class="p">只在需要时开启写操作。</text>
+  </g>
+</svg>

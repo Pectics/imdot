@@ -1,0 +1,44 @@
+{
+  "name": "imdot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A platform-native IM integration layer for ChatGPT Dots",
+  "type": "module",
+  "engines": {
+    "node": "^24.15.0 || >=26.0.0"
+  },
+  "bin": {
+    "imdot": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod 755 dist/cli.js",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "pnpm run build && node --test --test-timeout=45000 test/*.test.mjs",
+    "setup": "pnpm run build && node dist/cli.js init",
+    "start": "node dist/cli.js start",
+    "status": "node dist/cli.js status",
+    "doctor": "node dist/cli.js doctor",
+    "daemon": "node dist/cli.js daemon",
+    "mcp": "node dist/cli.js mcp",
+    "smoke": "pnpm run build && node --test --test-timeout=45000 test/integration.test.mjs",
+    "verify:qq": "pnpm run build && node scripts/verify-readonly.mjs",
+    "format": "prettier --write src test scripts",
+    "format:check": "prettier --check src test scripts"
+  },
+  "dependencies": {
+    "@azure/msal-node": "7.2.4",
+    "@inquirer/prompts": "9.0.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "ipaddr.js": "2.5.0",
+    "nodemailer": "10.6.6",
+    "ws": "8.23.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "@types/ws": "8.18.2",
+    "prettier": "3.10.2",
+    "typescript": "7.0.2"
+  },
+  "packageManager": "pnpm@12.29.0"
+}

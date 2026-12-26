@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "mcp": { "transport": "stdio" },
+  "snowluma": {
+    "url": "ws://127.0.0.1:3001/",
+    "tokenEnv": "IMDOT_SNOWLUMA_TOKEN",
+    "events": false,
+    "writes": []
+  }
+}

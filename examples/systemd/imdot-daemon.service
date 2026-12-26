@@ -1,0 +1,18 @@
+[Unit]
+Description=imdot SnowLuma connection and notifications
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workspace/imdot
+Environment=PATH=%h/.nvm/versions/node/v26.15.0/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/imdot/daemon.env
+ExecStart=/usr/bin/env node dist/cli.js daemon -c imdot.json
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

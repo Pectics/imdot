@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="432" viewBox="0 0 1120 432" role="img" aria-labelledby="title desc">
+  <title id="title">imdot 进程与通知路径</title>
+  <desc id="desc">SnowLuma 与常驻进程保持 WebSocket 连接。常驻进程独立投递邮件和 HTTPS 事件，通过本地 Unix socket 与可重启的 MCP 前端通信。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path fill="#188273" d="M0 0L10 5L0 10Z"/></marker>
+    <style>
+      text {font-family: "DejaVu Sans", "Noto Sans CJK SC", "Droid Sans Fallback", sans-serif; fill: #203349}
+      .head {font-size:23px;font-weight:700}
+      .note {font-size:16px;fill:#536578}
+      .label {font-size:14px;fill:#126957;font-weight:600}
+      .link {fill:none;stroke:#188273;stroke-width:2.5;marker-end:url(#arrow)}
+      .box {fill:white;stroke:#d2dfe4;stroke-width:1.5}
+    </style>
+  </defs>
+  <rect width="1120" height="432" rx="20" fill="#f1f6f8"/>
+  <text x="35" y="43" class="head">imdot</text>
+  <text x="135" y="42" class="note">QQ 接入与通知常驻运行，MCP 前端可独立重启</text>
+  <rect x="34" y="156" width="201" height="144" rx="14" class="box"/>
+  <path d="M64 183h31q6 0 6 6v15q0 6-6 6H79l-10 8v-8h-5q-6 0-6-6v-15q0-6 6-6z" fill="#d5f2ee" stroke="#188273" stroke-width="2"/>
+  <text x="57" y="249" class="head">SnowLuma</text>
+  <text x="57" y="277" class="note">QQ 原生动作和事件</text>
+  <path class="link" d="M246 227H369" marker-start="url(#arrow)"/>
+  <text x="309" y="210" text-anchor="middle" class="label">WebSocket</text>
+  <rect x="379" y="100" width="262" height="255" rx="18" fill="#16354b"/>
+  <g fill="#78e6cc">
+    <circle cx="411" cy="137" r="6"/>
+    <path d="M405 184H615" stroke="#486676"/>
+  </g>
+  <text x="430" y="145" style="fill:white" class="head">daemon</text>
+  <text x="406" y="170" style="fill:#bee1e7" class="note">常驻进程</text>
+  <text x="406" y="217" style="fill:white" class="note">登录校验与自动重连</text>
+  <text x="406" y="250" style="fill:white" class="note">所有者指定的邮件规则</text>
+  <text x="406" y="283" style="fill:white" class="note">Agent 的事件订阅</text>
+  <text x="406" y="329" style="fill:#78e6cc" class="note">不保存聊天记录</text>
+  <path class="link" d="M641 146H684Q695 146 695 135V122Q695 111 706 111H792"/>
+  <text x="727" y="97" text-anchor="middle" class="label">Graph / SMTP</text>
+  <path class="link" d="M641 228H792"/>
+  <text x="717" y="212" text-anchor="middle" class="label">HTTPS</text>
+  <path class="link" d="M650 310H680Q691 310 691 321V333Q691 344 702 344H792" marker-start="url(#arrow)"/>
+  <text x="745" y="326" text-anchor="middle" class="label">本机 IPC</text>
+  <rect x="802" y="66" width="284" height="91" rx="13" class="box"/>
+  <rect x="802" y="182" width="284" height="91" rx="13" class="box"/>
+  <rect x="802" y="298" width="284" height="91" rx="13" fill="#e3efe8" stroke="#8dbaad" stroke-width="1.5"/>
+  <text x="824" y="104" class="head">Mandatory Email</text>
+  <text x="824" y="133" class="note">所有者邮箱 → Dot</text>
+  <text x="824" y="221" class="head">MCP Events</text>
+  <text x="824" y="250" class="note">签名回调 → 订阅客户端</text>
+  <text x="824" y="337" class="head">MCP 前端</text>
+  <text x="824" y="366" class="note">stdio / Streamable HTTP</text>
+</svg>

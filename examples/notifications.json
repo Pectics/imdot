@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "mcp": {
+    "transport": "http",
+    "port": 8787,
+    "bearerEnv": "IMDOT_MCP_TOKEN"
+  },
+  "snowluma": {
+    "url": "wss://qq.example.invalid/ws",
+    "selfId": 10001,
+    "tokenEnv": "IMDOT_SNOWLUMA_TOKEN",
+    "timeoutMs": 10000,
+    "events": true,
+    "writes": []
+  },
+  "mandatory": {
+    "rules": [
+      { "message_type": "group", "group_id": 20001, "at_self": true },
+      { "message_type": "private", "user_id": 30001, "contains": "紧急" }
+    ],
+    "email": {
+      "provider": "smtp",
+      "host": "smtp.example.invalid",
+      "port": 465,
+      "tls": "implicit",
+      "owner": "owner@example.invalid",
+      "dot": "dot@example.invalid",
+      "passwordEnv": "IMDOT_SMTP_PASSWORD",
+      "sentCopy": "provider",
+      "includeText": false
+    }
+  }
+}
