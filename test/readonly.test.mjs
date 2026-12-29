@@ -61,9 +61,11 @@ test("opt-in regression uses only WSS and a Bearer header, without disclosing cr
   assert.equal(connections, 0);
   const good = await run(url, tokenFile, client);
   assert.equal(good.code, 0, good.out);
-  assert.match(good.out, /PASS  MCP http/);
+  for (const transport of ["stdio", "http"])
+    for (const version of ["2025-11-25", "2026-07-28"])
+      assert.ok(good.out.includes("PASS  MCP " + transport + " · " + version));
   assert.equal(connections, 1);
-  assert.deepEqual(calls, ["get_login_info", "get_status", "get_status", "get_status"]);
+  assert.deepEqual(calls, ["get_login_info", ...Array(5).fill("get_status")]);
 });
 
 test("live probe rejects plain WS, checks names before auth, and refuses to follow redirects", async (t) => {

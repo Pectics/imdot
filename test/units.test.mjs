@@ -136,6 +136,21 @@ test("deterministic subscription IDs, TTL caps, strict signing secret, rotation 
   };
   assert.equal(parseSubscription({ ...request, ttlMs: null }).ttlMs, 86400000);
   assert.equal(parseSubscription({ ...request, ttlMs: 1_000_000_000 }).ttlMs, 7 * 86400000);
+  assert.equal(parseSubscription({ ...request, maxAgeMs: 0, cursor: "no-log" }).truncated, true);
+  assert.equal(parseSubscription({ ...request, maxAgeMs: 500 }).truncated, false);
+  for (const maxAgeMs of [-1, 0.1, "1"]) {
+    assert.throws(() => parseSubscription({ ...request, maxAgeMs }), { code: -32602 });
+  }
+  const cancel = { name: request.name, delivery: { url } };
+  assert.deepEqual(
+    parseSubscription(cancel, true),
+    parseSubscription({ ...cancel, delivery: { url, mode: "webhook" } }, true),
+  );
+  assert.throws(() => parseSubscription(cancel), { code: -32602 });
+  assert.throws(() => parseSubscription(request, true), { code: -32602 });
+  assert.throws(() => parseSubscription({ ...cancel, delivery: { url, mode: "poll" } }, true), {
+    code: -32602,
+  });
   const row = { id: "sub", url, secret: key(1), previous: { secret: key(2), until: 3000 } };
   assert.equal(signedHeaders(row, "evt", "{}", 2000)["webhook-signature"].split(" ").length, 2);
   assert.equal(signedHeaders(row, "evt", "{}", 3000)["webhook-signature"].split(" ").length, 1);

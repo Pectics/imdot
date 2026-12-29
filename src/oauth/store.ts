@@ -1,0 +1,306 @@
+import { createHash, randomBytes } from "node:crypto";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { Context } from "../config.js";
+import { PublicError } from "../errors.js";
+import { openPrivateDb } from "../private-db.js";
+
+const minute = 60_000;
+const day = 24 * 60 * minute;
+const accessSeconds = 3600;
+
+export const randomId = () => randomBytes(32).toString("base64url");
+const digest = (s: string) => createHash("sha256").update(s).digest("base64url");
+
+// One owner per configuration. Empty client binding denotes the original CIMD.
+// Keep only digests of bearer credentials. SQLite serializes the terminal and
+// HTTP processes, including one-time use, rotation, replay detection and revocation.
+export class Grants {
+  private readonly db: DatabaseSync;
+  private readonly binding: string;
+  private readonly issuer: string;
+  private readonly activeGrant: StatementSync;
+  private readonly pruneTimer: NodeJS.Timeout;
+
+  constructor(ctx: Context) {
+    const origin = ctx.config.mcp.publicOrigin;
+    if (!origin) throw new PublicError("请先在 setup 中选择 ChatGPT 远程接入并配置公网 HTTPS 域名。");
+    // The consent covers platform permissions. Editing owner-only email rules
+    // or the local proxy port must not silently invalidate independent subscriptions.
+    const { version, snowluma, telegram } = ctx.config;
+    this.issuer = digest(origin);
+    this.binding = digest(JSON.stringify({ origin, version, snowluma, telegram }));
+    try {
+      this.db = openPrivateDb(
+        ctx,
+        "authorization.sqlite",
+        `
+        CREATE TABLE IF NOT EXISTS pairing (
+          binding TEXT PRIMARY KEY, secret TEXT NOT NULL, expires INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS codes (
+          secret TEXT PRIMARY KEY, binding TEXT NOT NULL, challenge TEXT NOT NULL, expires INTEGER NOT NULL, offline INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS grants (
+          id TEXT PRIMARY KEY, binding TEXT NOT NULL, expires INTEGER NOT NULL,
+          access TEXT UNIQUE NOT NULL, access_expiry INTEGER NOT NULL, refresh TEXT UNIQUE NOT NULL, offline INTEGER NOT NULL, issuer TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS used (
+          secret TEXT PRIMARY KEY, grant_id TEXT NOT NULL REFERENCES grants(id) ON DELETE CASCADE
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS used_grant ON used(grant_id);
+      `,
+      );
+      // A pre-release database can lack the issuer column. Bind only rows
+      // whose configuration digest proves this origin; never infer another origin.
+      this.transaction(() => {
+        for (const table of ["codes", "grants"]) {
+          if (!this.db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name='client'").get(table))
+            this.db.exec("ALTER TABLE " + table + " ADD COLUMN client TEXT NOT NULL DEFAULT ''");
+        }
+        if (!this.db.prepare("SELECT 1 FROM pragma_table_info('grants') WHERE name='issuer'").get()) {
+          this.db.exec("ALTER TABLE grants ADD COLUMN issuer TEXT NOT NULL DEFAULT ''");
+          this.db.prepare("UPDATE grants SET issuer=? WHERE binding=?").run(this.issuer, this.binding);
+        }
+      });
+      this.activeGrant = this.db.prepare(
+        "SELECT expires FROM grants WHERE id=? AND binding=? AND expires>? AND issuer=?",
+      );
+      this.prune();
+      this.pruneTimer = setInterval(() => {
+        try {
+          this.prune();
+        } catch {
+          /* Live checks still reject expired grants. */
+        }
+      }, 60 * minute).unref();
+    } catch {
+      throw new PublicError(
+        "无法打开 OAuth 授权记录。请检查 .imdot/authorization.sqlite 的所有者、0600 权限和磁盘空间。",
+      );
+    }
+  }
+
+  private transaction<T>(run: () => T) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = run();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  private prune() {
+    for (const table of ["pairing", "codes", "grants"])
+      this.db.prepare("DELETE FROM " + table + " WHERE expires <= ?").run(Date.now());
+  }
+
+  pair() {
+    const secret = randomBytes(18).toString("base64url");
+    this.db
+      .prepare("INSERT OR REPLACE INTO pairing VALUES (?, ?, ?)")
+      .run(this.binding, digest(secret), Date.now() + 5 * minute);
+    return secret;
+  }
+
+  approve(secret: string, challenge: string, offline = false, client = "") {
+    return this.transaction(() => {
+      const consumed = this.db
+        .prepare("DELETE FROM pairing WHERE binding=? AND secret=? AND expires>?")
+        .run(this.binding, digest(secret), Date.now());
+      if (!consumed.changes) return;
+      const code = randomId();
+      this.db
+        .prepare(
+          "INSERT INTO codes (secret,binding,challenge,expires,offline,client) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run(digest(code), this.binding, challenge, Date.now() + minute, Number(offline), client);
+      return code;
+    });
+  }
+
+  exchange(code: string, verifier: string, client = "") {
+    return this.transaction(() => {
+      const now = Date.now();
+      const row = this.db
+        .prepare(
+          "DELETE FROM codes WHERE binding=? AND secret=? AND expires>? AND client=? RETURNING challenge,offline",
+        )
+        .get(this.binding, digest(code), now, client);
+      if (!row || row.challenge !== digest(verifier)) return;
+      return this.issue(
+        randomId(),
+        now + (row.offline ? 90 * day : accessSeconds * 1000),
+        Number(row.offline),
+        client,
+      );
+    });
+  }
+
+  private issue(id: string, expires: number, offline: number, client: string) {
+    const access = randomId(),
+      refresh = randomId();
+    const seconds = Math.min(accessSeconds, Math.ceil((expires - Date.now()) / 1000));
+    if (seconds < 1) return;
+    this.db
+      .prepare(
+        `INSERT INTO grants (id,binding,expires,access,access_expiry,refresh,offline,issuer,client) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET access=excluded.access, access_expiry=excluded.access_expiry, refresh=excluded.refresh,
+        expires=excluded.expires, offline=excluded.offline`,
+      )
+      .run(
+        id,
+        this.binding,
+        expires,
+        digest(access),
+        Date.now() + seconds * 1000,
+        digest(refresh),
+        offline,
+        this.issuer,
+        client,
+      );
+    return {
+      access_token: access,
+      token_type: "Bearer",
+      expires_in: seconds,
+      ...(offline ? { refresh_token: refresh } : {}),
+      scope: offline ? "imdot offline_access" : "imdot",
+    };
+  }
+
+  refresh(token: string, short = false, client = "") {
+    const hash = digest(token);
+    return this.transaction(() => {
+      const row = this.db
+        .prepare(
+          "SELECT id,expires,offline FROM grants WHERE binding=? AND refresh=? AND expires>? AND issuer=? AND client=?",
+        )
+        .get(this.binding, hash, Date.now(), this.issuer, client);
+      if (!row) {
+        // RFC 9700 §4.14. An old refresh token has resurfaced. Revoke the
+        // corresponding session, including the other party's newest tokens.
+        this.db
+          .prepare(
+            "DELETE FROM grants WHERE issuer=? AND client=? AND id IN (SELECT grant_id FROM used WHERE secret=?)",
+          )
+          .run(this.issuer, client, hash);
+        return;
+      }
+      const id = String(row.id);
+      this.db.prepare("INSERT INTO used VALUES (?, ?)").run(hash, id);
+      // An explicit refresh requesting only imdot ends offline access.
+      if (short)
+        return this.issue(id, Math.min(Number(row.expires), Date.now() + accessSeconds * 1000), 0, client);
+      return this.issue(id, Number(row.expires), Number(row.offline), client);
+    });
+  }
+
+  authenticate(header?: string): string | undefined {
+    const match = /^Bearer ([\w-]{43})$/i.exec(header ?? "");
+    if (!match) return;
+    const now = Date.now();
+    const row = this.db
+      .prepare(
+        "SELECT id FROM grants WHERE binding=? AND access=? AND access_expiry>? AND expires>? AND issuer=?",
+      )
+      .get(this.binding, digest(match[1]!), now, now, this.issuer);
+    if (row) return String(row.id);
+  }
+
+  active(id: string) {
+    return this.expiresAt(id) !== undefined;
+  }
+
+  expiresAt(id: string): number | undefined {
+    const row = this.activeGrant.get(id, this.binding, Date.now(), this.issuer);
+    return row ? Number(row.expires) : undefined;
+  }
+
+  get status() {
+    // Keep this local and aggregate. Count only rotations still attached to
+    // live grants for this exact account and permission set.
+    const now = Date.now();
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS sessions, COALESCE(SUM(offline),0) AS renewable,
+          COUNT(*) FILTER (WHERE client='') AS cimd,
+          COUNT(*) FILTER (WHERE access_expiry>?) AS activeAccess,
+          MIN(MIN(access_expiry,expires)) FILTER (WHERE access_expiry>?) AS nextAccessExpiry,
+          MIN(expires) AS firstExpiry,
+          COALESCE(SUM((SELECT COUNT(*) FROM used WHERE grant_id=grants.id)),0) AS refreshes
+        FROM grants WHERE binding=? AND issuer=? AND expires>?`,
+      )
+      .get(now, now, this.binding, this.issuer, now)!;
+    const sessions = Number(row.sessions);
+    const cimd = Number(row.cimd);
+    return {
+      sessions,
+      renewable: Number(row.renewable),
+      firstExpiry: row.firstExpiry ? new Date(Number(row.firstExpiry)).toISOString() : undefined,
+      clients: { cimd, provided: sessions - cimd },
+      activeAccess: Number(row.activeAccess),
+      nextAccessExpiry: row.nextAccessExpiry
+        ? new Date(Number(row.nextAccessExpiry)).toISOString()
+        : undefined,
+      refreshes: Number(row.refreshes),
+    };
+  }
+
+  revoke(token: string, client = "") {
+    const hash = digest(token);
+    // The issuer can still revoke a credential after the owner changes permissions.
+    this.db
+      .prepare(
+        "DELETE FROM grants WHERE issuer=? AND client=? AND (access=? OR refresh=? OR id IN (SELECT grant_id FROM used WHERE secret=?))",
+      )
+      .run(this.issuer, client, hash, hash, hash);
+  }
+
+  static revokeDirectory(ctx: Context) {
+    let db: DatabaseSync | undefined;
+    try {
+      db = openPrivateDb(ctx, "authorization.sqlite", "");
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grants'").get()) return;
+      db.exec("BEGIN IMMEDIATE; DELETE FROM pairing; DELETE FROM codes; DELETE FROM grants; COMMIT;");
+    } catch {
+      throw new PublicError("撤销 OAuth 授权失败，请检查 .imdot/authorization.sqlite 的权限和磁盘状态。");
+    } finally {
+      db?.close();
+    }
+  }
+
+  close() {
+    clearInterval(this.pruneTimer);
+    this.db.close();
+  }
+}
+
+export function ownerCommand(ctx: Context, command: "pair" | "revoke") {
+  if (command === "revoke") {
+    Grants.revokeDirectory(ctx);
+    console.log("✓ 已撤销本目录所有 OAuth 连接和待用配对码。关联的事件将停发，所有者邮件继续运行。");
+    return;
+  }
+  const grants = new Grants(ctx);
+  try {
+    console.log("仅在你刚刚从 ChatGPT 打开的 " + ctx.config.mcp.publicOrigin + " 授权页输入。");
+    for (const [name, config] of [
+      ["SnowLuma", ctx.config.snowluma],
+      ["Telegram", ctx.config.telegram],
+    ] as const) {
+      if (config)
+        console.log(
+          name +
+            (config.reads === undefined ? " · 全部只读工具" : " · 读取 " + config.reads.length + " 项") +
+            (config.events ? "、订阅" : "") +
+            (config.writes.length ? "，允许写入 " + config.writes.join("、") : "，未授权写入"),
+        );
+    }
+    console.log("一次性配对码（5 分钟内有效）  " + grants.pair());
+    console.log("请勿转发或粘贴到聊天中。重新生成会使上一个配对码失效。");
+  } finally {
+    grants.close();
+  }
+}

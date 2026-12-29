@@ -1,0 +1,134 @@
+# 让 Dot 远程连接 imdot
+
+[首页](../README.md) · [配置](setup.md) · [部署](deployment.md) · [事件](reference.md)
+
+这条路径适合能添加自定义 MCP 服务器的单一可信所有者。ChatGPT 的账号、工作区和 Dot 可用能力仍由宿主决定。先确认自己的客户端能添加自定义 MCP 服务并选择 OAuth。参见 [ChatGPT 接入流程](https://developers.openai.com/plugins/deploy/connect-chatgpt) 和 [OpenAI 认证说明](https://developers.openai.com/plugins/build/auth)。
+
+## 1　选择入口
+
+**有专用域名**　运行 `pnpm run setup`，选择「ChatGPT · 远程 OAuth」。输入公开的 HTTPS 源地址，例如 `https://dot.example.com`。保留本地端口 8787。域名要由你控制，不要填写 `/mcp`、账号、查询或片段。
+
+已有配置可在核对页选择「修改 MCP 接入方式」。手动配置时只需设置以下字段，其他平台和通知配置保留。远程 QQ 必须指定 `snowluma.selfId`。首次接入可以先只开少数读取权限。
+
+```json
+{
+  "mcp": {
+    "transport": "http",
+    "port": 8787,
+    "publicOrigin": "https://dot.example.com"
+  }
+}
+```
+
+**无公网入口**　若工作区支持 [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)，可在可信私有环境中将隧道指向 [stdio 命令](deployment.md#stdio)。隧道对端能以本机客户端的权限访问该配置，必须限制隧道使用者。不要把隧道的控制凭据写入 imdot 配置。这条路径取决于工作区隧道权限，无需继续下面的公网步骤。
+
+## 2　配置反向代理
+
+可使用[容器部署的 HTTPS 模式](container.md)，也可以让现有代理终止 TLS。原生部署时先用 `pnpm start` 启动服务。以下示例适用于与 imdot 同一网络命名空间的 Caddy，将域名替换为实际域名。
+
+```caddyfile
+dot.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+使用独立域名，保留请求方法、路径、查询串、Cookie、Origin、Authorization 和响应的 WWW-Authenticate、Set-Cookie、Location。代理须保留该域名的 Host 或重写为本机上游地址。服务不会从转发头推断授权域名。不要删除 Origin、把令牌写入 URL、记录授权请求正文或缓存 OAuth 响应。不要开启跳转到其他主机、额外的网页登录或浏览器挑战。
+
+新版 ChatGPT 可以直接请求 `server/discover`。代理需原样转发 `MCP-Protocol-Version`、`Mcp-Method` 和 `Mcp-Name`。若出现 HTTP 400 和 `-32020`，请核对代理是否过滤了这些头，以及头与 JSON-RPC 请求是否一致。旧客户端继续在同一地址使用 `initialize`。[MCP HTTP 请求头约定](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+
+| 请求 | 核查点 |
+| --- | --- |
+| `POST /mcp` | 未授权返回 401 和发现地址，授权后支持 Streamable HTTP。MCP 拒绝带有浏览器 Origin 的请求 |
+| `GET /.well-known/oauth-protected-resource/mcp` 或根级资源文档 | `resource` 为公开的完整 MCP URL |
+| `GET /.well-known/oauth-authorization-server` | `issuer` 为 HTTPS 源地址，提供授权、令牌和撤销端点 |
+| `GET /oauth/authorize`、`POST /oauth/consent` | 浏览器授权页、同源表单和一次性配对 |
+| `POST /oauth/token`、`POST /oauth/revoke` | 客户端换取、轮换和撤销令牌 |
+
+**保持服务运行**，在另一终端检查 CIMD。第一条命令检查本机能否访问 ChatGPT 的客户端文档，以及已配置的平台和邮件凭据。第二条通过公开域名检查 OAuth 发现、可续期授权页和无效授权码拒绝。它不会发起配对，也不接触账号数据。
+
+```bash
+pnpm run doctor --client-mode cimd
+pnpm run doctor --remote --client-mode cimd
+```
+
+若主机需要可信的 HTTPS 环境代理才能访问 ChatGPT，可用 `NODE_USE_ENV_PROXY=1 pnpm run doctor --client-mode cimd` 验证，再给 HTTP 进程配置相同环境。核对代理的信任范围和 `NO_PROXY`。签名回调仍要求可直连的公网 HTTPS 端点。不要关闭证书验证。
+
+`doctor`、`doctor --remote` 和 `plugin` 共用 `--client-mode`。默认 `auto` 优先选择与当前域名匹配的本机自定义客户端。指定 `cimd` 可跳过备用凭据，指定 `provided` 则必须有匹配的客户端。离线检查不读取凭据，不能与 `provided` 同用。
+
+## 3　从 ChatGPT 发起连接
+
+打开插件管理，选择「添加自定义 MCP 服务器」。填写名称 `imdot` 和完整地址 `https://dot.example.com/mcp`，选择 OAuth，展开高级设置，等自动发现完成。将示例中的域名换成自己的。
+
+### 优先使用 CIMD
+
+| 界面字段 | 填写或核对 |
+| --- | --- |
+| 注册方法 | 客户端标识符元数据文档（CIMD）。无需填写客户端 ID 或密钥 |
+| 客户端元数据文档 | `https://chatgpt.com/oauth/client.json` |
+| 回调 URL | `https://chatgpt.com/connector_platform_oauth_redirect`，使用界面自动给出的值 |
+| 基础授权范围 | 每行一个值，第一行 `imdot`，第二行 `offline_access`。临时连接可只填 `imdot` 并取消默认范围里的 `offline_access` |
+| 默认请求的权限范围 | 可保留自动发现的值。基础范围适用于每次授权，避免选中带工具级范围的工具时漏掉续期权限 |
+| 授权网址与 Token URL | `https://dot.example.com/oauth/authorize` 和 `https://dot.example.com/oauth/token` |
+| 注册地址 | 留空，imdot 不提供 DCR |
+| 授权服务器基础地址与资源 | `https://dot.example.com` 和 `https://dot.example.com/mcp` |
+| PKCE / 令牌认证 / OIDC | 支持 S256，公共客户端认证为 `none`，OIDC 保持关闭 |
+
+**如果端点全空、CIMD 和 DCR 都不可用**，先重新运行上面的公网检查。HTTP 502、503 或 504 时先检查 imdot 进程和代理上游，恢复后重新填写服务器地址或重开表单。只有 DCR 不可用时可直接继续。核对自己的域名和授权范围，创建私有插件并选择「继续连接」，然后[完成配对](#完成配对)。
+
+遇到 [Cloudflare HTTP 525](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-525/) 时，按报错时间核对代理到源站的 TLS 握手、证书和日志。若使用托管隧道，请一并检查服务商状态。无需重置已配对的客户端。
+
+### 仅「用户自定义 OAuth 客户端」可选
+
+保持 `pnpm start` 运行，在另一终端执行 `pnpm run oauth-client`。安装版使用 `imdot oauth-client`。已有自定义客户端时会复用原凭据，正在运行的新版服务会直接识别。按下表填写 ChatGPT 表单。
+
+| 字段 | 填写内容 |
+| --- | --- |
+| MCP 服务器地址 | `mcp.publicOrigin` 后加 `/mcp` |
+| 注册方法 | 用户自定义 OAuth 客户端 |
+| 客户端 ID | 命令显示的 `imdot_` 开头的 ID |
+| 客户端密钥 | 在本机打开配置旁的 `.imdot/chatgpt-client.json`，复制 `client_secret` 的值，不含引号 |
+| 令牌端点认证方法（如有） | `client_secret_basic`，也支持 `client_secret_post` |
+| 授权与令牌端点（如需手填） | 在同一公开域名下分别使用 `/oauth/authorize` 和 `/oauth/token` |
+| 作用域 | `imdot offline_access` |
+
+核对返回地址。默认只匹配 `https://chatgpt.com/connector_platform_oauth_redirect`。如果管理页显示带专属 ID 的地址，执行 `pnpm run oauth-client --redirect-uri 'https://chatgpt.com/connector/oauth/实际ID'`，粘贴管理页的精确地址。运行 `pnpm run doctor --remote --client-mode provided` 检查自定义客户端授权页和缺少密钥时的拒绝响应。通过后重新连接并完成配对。不能把浏览器的配对码填入客户端密钥栏。
+
+客户端密钥只放在本机 0600 文件和 ChatGPT 的专用凭据栏。生成命令、诊断和插件 ZIP 不显示密钥。切换域名或需要重置客户端时，执行 `pnpm run oauth-client --rotate`，并重新填写 ID 和密钥。更换客户端或回调将使原来的刷新令牌无法用于新客户端。要立即停用所有已签发的访问令牌和关联订阅，另行执行 `pnpm run revoke`。请妥善保存私有文件，不能转发到聊天。
+
+### 完成配对
+
+1. 在打开的授权页核对地址栏域名，确认是刚才自己从 ChatGPT 发起的连接。
+2. 在项目终端运行 `pnpm run pair`。自定义配置时加 `-c /绝对路径/imdot.json`。核对终端显示的权限，把一次性配对码粘到**自己域名下的授权页**，临时使用时可勾选「仅授权 1 小时，不自动续期」，再选择「允许连接」。不要把配对码贴进聊天或发给他人。
+3. 配置了平台时运行 `pnpm run status --check`，检查 `ready` 和 `oauth.clients`。回到 ChatGPT，在新会话中选中 imdot。QQ 可用这句做只读验收，**“只调用一次 imdot 的 snowluma_get_status，返回 online、good 和 retcode。”** 再看 `calls.oauth.succeeded` 是否增加。空服务没有平台工具，可参考[只读配置](../examples/chatgpt.json)。
+4. 检查工具及事件范围后，将插件提供给已有的 Dot。若需验证订阅，请使用专用测试会话，分别观察 `events.subscriptions` 和 `events.accepted`。
+
+<img src="consent.png" alt="请求可续期授权时的 imdot 配对页，提供配对码输入框及允许、拒绝按钮" width="320">
+
+授权页有效期 10 分钟，终端配对码有效期 5 分钟，重新生成会替换旧码。授权码限一次使用，有效期 60 秒。不要接受来自聊天、邮件或第三方的授权链接。
+
+### 检查事件订阅
+
+按 [OpenAI 的 MCP Events 指南](https://developers.openai.com/plugins/build/mcp-events#test-in-chatgpt)刷新插件工具，在有权使用 imdot 的云端会话或 Dot 中测试。使用 `pnpm start` 合并启动时，`pnpm run status` 的 `httpRequests` 记录已鉴权请求的次数、最近时间和 HTTP 状态，不记录参数。对比刷新和订阅前后的 `events/list`、`events/subscribe`、`events/unsubscribe`。目录可能被缓存，HTTP 200 也可能包含协议错误。通过 `events.subscriptions` 确认有有效订阅，再验证匹配的消息能否唤醒对话。
+
+## 4　确认授权边界
+
+- 支持本机登记的自定义客户端和 ChatGPT 的稳定 [CIMD](https://chatgpt.com/oauth/client.json) 和回调 `https://chatgpt.com/connector_platform_oauth_redirect`。CIMD 模式会核对该文档。自定义模式独立验证客户端密钥，无需下载 CIMD。两种方式都校验登记的回调、S256 PKCE 和 `resource`，返回精确的 `iss`，并隔离授权码、刷新令牌与撤销操作。未实现 DCR。
+- `imdot` 授予本配置中可见的工具和订阅权限。访问令牌最长 1 小时。默认的 401 认证挑战和导出插件都会同时请求 `imdot offline_access`。允许续期时可使用轮换的刷新令牌持续授权，最长 90 天，此后需重新配对。旧刷新令牌被重用时撤销对应会话。单独使用 `imdot` 不签发刷新令牌。刷新时主动将作用域收窄到 `imdot` 也会结束自动续期，此后最多再访问 1 小时。
+- 运行 `pnpm run status` 可查看 `oauth.sessions`（当前平台配置有效授权数）、`oauth.renewable`（可续期授权数）、`oauth.clients`（按 CIMD 和自定义客户端计数）与 `oauth.firstExpiry`（最早授权到期时间，UTC）。
+- `oauth.activeAccess` 为未过期的访问令牌数，`oauth.nextAccessExpiry` 为其中最早到期时间。空闲期间访问令牌过期时，可续期授权仍能保留。下次由 ChatGPT 发起调用后，检查 `oauth.refreshes` 是否增加。该值只统计当前有效授权的成功轮换，授权到期或撤销后对应计数也会移除。
+- 备用客户端文件格式错误或权限不符合要求时，HTTP 前端停用自定义客户端注册，保留独立的 CIMD 流程。修复本机文件后即可重新使用自定义客户端。
+- HTTP 前端重启后已发放的令牌仍可使用。正在填写的浏览器表单需要重开。变更公网域名、平台账号或平台权限后，需要重启并重新授权。只改本地端口或所有者邮件规则不会改变 OAuth 授权范围。
+- `pnpm run revoke` 撤销当前配置目录下的**所有** OAuth 连接、待用配对码和未交换的授权码。切换回本机模式后也可以执行。关联的事件停止后续投递，`events.suspended` 显示暂停的订阅数。已发往网络的请求无法撤回。所有者邮件、其他本机授权和本机客户端订阅独立运行。
+- 仅向可信所有者开放。不要把自己的账号做成共享服务。命令行、代理和客户端都不应记录凭据、请求体或包含授权参数的查询串。
+
+## 导出私有插件
+
+如果你的环境支持从 ZIP 导入插件，可用下面的命令在本地生成连接清单。直接添加自定义 MCP 服务器时无需此步骤。安装版将 `pnpm run plugin` 换成 `imdot plugin`。
+
+```bash
+pnpm run plugin -c imdot.json --client-mode cimd --output imdot-plugin.zip
+```
+
+- 需要 `mcp.publicOrigin`。输出采用 [OpenAI 文档中的兼容格式](https://developers.openai.com/plugins/deploy/submission)，包含 `.codex-plugin/plugin.json` 和 `.mcp.json`。后者声明公开地址、OAuth 端点、客户端注册方法和 `imdot offline_access` 作用域。需要自定义客户端时将 `cimd` 换成 `provided`，导出包会包含客户端 ID，密钥需在 ChatGPT 单独填写。
+- 文件权限 0600，已有文件不会被覆盖。版本、公开地址、客户端模式及 ID 相同时会生成相同的 ZIP，可用命令打印的 SHA-256 核对。不会打包账号、通知规则、令牌、助手指令或服务器程序。
+- 导出不上传、注册或部署任何东西。ZIP 中含你的公开域名，仅供自己的私有环境使用。导入后仍需完成 OAuth 配对，能否导入由宿主权限决定。

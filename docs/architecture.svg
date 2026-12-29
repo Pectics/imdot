@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="432" viewBox="0 0 1120 432" role="img" aria-labelledby="title desc">
   <title id="title">imdot 进程与通知路径</title>
-  <desc id="desc">SnowLuma 与常驻进程保持 WebSocket 连接。常驻进程独立投递邮件和 HTTPS 事件，通过本地 Unix socket 与可重启的 MCP 前端通信。</desc>
+  <desc id="desc">常驻进程同时连接 SnowLuma 和 Telegram Bot API。常驻进程独立投递邮件和 HTTPS 事件，通过本地 Unix socket 与可重启的 MCP 前端通信。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path fill="#188273" d="M0 0L10 5L0 10Z"/></marker>
     <style>
@@ -14,13 +14,17 @@
   </defs>
   <rect width="1120" height="432" rx="20" fill="#f1f6f8"/>
   <text x="35" y="43" class="head">imdot</text>
-  <text x="135" y="42" class="note">QQ 接入与通知常驻运行，MCP 前端可独立重启</text>
-  <rect x="34" y="156" width="201" height="144" rx="14" class="box"/>
-  <path d="M64 183h31q6 0 6 6v15q0 6-6 6H79l-10 8v-8h-5q-6 0-6-6v-15q0-6 6-6z" fill="#d5f2ee" stroke="#188273" stroke-width="2"/>
-  <text x="57" y="249" class="head">SnowLuma</text>
-  <text x="57" y="277" class="note">QQ 原生动作和事件</text>
-  <path class="link" d="M246 227H369" marker-start="url(#arrow)"/>
-  <text x="309" y="210" text-anchor="middle" class="label">WebSocket</text>
+  <text x="135" y="42" class="note">平台连接与通知常驻运行，MCP 前端可独立重启</text>
+  <rect x="34" y="100" width="224" height="110" rx="14" class="box"/>
+  <text x="56" y="146" class="head">QQ</text>
+  <text x="56" y="178" class="note">SnowLuma 正向 WS</text>
+  <path class="link" d="M268 155H369" marker-start="url(#arrow)"/>
+  <text x="318" y="139" text-anchor="middle" class="label">动作与事件</text>
+  <rect x="34" y="245" width="224" height="110" rx="14" class="box"/>
+  <text x="56" y="291" class="head">Telegram</text>
+  <text x="56" y="323" class="note">Bot API · 可选长轮询</text>
+  <path class="link" d="M268 300H369" marker-start="url(#arrow)"/>
+  <text x="318" y="284" text-anchor="middle" class="label">HTTPS</text>
   <rect x="379" y="100" width="262" height="255" rx="18" fill="#16354b"/>
   <g fill="#78e6cc">
     <circle cx="411" cy="137" r="6"/>
@@ -33,7 +37,7 @@
   <text x="406" y="283" style="fill:white" class="note">Agent 的事件订阅</text>
   <text x="406" y="329" style="fill:#78e6cc" class="note">不保存聊天记录</text>
   <path class="link" d="M641 146H684Q695 146 695 135V122Q695 111 706 111H792"/>
-  <text x="727" y="97" text-anchor="middle" class="label">Graph / SMTP</text>
+  <text x="727" y="97" text-anchor="middle" class="label">邮件服务商</text>
   <path class="link" d="M641 228H792"/>
   <text x="717" y="212" text-anchor="middle" class="label">HTTPS</text>
   <path class="link" d="M650 310H680Q691 310 691 321V333Q691 344 702 344H792" marker-start="url(#arrow)"/>
@@ -46,5 +50,5 @@
   <text x="824" y="221" class="head">MCP Events</text>
   <text x="824" y="250" class="note">签名回调 → 订阅客户端</text>
   <text x="824" y="337" class="head">MCP 前端</text>
-  <text x="824" y="366" class="note">stdio / Streamable HTTP</text>
+  <text x="824" y="366" class="note">stdio · HTTP · OAuth</text>
 </svg>

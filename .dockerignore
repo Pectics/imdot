@@ -1,0 +1,8 @@
+# 只发送构建所需的源码和清单。配置、凭据、运行状态和本机依赖均留在宿主机。
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.json
+!src/**/*.ts
+!scripts/check-container.mjs

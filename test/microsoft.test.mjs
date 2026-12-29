@@ -93,7 +93,7 @@ test("a rejected app registration gives setup guidance without displaying a miss
   assert.equal(state.grants.length, 0);
 });
 
-test("Microsoft login requires delegated Mail.Send and Gmail is a placeholder only", async (t) => {
+test("Microsoft login requires delegated Mail.Send and Gmail requires a desktop client ID", async (t) => {
   const state = fixture(t);
   state.scope = "openid email";
   await assert.rejects(authorizeMicrosoft(clientId, "device"), /未授予 Mail.Send/);

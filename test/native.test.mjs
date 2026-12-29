@@ -17,7 +17,7 @@ test("CLI daemon → forward WebSocket: live native actions through both front e
   const stdio = await connect(t, file);
   const http = await connect(t, file, port);
   const names = (await http.listTools()).tools.map((t) => t.name);
-  assert.equal(names.length, 25);
+  assert.equal(names.length, 55);
   assert.ok(names.includes("snowluma_set_msg_emoji_like"));
   assert.ok(!names.includes("snowluma_delete_msg"));
   assert.equal((await post(port, "events/list")).body.error.code, -32601);
@@ -210,26 +210,56 @@ test("all listed SnowLuma tools map to reviewed wire actions; unknown parameters
     get_login_info: {},
     get_status: {},
     get_version_info: {},
+    get_online_clients: { no_cache: false },
+    can_send_image: {},
+    can_send_record: {},
     get_recent_contact: {},
     get_friend_list: { with_profile: true },
+    get_friends_with_category: { with_profile: true },
     get_stranger_info: u,
+    nc_get_user_status: u,
+    _get_friend_dress: u,
+    get_collection_list: { category: 0, count: 500 },
     get_group_list: { no_cache: true },
     get_group_info: g,
+    get_group_info_ex: { ...g, no_cache: true },
+    get_group_detail_info: { ...g, no_cache: false },
     get_group_member_list: g,
     get_group_member_info: { ...g, ...u },
+    get_group_honor_info: { ...g, type: "strong_newbie" },
+    get_group_signed_list: g,
     get_msg: msg,
     get_forward_msg: { id: "forward-id" },
     get_group_msg_history: { ...g, ...msg, count: 1, reverse_order: true },
     get_friend_msg_history: { ...u, ...msg, count: 10, reverse_order: false },
+    get_ptt_text: msg,
     get_msg_emoji_likes: msg,
+    get_emoji_likes: { ...msg, emoji_id: "18" },
+    fetch_sys_faces: { refresh: false },
+    search_sys_faces: { query: "微笑" },
+    fetch_face_entity: { face_id: 0, refresh: true },
+    fetch_super_face_id: { face_id: 14 },
+    fetch_custom_face: { count: 1 },
+    fetch_custom_face_detail: { count: 10 },
     get_essence_msg_list: g,
     get_group_todo_list: g,
     _get_group_notice: g,
+    get_group_file_system_info: g,
     get_group_root_files: g,
     get_group_files_by_folder: { ...g, folder_id: "/dir" },
     get_group_file_url: { ...g, file_id: "native", busid: 5 },
+    get_private_file_url: { ...u, file_id: "native", file_hash: "fixture-hash" },
+    get_group_album_list: g,
+    get_qun_album_list: { ...g, attach_info: "album+1==" },
+    get_group_album_media_list: { ...g, album_id: "album-id", attach_info: "media/2==" },
     get_qzone_profile: { target_uin: 333 },
+    get_qzone_msg_list: { target_uin: 333, pos: 30, num: 10 },
     get_qzone_msg_detail: { target_uin: 333, tid: "tid", pos: 0, num: 15 },
+    get_qzone_feeds: { cursor: "page+/==", count: 10 },
+    get_qzone_home_feeds: { target_uin: 333, cursor: "home-page" },
+    get_qzone_feed_detail: { tid: "aabbccdd0011223344556677" },
+    get_qzone_public_capabilities: {},
+    get_qzone_public_feeds: { cursor: "public-page" },
     send_group_msg: { ...g, message: [{ type: "face", data: { id: "1" } }] },
     send_private_msg: { ...u, message: [{ type: "text", data: { text: "only a fixture" } }] },
     set_msg_emoji_like: { ...msg, emoji_id: "18", set: true },
@@ -256,7 +286,10 @@ test("all listed SnowLuma tools map to reviewed wire actions; unknown parameters
     const rejected = await client.callTool({ name, arguments: { ...args, extra_parameter: "not allowed" } });
     assert.equal(rejected.isError, true, name);
   }
-  assert.equal(snow.calls.length - count, tools.length + 4 * 2);
+  const guardedReads = tools.filter(
+    (t) => t.annotations.readOnlyHint && !["snowluma_get_login_info", "snowluma_get_status"].includes(t.name),
+  );
+  assert.equal(snow.calls.length - count, tools.length + 4 * 2 + guardedReads.length);
   await assert.rejects(client.callTool({ name: "snowluma_unlisted", arguments: {} }), /未启用/);
 });
 
