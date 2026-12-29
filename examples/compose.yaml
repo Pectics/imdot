@@ -1,0 +1,90 @@
+name: imdot
+
+x-imdot: &imdot
+  build:
+    context: ..
+  image: imdot:local
+  pull_policy: never
+  user: "1000:1000"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  stop_grace_period: 25s
+  volumes:
+    - imdot-data:/data
+
+# 只选一个 profile。首次配置、切换和升级见 docs/container.md。
+services:
+  imdot:
+    <<: *imdot
+    profiles: [local]
+
+  # 仅供 Linux 主机直接访问回环端口，或连接同机的 SnowLuma。
+  imdot-host:
+    <<: *imdot
+    profiles: [host]
+    network_mode: host
+
+  imdot-https:
+    <<: *imdot
+    profiles: [https]
+    environment: &public-host
+      IMDOT_PUBLIC_HOST: ${IMDOT_PUBLIC_HOST:-}
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        node scripts/check-container.mjs --https
+        exec node dist/cli.js start -c /data/imdot.json
+    # 只有 Caddy 监听 8443。imdot 仍只监听同一网络命名空间内的 127.0.0.1:8787。
+    ports:
+      - "443:8443/tcp"
+
+  caddy:
+    image: caddy:2
+    profiles: [https]
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    network_mode: service:imdot-https
+    depends_on:
+      imdot-https:
+        condition: service_healthy
+        restart: true
+    environment: *public-host
+    # Compose 不能把内联 configs 写入只读容器。由 Caddy 在启动时从 stdin 读取。
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        test -n "$$IMDOT_PUBLIC_HOST"
+        exec caddy run --config - --adapter caddyfile <<'CADDYFILE'
+        {
+          admin off
+          http_port 8080
+          https_port 8443
+          auto_https disable_redirects
+          servers {
+            protocols h1 h2
+          }
+        }
+        https://{$$IMDOT_PUBLIC_HOST} {
+          tls {
+            issuer acme {
+              disable_http_challenge
+            }
+          }
+          reverse_proxy 127.0.0.1:8787
+        }
+        CADDYFILE
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  imdot-data:
+  caddy-data:
+  caddy-config:

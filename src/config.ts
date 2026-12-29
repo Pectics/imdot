@@ -2,16 +2,16 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { z } from "zod";
+import { gmailSchema, gmailKeyName } from "./gmail/cache.js";
 import { setting } from "./credentials.js";
 import { PublicError } from "./errors.js";
+import { telegramSchema } from "./telegram/config.js";
+import { telegramRuleSchema } from "./telegram/events.js";
+import { reads, writes } from "./snowluma/actions.js";
 import { qqId, ruleSchema } from "./snowluma/filters.js";
 
-export const envName = z.string().regex(/^[A-Z_][A-Z0-9_]{0,79}$/);
-export const port = z.int().min(1).max(65535);
-export const hostName = z
-  .string()
-  .max(253)
-  .regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i);
+import { envName, port, hostName, callbackHosts } from "./config-fields.js";
+export { envName, port, hostName };
 export const wsUrl = z
   .string()
   .max(1024)
@@ -25,22 +25,54 @@ export const wsUrl = z
       (url.protocol === "ws:" && ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname))
     );
   });
-export const writes = ["send_group_msg", "send_private_msg", "set_msg_emoji_like", "delete_msg"] as const;
+export { writes };
+export const publicOrigin = z
+  .string()
+  .max(300)
+  .refine((s) => {
+    if (!URL.canParse(s) || !/^https:\/\/[^/?#@\\\s]+\/?$/.test(s)) return false;
+    const url = new URL(s);
+    return (
+      url.port !== "0" &&
+      hostName.safeParse(url.hostname).success &&
+      url.hostname.includes(".") &&
+      !/^[0-9.]+$/.test(url.hostname) &&
+      !url.hostname.endsWith(".localhost")
+    );
+  }, "请填写独立的公网 HTTPS 域名，不带路径、查询或凭据。")
+  .transform((s) => new URL(s).origin);
 
 const mcpSchema = z.strictObject({
   transport: z.enum(["stdio", "http"]).default("stdio"),
   port: port.default(8787),
   bearerEnv: envName.default("IMDOT_MCP_TOKEN"),
+  publicOrigin: publicOrigin.optional().describe("ChatGPT OAuth 专用 HTTPS 源地址，不带 /mcp 路径"),
 });
 const qqSchema = z.strictObject({
-  url: wsUrl,
-  selfId: qqId.optional(),
+  url: wsUrl.describe("SnowLuma 正向 WS。本机可使用 ws://127.0.0.1，远端使用 wss://，禁止 URL 携带凭据"),
+  selfId: qqId.optional().describe("登录 QQ 号。写入、通知及远程配对必须设置"),
   tokenEnv: envName.optional(),
-  tokenFile: z.string().max(4096).refine(isAbsolute).optional(),
+  tokenFile: z
+    .string()
+    .max(4096)
+    .refine(isAbsolute)
+    .optional()
+    .describe("存放单行 SnowLuma 令牌的绝对路径，不能与 tokenEnv 共用"),
   timeoutMs: z.int().min(500).max(60_000).default(10_000),
+  reads: z
+    .array(z.enum(reads))
+    .max(reads.length)
+    .optional()
+    .describe("公开的原生读取动作，省略时全部，空数组关闭"),
   writes: z.array(z.enum(writes)).max(writes.length).default([]),
+  writeTargets: z
+    .strictObject({
+      groups: z.array(qqId).max(1024).default([]),
+      users: z.array(qqId).max(1024).default([]),
+    })
+    .optional(),
   events: z.boolean().default(true),
-  callbackHosts: z.array(hostName).min(1).max(32).optional(),
+  callbackHosts,
 });
 const mailFields = {
   owner: z.email(),
@@ -70,29 +102,50 @@ const microsoftSchema = z.strictObject({
   sentCopy: z.literal("provider").default("provider"),
 });
 // Existing v1 configurations without a provider are SMTP.
-const emailSchema = z.union([smtpSchema, microsoftSchema]);
+const emailSchema = z.union([smtpSchema, microsoftSchema, gmailSchema]);
 export type MicrosoftConfig = z.infer<typeof microsoftSchema>;
 export type SmtpConfig = z.infer<typeof smtpSchema>;
 
 export const configSchema = z
   .strictObject({
+    $schema: z
+      .string()
+      .min(1)
+      .max(4096)
+      .optional()
+      .describe("编辑器使用的 JSON Schema，imdot 不会读取该地址"),
     version: z.literal(1),
     mcp: mcpSchema.prefault({}),
     snowluma: qqSchema.optional(),
+    telegram: telegramSchema.optional(),
     mandatory: z
       .strictObject({
-        rules: z.array(ruleSchema).min(1).max(128),
+        rules: z
+          .array(z.union([ruleSchema, telegramRuleSchema]))
+          .min(1)
+          .max(128),
         email: emailSchema,
       })
       .optional(),
   })
-  .superRefine(({ snowluma, mandatory, mcp }, ctx) => {
-    if (mandatory && !snowluma)
-      ctx.addIssue({ code: "custom", path: ["mandatory"], message: "需要配置 SnowLuma" });
+  .superRefine(({ snowluma, telegram, mandatory, mcp }, ctx) => {
+    if (mcp.publicOrigin && mcp.transport !== "http")
+      ctx.addIssue({ code: "custom", path: ["mcp", "publicOrigin"], message: "远程 OAuth 需要 HTTP 传输" });
+    if (mcp.publicOrigin && snowluma && !snowluma.selfId)
+      ctx.addIssue({ code: "custom", path: ["snowluma", "selfId"], message: "远程 OAuth 必须指定 QQ 号" });
+    const usesQQ = mandatory?.rules.some((r) => !("telegram" in r));
+    if (usesQQ && !snowluma)
+      ctx.addIssue({ code: "custom", path: ["mandatory", "rules"], message: "QQ 规则需要配置 SnowLuma" });
+    if (mandatory?.rules.some((r) => "telegram" in r) && !telegram?.polling)
+      ctx.addIssue({
+        code: "custom",
+        path: ["mandatory", "rules"],
+        message: "Telegram 规则需要配置机器人并启用 polling",
+      });
     if (mandatory && mandatory.email.owner.toLowerCase() === mandatory.email.dot.toLowerCase()) {
       ctx.addIssue({ code: "custom", path: ["mandatory", "email", "dot"], message: "收件人应为 Dot" });
     }
-    if (snowluma && !snowluma.selfId && (snowluma.events || snowluma.writes.length || mandatory)) {
+    if (snowluma && !snowluma.selfId && (snowluma.events || snowluma.writes.length || usesQQ)) {
       ctx.addIssue({
         code: "custom",
         path: ["snowluma", "selfId"],
@@ -110,7 +163,9 @@ export const configSchema = z
     const names = [
       mcp.bearerEnv,
       qqEnv,
+      telegram?.tokenEnv,
       mandatory?.email.provider === "smtp" ? mandatory.email.passwordEnv : undefined,
+      gmailKeyName,
       "IMDOT_MICROSOFT_CACHE_KEY",
       "IMDOT_MICROSOFT_CLIENT_ID",
     ].filter(Boolean);
@@ -122,17 +177,50 @@ export type Config = z.infer<typeof configSchema>;
 export type SnowLumaConfig = z.infer<typeof qqSchema>;
 export type EmailConfig = z.infer<typeof emailSchema>;
 
+// Pick the matching native branch for diagnostics without echoing input values,
+// arbitrary unknown keys or platform error text.
+const issueHints: Partial<Record<z.core.$ZodIssue["code"], string>> = {
+  invalid_type: "缺少必填字段或字段类型不符",
+  invalid_union: "请核对平台、事件类型、服务商及对应字段",
+  invalid_value: "不支持的选项",
+  unrecognized_keys: "包含未识别的字段",
+  invalid_format: "格式不正确",
+  too_small: "数值或长度不足",
+  too_big: "数值或长度超出限制",
+};
+function wrongBranch(issue: z.core.$ZodIssue): boolean {
+  if (issue.code === "invalid_value") return issue.path[0] === "provider";
+  if (issue.code !== "invalid_union") return false;
+  return issue.errors.every((items) => items.some(wrongBranch));
+}
+function problems(issue: z.core.$ZodIssue, base: PropertyKey[] = []): string[] {
+  const path = [...base, ...issue.path];
+  if (issue.code === "invalid_union" && issue.errors.length) {
+    const possible = issue.errors.filter((items) => !items.some(wrongBranch));
+    if (
+      possible.length &&
+      possible.every((branch) => branch.length === 1 && branch[0]?.code === "invalid_type")
+    )
+      return problems(possible[0]![0]!, path);
+    if (possible.length === 1) return possible[0]!.flatMap((i) => problems(i, path));
+  }
+  const hint =
+    issue.code === "custom" && issue.message !== "Invalid input"
+      ? issue.message
+      : (issueHints[issue.code] ?? "输入无效");
+  return [(path.join(".") || "配置根节点") + " (" + hint + ")"];
+}
+
 export function parseConfig(value: unknown): Config {
   const result = configSchema.safeParse(value);
   if (!result.success) {
-    const problems = result.error.issues.map(
-      (i) =>
-        (i.path.join(".") || "配置根节点") +
-        " (" +
-        (i.code === "custom" && i.message !== "Invalid input" ? i.message : i.code) +
-        ")",
+    const list = [...new Set(result.error.issues.flatMap((i) => problems(i)))];
+    throw new PublicError(
+      "配置有误，请检查 " +
+        list.slice(0, 8).join("、") +
+        (list.length > 8 ? " 等字段" : "") +
+        "。详见 docs/setup.md。",
     );
-    throw new PublicError("配置有误，请检查 " + problems.join("、") + "。详见 docs/setup.md。");
   }
   return result.data;
 }
@@ -150,9 +238,9 @@ export function loadConfig(filename: string) {
   const socket = resolve(dir, "daemon.sock");
   // Prevent a front end with a different account or permission set using a stale daemon.
   // Changing just the HTTP port or MCP transport must not force a QQ reconnect.
-  const { version, snowluma, mandatory } = config;
+  const { version, snowluma, telegram, mandatory, mcp } = config;
   const fingerprint = createHash("sha256")
-    .update(JSON.stringify({ version, snowluma, mandatory }))
+    .update(JSON.stringify({ version, snowluma, telegram, mandatory, publicOrigin: mcp.publicOrigin }))
     .digest("hex");
   return { config, file, dir, socket, fingerprint };
 }

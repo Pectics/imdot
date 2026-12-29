@@ -6,23 +6,35 @@
 
 在项目目录运行 `node -v`、`pnpm -v` 和 `openssl version`。如果使用 nvm，先在当前 shell 选择 Node 26。运行 `pnpm install --frozen-lockfile --ignore-scripts` 安装依赖，然后用 `pnpm run setup` 编译项目并启动终端向导。
 
-![从登录账号到开启通知的操作示意](setup.svg)
+![以 QQ 为例，从登录账号到开启通知](setup.svg)
 
-**第一次建议先做只读验证。** 选择 QQ、stdio、只读、关闭 MCP Events、关闭 Mandatory Email。尚无 QQ 服务时可选「暂不接入平台」，用 [空配置](../examples/empty.json) 测协议。空配置无需启动 daemon。
+**第一次建议先做只读验证。** 可选 QQ、Telegram，或同时接入两者。以 QQ 为例，选择 stdio、只读、关闭 MCP Events 和 Mandatory Email。尚无平台账号时可选「暂不接入平台」，用 [空配置](../examples/empty.json) 测协议。空配置无需启动 daemon。
 
-方向键选择，空格切换多选项，回车确认。普通文本项输入 `?` 查看说明。令牌和密码可直接粘贴，向导用圆点遮蔽，密码中的空格会保留。输入 HTTP Bearer 时可按回车自动生成。已有凭证按回车保留。
+方向键选择，空格切换多选项，回车确认。普通文本项输入 `?` 查看说明。编辑已有的可选列表时，输入 `:clear` 清空原值。切换平台账号后请重新选择写权限，核对保留的读取、目标和邮件规则。令牌和密码可直接粘贴，向导用圆点遮蔽，密码中的空格会保留。输入 HTTP Bearer 时可按回车自动生成。已有凭证按回车保留。
 
-保存前可在核对页返回修改任一模块，Ctrl+C 放弃未保存的修改。在等待 Microsoft 登录时，Ctrl+C 只中止当次授权。选择「保存并检查连接」会先保存，再运行只读检查。检查失败可重试或单独修改出错的部分。已有配置可再次运行 `pnpm run setup`，确认进入修改模式。非交互输入仅允许新建配置。
+保存前可在核对页返回修改任一模块，Ctrl+C 放弃未保存的修改。在等待 Microsoft 或 Google 登录时，Ctrl+C 只中止当次授权。选择「保存并检查连接」会先保存，再运行只读检查。检查失败可重试或单独修改出错的部分。已有配置可再次运行 `pnpm run setup`，确认进入修改模式。非交互输入仅允许新建配置。
 
 | 文件 | 内容 |
 | --- | --- |
 | `imdot.json` | 平台、地址、账号、权限、通知规则及凭证引用 |
-| `.env` | 粘贴或生成的凭证、Microsoft 缓存加密密钥 |
+| `.env` | 粘贴或生成的凭证、Microsoft 或 Gmail 缓存加密密钥 |
 | `.imdot/microsoft-*.enc` | 按应用和账号隔离的加密 MSAL 缓存 |
+| `.imdot/gmail-*.enc` | 加密后的 Google 桌面凭据和授权缓存 |
+| `.imdot/subscriptions-*.json` | 按平台和账号分隔的订阅条件、回调 URL、签名密钥及到期时间 |
+| `.imdot/telegram-offset-*.json` | Telegram 轮询的确认位置与保存时间 |
+| `.imdot/chatgpt-client.json` | 自定义客户端 ID、密钥、MCP 地址与注册回调，仅在 `oauth-client` 命令登记后创建 |
+| `.imdot/authorization.sqlite` | 启用远程 OAuth 时的令牌摘要、授权关系和有效期 |
+| `.imdot/writes.sqlite` | 首次使用防重键时创建，只有按平台账号隔离的键摘要与到期时间，不存收件人、正文或回执 |
 
 文件权限为 0600，私有目录 `.imdot` 为 0700。用 `-c /绝对路径/imdot.json` 可指定配置，以上文件均相对配置所在目录定位。同目录的配置共用 `.env` 和运行状态，多个独立实例请分目录。进程环境中的同名值优先，向导会保留 `.env` 中的其他设置。含多种引号和井号、无法直接引用的值，向导会在对应行加上 `# imdot:base64url` 标记并在读取时自动还原。请让 imdot 直接加载这份文件。停用功能不会删除已保存的凭证。切换或撤销账号时，请同时处理不再需要的凭证和授权。
 
-## 2　配置 SnowLuma
+### 手写配置和编辑器提示
+
+使用 `node dist/cli.js schema > imdot.schema.json` 生成本地 JSON Schema。安装版使用 `imdot schema`。在 `imdot.json` 顶层加入 `"$schema": "./imdot.schema.json"` 后，兼容的编辑器可提示读取与写入动作名、事件类型和参数。该文件只供编辑器使用，imdot 不会访问其中的 URL。跨字段约束、账号要求以及网络和凭据检查仍以 `doctor` 为准。
+
+## 2　配置平台
+
+### QQ · SnowLuma
 
 使用你有权接入的 SnowLuma 账号。在其网络设置中启用正向 WebSocket 服务，同时提供动作与事件，消息格式优先选数组。从该服务的设置核对地址、令牌和登录 QQ 号。配置页面、反向 WS、HTTP 动作端口不能替代正向 WS。部署在远端时，先确认入口允许 WebSocket Upgrade、保留 Authorization 头并能提供可信证书。不同版本和反向代理的路径可能不同。
 
@@ -36,7 +48,7 @@
 <details>
 <summary>登录账号与超时 · selfId / timeoutMs</summary>
 
-`selfId` 填登录该 SnowLuma 实例的正整数 QQ 号。它用于核对身份、排除自发消息、识别群内提及、隔离订阅。与希望接收私聊的目标 QQ 号无关。仅关闭所有写操作、事件和邮件的只读配置可省略，此时连接首个账号后在进程内锁定。`timeoutMs` 默认 10000，范围 500–60000，适用于握手及每次动作。每次写入前重新检查登录账号和在线状态，核验和写操作共用这一时限。核验失败不会执行写入。已提交后超时的写操作有可能已到达上游。
+`selfId` 填登录该 SnowLuma 实例的正整数 QQ 号。它用于核对身份、排除自发消息、识别群内提及、隔离订阅。与希望接收私聊的目标 QQ 号无关。仅本地只读、无 QQ 事件和 QQ 邮件时可省略，此时连接首个账号后在进程内锁定。`timeoutMs` 默认 10000，范围 500–60000，适用于握手及每次动作。除身份和状态查询外，读取前先核对登录账号。每次写入前重新检查登录账号和在线状态，核验和写操作共用这一时限。核验失败不会执行写入。已提交后超时的写操作有可能已到达上游。
 
 </details>
 
@@ -48,13 +60,23 @@
 </details>
 
 <details>
-<summary>写操作 · writes</summary>
+<summary>读取、写操作和目标 · reads / writes / writeTargets</summary>
 
-默认 `[]`。向导中的 1、2、3、4 分别对应 `send_group_msg`、`send_private_msg`、`set_msg_emoji_like`、`delete_msg`。可以使用 `2,3` 仅开启私聊和表态。配置作用于账号可访问的所有相应目标。当前版本没有按群、按好友限制写权限的机制。只需要阅读时保持只读。配置更改后先重启 daemon，再重启 MCP 前端并让客户端重新扫描。
+省略 `reads` 时开放所有已收录的只读工具，也可在向导核对页逐项选择。显式指定 `reads: []` 关闭读取工具。即使关闭读取工具，启用的事件、邮件和写操作仍可独立工作。
+
+`writes` 默认 `[]`。前四项按顺序为群聊、私聊、表态和撤回。另有拍一拍、已读、合并转发和收藏表情等独立权限。可加 `"writeTargets": {"groups":[20001],"users":[30001]}` 将写入限定到指定群和私聊。配置后空列表表示该类目标均不可写。省略整个 `writeTargets` 则对已授权动作不另限目标。详见[完整工具与参数](native.md)。更改后重启服务并刷新客户端工具目录。
 
 </details>
 
+### Telegram Bot API
+
+选择 Telegram 后，粘贴 BotFather 签发的完整令牌。核对向导从令牌提取的机器人 ID，服务还会通过 `getMe` 验证。可选 `reads`、`writes` 和 `writeChatIds`，聊天 ID 须保留负号。
+
+`polling` 和 `events` 默认关闭。使用 Telegram 邮件规则或事件前，须确认不与其他消费者共用机器人，再启用独占长轮询。若已有 webhook，imdot 不会删除它。只用 Bot API 工具时保持关闭即可。[接入与排查](telegram.md) · [筛选字段](telegram-events.md)
+
 ## 3　MCP 和 Agent 管理的事件
+
+云端接入请选「ChatGPT · 远程 OAuth」，填写专用 HTTPS 源地址 `mcp.publicOrigin`。完成反向代理后保持 `pnpm start` 运行，在另一终端用 `pnpm run doctor --remote --client-mode cimd` 验证路由，再按[配对指南](chatgpt.md)接入。启用后 HTTP 端口只接受 OAuth 访问令牌。本机使用 stdio 或独立 Bearer。
 
 <details>
 <summary>入口和鉴权 · mcp.transport / port / bearerEnv</summary>
@@ -68,13 +90,13 @@
 <details>
 <summary>订阅开关和回调域名 · snowluma.events / callbackHosts</summary>
 
-`events` 默认 `true`。启用后允许已认证的客户端发现、创建、刷新和取消 QQ 消息事件的订阅。`callbackHosts` 为可选非空域名数组，按完整主机名比较，向导用逗号分隔。知道接收端域名时建议填写。不填时，仅允许通过签名挑战、公网地址检查及 TLS 验证的 HTTPS 端点。每次投递都会重新检查地址，禁止跳转。`events: false` 停止处理这些订阅，已有订阅文件可能保留到下一次开启时检查过期时间。需要永久移除时先在客户端取消订阅。
+`snowluma.events` 默认 `true`。启用后允许已认证的客户端发现、创建、刷新和取消 QQ 消息和通知事件的订阅。`callbackHosts` 为可选非空域名数组，按完整主机名比较，向导用逗号分隔。知道接收端域名时建议填写。不填时，仅允许通过签名挑战、公网地址检查及 TLS 验证的 HTTPS 端点。每次投递都会重新检查地址，禁止跳转。`events: false` 停止处理这些订阅，已有订阅文件可能保留到下一次开启时检查过期时间。需要永久移除时先在客户端取消订阅。
 
 </details>
 
 ## 4　Mandatory Email
 
-在 Dot 的通信设置中核对收件地址和所有者身份要求。选定发件服务商后填写 Dot 收件邮箱、正文预览偏好和规则。每次只使用所选服务商，发件失败不会自动切换服务商或重发。
+在 Dot 的通信设置中核对收件地址和所有者身份要求。选定发件服务商后填写 Dot 收件邮箱、正文预览偏好和规则。每次只使用所选服务商。仅确认没有受理的短暂失败允许有限重试，结果未知时不重发。详见[投递规则](delivery.md)。
 
 <a id="outlook"></a>
 
@@ -101,9 +123,13 @@ imdot 已内置 Microsoft 应用 ID。使用个人 Outlook 账号可以直接登
 
 </details>
 
+### Gmail
+
+选择「Gmail · Google OAuth」，输入你从 Google Cloud 下载的桌面应用客户端 JSON 路径，使用本机浏览器登录授权。无需邮箱密码。仅请求发信和核实账号所需的权限。[申请、登录和长期授权说明](gmail.md)
+
 ### 其他邮箱
 
-Gmail 当前只在列表中占位，未实现 Google OAuth。选择「其他邮箱 · SMTP」后，按服务商要求填写主机、加密方式及登录名，直接粘贴密码或授权码。旧版未填写 `provider` 的配置按 `smtp` 解析。示例见 [notifications.json](../examples/notifications.json)。
+选择「其他邮箱 · SMTP」后，按服务商要求填写主机、加密方式及登录名，直接粘贴密码或授权码。旧版未填写 `provider` 的配置按 `smtp` 解析。示例见 [notifications.json](../examples/notifications.json)。
 
 <details>
 <summary>规则 · mandatory.rules</summary>
@@ -112,7 +138,9 @@ Gmail 当前只在列表中占位，未实现 Google OAuth。选择「其他邮�
 
 - `message_type: "group"` 可带 `group_id`、`user_id`、`at_self` 和 `contains`。建议指定群并设 `at_self: true`。不带群号会覆盖所有群。
 - `message_type: "private"` 可带 `user_id`、`auto_reply` 和 `contains`。`auto_reply` 只看上游标记。遗漏标记时视为没有标记，不能据此识别所有自动回复。
-- `user_id` 是发送者 QQ 号。`contains` 是 1–200 个 UTF-16 码元的区分大小写字面字符串，只检查文本段。提及由原生 at 段或 CQ 提及识别，`@全体成员` 不算单独提及本人。自发回流不触发任一路径。
+- QQ 消息还可按原生段类型、回复目标、群内角色和 @全体成员筛选。[消息规则](reference.md#qq-消息筛选) · [QQ 通知规则](notices.md)
+- Telegram 使用独立的 `telegram` 字段指定更新类型。[Telegram 规则](telegram-events.md) · [离线试算](reference.md#离线试算)
+- QQ 消息的 `user_id` 是发送者 QQ 号。`contains` 是 1–200 个 UTF-16 码元的区分大小写字面字符串，只检查文本段。提及由原生 at 段或 CQ 提及识别，`@全体成员` 不算单独提及本人。自发回流不触发任一路径。
 
 </details>
 
@@ -126,15 +154,15 @@ Gmail 当前只在列表中占位，未实现 Google OAuth。选择「其他邮�
 <details>
 <summary>发件副本和正文 · sentCopy / includeText</summary>
 
-`provider` 为默认值，保留服务商自己的行为。SMTP 本身不提供管理已发送文件夹的统一方式。若服务商不自动留副本且需要自留，可选 `bcc-owner`，额外密送一份到所有者收件箱。这不会创建或删除「已发送」中的邮件。密送失败与主收件人分开计数。每个匹配事件会尝试投递一次，SMTP 连接池最多并行发送两封，每封请求设有 60 秒的中止信号。超时或失败后不会自动重发。
+`provider` 为默认值，保留服务商自己的行为。SMTP 本身不提供管理已发送文件夹的统一方式。若服务商不自动留副本且需要自留，可选 `bcc-owner`，额外密送一份到所有者收件箱。这不会创建或删除「已发送」中的邮件。密送失败与主收件人分开计数。邮件队列最多并行处理两封。单次发件请求限 60 秒，明确的暂拒最多额外重试两次。
 
-`includeText` 默认 `false`，邮件只带会话、时间、发送者和消息 ID。设为 `true` 时额外包含最多 2048 个 UTF-16 码元的文本预览。邮箱服务商及接收端会按自己的策略保留内容。MCP Events 通过另一条路径传输自己的预览，此字段不改变其行为。
+`includeText` 默认 `false`，邮件只带事件类型与相应的会话、时间和标识信息。设为 `true` 时额外包含最多 2048 个 UTF-16 码元的文本预览。邮箱服务商及接收端会按自己的策略保留内容。MCP Events 通过另一条路径传输自己的预览，此字段不改变其行为。
 
 </details>
 
 ## 5　检查和启动
 
-向导保存后可直接运行。离线检查只读 JSON，在线检查按配置验证 QQ 在线状态、HTTP Bearer 格式和邮件服务授权。Microsoft 使用缓存中的有效授权或尝试续期。这两种检查都不会发信。
+向导保存后可直接运行。离线检查只读 JSON，在线检查按配置验证平台在线状态、HTTP Bearer 格式或 ChatGPT 元数据、邮件服务授权。Microsoft 和 Gmail 可按需刷新加密缓存。这两种检查都不会发信。
 
 ```bash
 node dist/cli.js doctor --offline
@@ -143,16 +171,18 @@ node dist/cli.js doctor
 
 如果需要实际验证投递，可手动执行 `node dist/cli.js test-mail`。该命令会向配置的 Dot 地址发送一封固定内容的测试邮件，不含 QQ 消息。服务商接受请求后还需在收件端确认。
 
-运行 `pnpm start`，按[部署手册](deployment.md)连接 MCP 客户端。配置了 QQ 时，另开终端执行 `pnpm run status` 检查。`snowluma.state` 显示 QQ 连接状态，随服务启动的 HTTP 前端会报告 `mcp.state` 和 `mcp.url`。按 Ctrl+C 一起停止。不要把实际配置、环境变量、URL 查询串、回调密钥或账号信息贴进问题报告。
+运行 `pnpm start`，按[部署手册](deployment.md)连接 MCP 客户端。配置了平台时，另开终端执行 `pnpm run status --check` 检查。`snowluma.state` 和 `telegram.state` 显示各自的连接状态，随服务启动的 HTTP 前端会报告 `mcp.state` 和 `mcp.url`。按 Ctrl+C 一起停止。不要把实际配置、环境变量、URL 查询串、回调密钥或账号信息贴进问题报告。
 
 | 现象 | 下一步 |
 | --- | --- |
 | `ECONNRESET` | 连接被重置。运行 `pnpm run doctor` 重试，持续失败时检查网络和 WebSocket 服务。 |
-| HTTP 401/403 或握手失败 | 核对正向 WS 路径、Bearer、代理转发和 TLS。MCP HTTP 也要求独立 Bearer，不接收浏览器 Origin。 |
+| HTTP 401/403 或握手失败 | 核对正向 WS 路径、Bearer、代理转发和 TLS。核对本机 Bearer 或远程 OAuth 模式，MCP 端点不接收浏览器 Origin。 |
 | 本机端口已被占用 | 检查是否已启动 HTTP 前端，或在向导中更换端口后重新运行 `pnpm start`。 |
 | QQ 未就绪 | 查看 `status` 中的 `snowluma.problem`，核对登录账号、在线状态和服务端动作权限。 |
 | 订阅失败 `-32015` | 检查回调域名限制、公开 DNS、证书及挑战响应。不能指向本机、私网或跳转。 |
 | 提示配置不一致 | 确认前端和 daemon 使用同一份平台及通知设置。改动后按[部署顺序](deployment.md)重启。 |
 | Microsoft 登录或续期失败 | 核对应用 ID 和公共客户端设置，重新进入邮件配置登录。组织策略可能限制设备码或发件授权。 |
+| Telegram 409 | 检查 webhook 和其他轮询进程，避免抢占机器人的更新队列。 |
+| Google 登录或续期失败 | 核对桌面客户端、发件范围与外部测试模式有效期，按 [Gmail 说明](gmail.md)重新授权。 |
 | SMTP 连接失败 | 检查授权码、发件地址、端口和 TLS 模式。服务商要求 OAuth 时不要改为明文。 |
 | 私有目录权限异常 | 确认 `.imdot` 归当前用户所有且为 0700，订阅文件应为 0600。读取失败时不会覆盖原文件。 |

@@ -1,12 +1,19 @@
 import { spawn } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { PublicClientApplication, type AuthenticationResult } from "@azure/msal-node";
+import {
+  PublicClientApplication,
+  type AuthenticationResult,
+  type INetworkModule,
+  type NetworkRequestOptions,
+  type NetworkResponse,
+} from "@azure/msal-node";
 import { z } from "zod";
 import type { Context, MicrosoftConfig } from "./config.js";
 import { commit, readLocal, setting, type Update } from "./credentials.js";
 import { PublicError } from "./errors.js";
 import { prepareDir } from "./ipc.js";
+import { MailFailure, retryAfter, withMailTimeout } from "./mail-transport.js";
 import { microsoftPage } from "./microsoft-page.js";
 
 // imdot's public Entra registration. Desktop and device flows use no client secret.
@@ -15,9 +22,12 @@ export const cacheKeyName = "IMDOT_MICROSOFT_CACHE_KEY";
 const scopes = ["Mail.Send", "offline_access", "email"];
 const reauthorize = () => new PublicError("Microsoft 授权失效或缓存不可用，请重新运行 setup 授权。");
 
-function client(clientId: string) {
+function client(clientId: string, networkClient?: INetworkModule) {
+  if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0")
+    throw new PublicError("Microsoft 需要启用 TLS 证书校验。");
   return new PublicClientApplication({
     auth: { clientId, authority: "https://login.microsoftonline.com/common" },
+    ...(networkClient ? { system: { networkClient } } : {}),
   });
 }
 
@@ -142,8 +152,80 @@ export function encryptedCache(ctx: Storage, identity: Identity, data: string, k
   return { path, before: readLocal(path), after };
 }
 
-async function accessToken(ctx: Context, config: MicrosoftConfig) {
-  const app = client(config.clientId);
+// MSAL's default refresh POST does not accept an abort signal. Bound the shared
+// silent acquisition, including its response body, without timing out setup.
+function silentNetwork(signal: AbortSignal) {
+  // MSAL replaces exceptions from the network module with its own error. Keep
+  // the classified failure (including Retry-After) local to this acquisition.
+  let failure: MailFailure | undefined;
+  function unavailable(temporary: boolean, headers?: Headers): never {
+    failure = temporary
+      ? new MailFailure("temporary", "Microsoft 授权服务暂不可用，尚未发件。", {
+          retryAfterMs: headers && retryAfter(headers),
+        })
+      : new MailFailure("rejected", "无法连接 Microsoft 授权服务，请检查网络及 TLS，尚未发件。");
+    throw failure;
+  }
+
+  async function request<T>(
+    method: "GET" | "POST",
+    url: string,
+    options?: NetworkRequestOptions,
+    requestSignal = signal,
+  ): Promise<NetworkResponse<T>> {
+    failure = undefined;
+    const response = await fetch(url, {
+      method,
+      headers: options?.headers,
+      body: method === "POST" ? options?.body : undefined,
+      redirect: "error",
+      signal: requestSignal,
+    }).catch((error: unknown) => {
+      const cause = error instanceof Error ? (error.cause as NodeJS.ErrnoException | undefined) : undefined;
+      const temporary =
+        requestSignal.reason?.name === "TimeoutError" ||
+        [
+          "EAI_AGAIN",
+          "ECONNREFUSED",
+          "ECONNRESET",
+          "ETIMEDOUT",
+          "ENETUNREACH",
+          "EHOSTUNREACH",
+          "UND_ERR_CONNECT_TIMEOUT",
+          "UND_ERR_HEADERS_TIMEOUT",
+          "UND_ERR_SOCKET",
+        ].includes(cause?.code ?? "");
+      unavailable(temporary);
+    });
+    if ([429, 500, 502, 503, 504].includes(response.status)) {
+      void response.body?.cancel().catch(() => {});
+      unavailable(true, response.headers);
+    }
+    return {
+      headers: Object.fromEntries(response.headers),
+      body: (await response.json().catch((error) => {
+        if (requestSignal.reason?.name === "TimeoutError") unavailable(true);
+        throw error;
+      })) as T,
+      status: response.status,
+    };
+  }
+  const networkClient: INetworkModule = {
+    sendGetRequestAsync: (url, options, timeout) =>
+      withMailTimeout(signal, timeout, (deadline) => request("GET", url, options, deadline)),
+    sendPostRequestAsync: (url, options) => request("POST", url, options),
+  };
+  return {
+    networkClient,
+    get failure() {
+      return failure;
+    },
+  };
+}
+
+async function accessToken(ctx: Context, config: MicrosoftConfig, signal: AbortSignal) {
+  const network = silentNetwork(signal);
+  const app = client(config.clientId, network.networkClient);
   const cache = app.getTokenCache();
   const key = setting(ctx.file, cacheKeyName);
   const before = readLocal(cachePath(ctx, config));
@@ -166,6 +248,7 @@ async function accessToken(ctx: Context, config: MicrosoftConfig) {
       scopes: ["Mail.Send"],
       authority: "https://login.microsoftonline.com/" + account.tenantId,
     });
+    signal.throwIfAborted();
     if (checkGrant(result).homeAccountId !== config.accountId || !result) throw reauthorize();
     if (!result.fromCache) {
       const update = encryptedCache(ctx, config, cache.serialize(), key);
@@ -174,14 +257,18 @@ async function accessToken(ctx: Context, config: MicrosoftConfig) {
     }
     return result.accessToken;
   } catch (error) {
-    throw authError(error);
+    throw network.failure ?? authError(error);
   }
 }
 
 export function microsoftTransport(ctx: Context, config: MicrosoftConfig) {
+  const stop = new AbortController();
   let pending: Promise<string> | undefined;
   function token() {
-    return (pending ??= accessToken(ctx, config).finally(() => {
+    stop.signal.throwIfAborted();
+    return (pending ??= withMailTimeout(stop.signal, 30_000, (signal) =>
+      accessToken(ctx, config, signal),
+    ).finally(() => {
       pending = undefined;
     }));
   }
@@ -189,33 +276,55 @@ export function microsoftTransport(ctx: Context, config: MicrosoftConfig) {
     async verify() {
       await token();
     },
-    async send(message: { subject: string; text: string; to: string }) {
-      const bearer = await token();
+    async send(message: { subject: string; text: string; to: string }, submitting?: () => void) {
+      const bearer = await token().catch((error) => {
+        if (error instanceof MailFailure) throw error;
+        throw new MailFailure("rejected", reauthorize().message);
+      });
+      stop.signal.throwIfAborted();
+      submitting?.();
+      let response: Response;
       try {
-        const response = await fetch("https://graph.microsoft.com/v1.0/me/sendMail", {
-          method: "POST",
-          redirect: "error",
-          signal: AbortSignal.timeout(60_000),
-          headers: { Authorization: "Bearer " + bearer, "Content-Type": "application/json" },
-          body: JSON.stringify({
-            message: {
-              subject: message.subject,
-              body: { contentType: "Text", content: message.text },
-              toRecipients: [{ emailAddress: { address: message.to } }],
-            },
-            saveToSentItems: true,
+        response = await withMailTimeout(stop.signal, 60_000, (signal) =>
+          fetch("https://graph.microsoft.com/v1.0/me/sendMail", {
+            method: "POST",
+            redirect: "error",
+            signal,
+            headers: { Authorization: "Bearer " + bearer, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              message: {
+                subject: message.subject,
+                body: { contentType: "Text", content: message.text },
+                toRecipients: [{ emailAddress: { address: message.to } }],
+              },
+              saveToSentItems: true,
+            }),
           }),
-        });
-        await response.body?.cancel();
-        if (response.status === 401) throw reauthorize();
-        if (response.status !== 202)
-          throw new PublicError("Microsoft Graph 未接受发件请求（HTTP " + response.status + "）。");
-        return { copyFailed: false };
-      } catch (error) {
-        if (error instanceof PublicError) throw error;
-        throw new PublicError("Microsoft Graph 连接失败或超时，发件结果未知，请先检查已发送邮件。");
+        );
+      } catch {
+        throw new MailFailure(
+          "unknown",
+          "Microsoft Graph 连接失败或超时，发件结果未知，请先检查已发送邮件。",
+        );
       }
+      // The status line decides acceptance. Body cleanup cannot change a 202.
+      void response.body?.cancel().catch(() => {});
+      const { status } = response;
+      if (status === 202) return { copyFailed: false };
+      if (status === 401) throw new MailFailure("rejected", reauthorize().message);
+      if (status === 429)
+        throw new MailFailure("temporary", "Microsoft Graph 限流（HTTP 429），未接受发件请求。", {
+          retryAfterMs: retryAfter(response.headers),
+        });
+      if (status >= 400 && status < 500 && status !== 408)
+        throw new MailFailure("rejected", "Microsoft Graph 未接受发件请求（HTTP " + status + "）。");
+      throw new MailFailure(
+        "unknown",
+        "Microsoft Graph 发件结果未知（HTTP " + status + "），请先检查已发送邮件。",
+      );
     },
-    close() {},
+    close() {
+      stop.abort();
+    },
   };
 }

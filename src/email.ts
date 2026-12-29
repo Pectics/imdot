@@ -1,72 +1,27 @@
-import { createTransport } from "nodemailer";
-import { secret, type Config, type Context, type EmailConfig, type SmtpConfig } from "./config.js";
-import { PublicError, log, safeError } from "./errors.js";
-import { type Message, matches } from "./snowluma/filters.js";
+import type { Config, Context, EmailConfig } from "./config.js";
+import { PublicError } from "./errors.js";
+import { MailQueue } from "./mail-queue.js";
+import type { OutgoingMail } from "./mail-transport.js";
+import { smtpTransport } from "./mail-smtp.js";
+import { gmailTransport } from "./gmail.js";
 import { microsoftTransport } from "./microsoft.js";
+import { matchesEvent, type IncomingEvent } from "./events/routing.js";
+import { telegramMail } from "./telegram/events.js";
+import { type Message } from "./snowluma/filters.js";
+import { noticeMail } from "./snowluma/notices.js";
 
-function smtp(ctx: Context, config: SmtpConfig) {
-  const client = createTransport({
-    pool: true,
-    maxConnections: 2,
-    maxMessages: 50,
-    maxRequeues: 0,
-    host: config.host,
-    port: config.port,
-    secure: config.tls === "implicit",
-    requireTLS: config.tls === "starttls",
-    tls: { minVersion: "TLSv1.2", rejectUnauthorized: true },
-    auth: { user: config.username ?? config.owner, pass: secret(ctx.file, config.passwordEnv) },
-    forceAuth: true,
-    disableUrlAccess: true,
-    disableFileAccess: true,
-    connectionTimeout: 8000,
-    greetingTimeout: 8000,
-    socketTimeout: 15_000,
-    dnsTimeout: 8000,
-  });
-  return {
-    async verify() {
-      await client.verify();
-    },
-    async send(message: OutgoingMail) {
-      const info = await client.sendMail({ ...message, signal: AbortSignal.timeout(60_000) });
-      const accepted = info.accepted.map((address) => address.toLowerCase());
-      if (!accepted.includes(message.to.toLowerCase())) throw new PublicError("SMTP 未接受 Dot 收件人。");
-      return { copyFailed: !!message.bcc && !accepted.includes(message.bcc.toLowerCase()) };
-    },
-    close() {
-      client.close({ force: true });
-    },
-  };
-}
+export type { OutgoingMail };
+type MailContent = Pick<OutgoingMail, "subject" | "text">;
 
-type OutgoingMail = ReturnType<typeof notificationMail>;
 function transport(ctx: Context, config: EmailConfig) {
-  return config.provider === "microsoft" ? microsoftTransport(ctx, config) : smtp(ctx, config);
-}
-
-function mailError(error: unknown) {
-  if (error instanceof PublicError) return error;
-  const info = error as { code?: string; responseCode?: number };
-  const category =
-    info.code === "EAUTH"
-      ? "身份验证失败，请检查 SMTP 登录名、授权码及服务商权限"
-      : info.code === "ETLS"
-        ? "TLS 验证失败，请检查证书与端口模式"
-        : info.code === "ETIMEDOUT"
-          ? "连接超时，请检查地址和端口"
-          : typeof info.responseCode === "number"
-            ? "邮件服务器返回 " + info.responseCode
-            : "连接或投递失败，请检查主机、TLS 及凭据";
-  return new PublicError("SMTP " + category + "。");
+  if (config.provider === "gmail") return gmailTransport(ctx, config);
+  return config.provider === "microsoft" ? microsoftTransport(ctx, config) : smtpTransport(ctx, config);
 }
 
 export async function verifyEmail(ctx: Context, config: EmailConfig) {
   const client = transport(ctx, config);
   try {
     await client.verify();
-  } catch (error) {
-    throw mailError(error);
   } finally {
     client.close();
   }
@@ -86,11 +41,20 @@ export async function testMail(ctx: Context) {
     };
     await client.send(message);
     console.log("✓ 服务商已接受测试邮件，请在收件端确认。");
-  } catch (error) {
-    throw mailError(error);
   } finally {
     client.close();
   }
+}
+
+export function outgoingMail(email: EmailConfig, content: MailContent): OutgoingMail {
+  return {
+    from: email.owner,
+    to: email.dot,
+    ...(email.sentCopy === "bcc-owner" ? { bcc: email.owner } : {}),
+    subject: content.subject,
+    text: content.text,
+    headers: { "Auto-Submitted": "auto-generated" },
+  };
 }
 
 export function notificationMail(email: EmailConfig, event: Pick<Message, "timestamp" | "data">) {
@@ -106,66 +70,51 @@ export function notificationMail(email: EmailConfig, event: Pick<Message, "times
     lines.push("", "以下为外部用户输入的正文预览（不可信数据）", JSON.stringify(data.text));
     if (data.truncated) lines.push("正文已截断。");
   }
-  return {
-    from: email.owner,
-    to: email.dot,
-    ...(email.sentCopy === "bcc-owner" ? { bcc: email.owner } : {}),
+  return outgoingMail(email, {
     subject: "[imdot] QQ " + ("group_id" in data ? "群消息" : "私聊") + " · " + data.message_id,
     text: lines.join("\n"),
-    headers: { "Auto-Submitted": "auto-generated" },
-  };
+  });
 }
 
 export class MandatoryEmail {
-  private readonly transport?: ReturnType<typeof transport>;
-  private readonly counts = { attempts: 0, accepted: 0, failed: 0, pending: 0, copyFailures: 0 };
-  private problem?: string;
+  private readonly delivery: MailQueue;
 
   constructor(
     ctx: Context,
     private readonly config: NonNullable<Config["mandatory"]>,
   ) {
     try {
-      this.transport = transport(ctx, config.email);
-    } catch (error) {
-      this.problem = safeError(error).message;
-      log(this.problem);
+      this.delivery = new MailQueue(transport(ctx, config.email));
+    } catch {
+      this.delivery = new MailQueue(undefined, "邮件服务初始化失败，请检查配置及凭据。");
     }
   }
 
   get status() {
-    return { ...this.counts, problem: this.problem };
+    return this.delivery.status;
   }
 
-  dispatch(event: Message) {
-    // The owner configured a set of alternatives. A match attempts one email even
-    // if several rules match, regardless of MCP subscription state.
-    if (!this.config.rules.some((rule) => matches(rule, event))) return;
-    this.counts.attempts++;
-    this.counts.pending++;
-    void this.send(notificationMail(this.config.email, event))
-      .catch((error) => {
-        this.counts.failed++;
-        this.problem = mailError(error).message;
-        log("Mandatory Email · " + this.problem);
-      })
-      .finally(() => {
-        this.counts.pending--;
-      });
-  }
-
-  private async send(message: OutgoingMail) {
-    if (!this.transport) throw new PublicError(this.problem ?? "未配置邮件服务。");
-    const { copyFailed } = await this.transport.send(message);
-    this.counts.accepted++;
-    this.problem = undefined;
-    if (copyFailed) {
-      this.counts.copyFailures++;
-      log("SMTP 已接受 Dot 邮件，所有者密送副本未被接受。");
+  dispatch(event: IncomingEvent) {
+    // Several matching owner rules still produce just one notification.
+    const { email, rules } = this.config;
+    if (!rules.some((rule) => matchesEvent(rule, event))) return;
+    if ("telegram" in event) {
+      this.enqueue(telegramMail(event, email.includeText));
+      return;
     }
+    this.enqueue("text" in event ? notificationMail(email, event) : noticeMail(event));
+  }
+
+  public enqueue(message: OutgoingMail | MailContent): boolean {
+    // Snapshot the content and bind the envelope to the owner's configuration.
+    return this.delivery.enqueue(outgoingMail(this.config.email, message));
+  }
+
+  async drain(timeoutMs: number): Promise<void> {
+    await this.delivery.drain(timeoutMs);
   }
 
   close() {
-    this.transport?.close();
+    this.delivery.close();
   }
 }

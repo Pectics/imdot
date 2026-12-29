@@ -1,131 +1,224 @@
 import { randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
 import { type SnowLumaConfig } from "../config.js";
 import { PublicError, log, safeError } from "../errors.js";
-import { matches, type Message } from "../snowluma/filters.js";
+import type { TelegramConfig } from "../telegram/config.js";
+
+import { matchesEvent, type IncomingEvent } from "./routing.js";
 import { eventName, parseSubscription, subscriptionId } from "./protocol.js";
-import { SubscriptionStore, type Subscription } from "./store.js";
-import { CallbackVerifier, callbackUrl, httpsPost, type Post } from "./webhook.js";
+import { WebhookQueue } from "./queue.js";
+import { grantId, SubscriptionStore } from "./store.js";
+import {
+  CallbackVerifier,
+  callbackReason,
+  callbackUrl,
+  httpsPost,
+  postWithDeadline,
+  type Post,
+} from "./webhook.js";
 
 const maxRetries = 2;
 const rotationWindow = 300_000;
+type Mutation = { controller: AbortController; pending: Promise<unknown> };
+type Revision = { generation: symbol; blocked: boolean };
+type Failure = "queue_full" | "internal" | "http" | ReturnType<typeof callbackReason>;
 
 export class McpEvents {
   private readonly store: SubscriptionStore;
   private readonly verify: CallbackVerifier;
   private readonly timer: NodeJS.Timeout;
   private readonly owner: number;
-  private closed = false;
-  private readonly mutations = new Map<string, Promise<unknown>>();
-  private readonly queue: Array<() => Promise<void>> = [];
-  private readonly generations = new Map<string, symbol>();
-  private readonly counts = { attempts: 0, accepted: 0, failed: 0, skipped: 0, pending: 0 };
+  private stopping = false;
+  private readonly mutations = new Map<string, Mutation>();
+  private readonly revisions = new Map<string, Revision>();
+  private readonly removals = new Set<string>();
+  private readonly queue = new WebhookQueue((reason) => this.fail(reason));
+  private readonly counts = {
+    attempts: 0,
+    accepted: 0,
+    failed: 0,
+    skipped: 0,
+    retries: 0,
+    exhausted: 0,
+    timeouts: 0,
+    dropped: 0,
+  };
   private problem?: string;
-  private removalProblem?: string;
-  private running = 0;
+  private storageProblem?: string;
+  private lastFailure?: { at: string; reason: Failure; status?: number };
+  private nextLog = 0;
 
   constructor(
     dir: string,
-    private readonly config: SnowLumaConfig,
+    private readonly config: SnowLumaConfig | TelegramConfig,
     private readonly authorized: () => boolean,
     private readonly post: Post = httpsPost(config.callbackHosts),
+    private readonly grantActive: (grant: string) => boolean | number = () => false,
   ) {
-    if (!config.events || !config.selfId) throw new PublicError("MCP Events 未配置。", -32601);
-    this.owner = config.selfId;
-    this.store = new SubscriptionStore(dir, this.owner);
+    const owner = "botId" in config ? config.botId : config.selfId;
+    if (!config.events || !owner) throw new PublicError("MCP Events 未配置。", -32601);
+    this.owner = owner;
+    this.store = new SubscriptionStore(dir, owner, "botId" in config);
     this.verify = new CallbackVerifier(post);
-    for (const row of this.store.values()) this.generations.set(row.id, Symbol());
-    this.timer = setInterval(() => {
+    for (const row of this.store.values()) {
+      // 域名限制可能在停机期间改变。保留原记录供客户端取消或所有者恢复配置。
+      let blocked = false;
       try {
-        this.prune();
-      } catch (error) {
-        this.problem = safeError(error).message;
-        log(this.problem);
+        callbackUrl(row.url, config.callbackHosts);
+      } catch {
+        blocked = true;
       }
-    }, 30_000);
+      this.revisions.set(row.id, { generation: Symbol(), blocked });
+    }
+    this.maintain();
+    this.timer = setInterval(() => this.maintain(), 30_000);
     this.timer.unref();
   }
 
   get status() {
     let subscriptions = 0;
-    let pendingRemovals = 0;
+    let suspended = 0;
+    let blocked = 0;
+    const now = Date.now();
     for (const row of this.store.values()) {
-      if (!this.generations.has(row.id)) pendingRemovals++;
-      else if (row.expires > Date.now()) subscriptions++;
+      const revision = this.revisions.get(row.id);
+      if (!revision || row.expires <= now) continue;
+      if (!this.granted(row.grant)) suspended++;
+      else if (revision.blocked) blocked++;
+      else subscriptions++;
     }
+    const queue = this.queue.status;
     return {
       subscriptions,
-      pendingRemovals,
+      suspended,
+      blocked,
+      pendingRemovals: this.removals.size,
+      ...queue,
       ...this.counts,
-      problem: pendingRemovals ? this.removalProblem : this.problem,
+      skipped: this.counts.skipped + queue.cancelled + queue.aborted,
+      problem: this.storageProblem ?? this.problem,
+      lastFailure: this.lastFailure,
     };
   }
 
-  private revoke(id: string) {
-    // Stop dispatch and retries immediately, even when the disk is full. An RPC
-    // only succeeds after the deletion is durable. Retry failed removals in prune.
-    this.generations.delete(id);
+  // A renewable connection can outlive its access token. Bound the granted
+  // TTL to the authorization itself, including when it was shortened.
+  private grantExpiry(grant?: string) {
+    if (grant === undefined) return Infinity;
     try {
-      this.store.delete(id);
-      if (this.problem === this.removalProblem) this.problem = undefined;
-    } catch (error) {
-      this.removalProblem = safeError(error).message;
-      throw error;
+      const value = this.grantActive(grant);
+      if (value === true) return Infinity;
+      return typeof value === "number" && Number.isSafeInteger(value) ? value : 0;
+    } catch {
+      return 0;
     }
+  }
+
+  private granted(grant?: string) {
+    return this.grantExpiry(grant) > Date.now();
+  }
+
+  private mute(id: string) {
+    const revision = this.revisions.get(id);
+    if (!revision) return;
+    this.revisions.delete(id);
+    this.removals.add(id);
+    this.queue.cancel(revision.generation);
   }
 
   private prune() {
     const now = Date.now();
-    for (const row of this.store.values()) if (!this.generations.has(row.id)) this.revoke(row.id);
-    this.store.prune(now);
     this.verify.prune(now);
-    for (const id of this.generations.keys()) if (!this.store.active(id, now)) this.generations.delete(id);
-  }
-
-  async change(params: unknown, cancel: boolean) {
-    const { url, rule, secret, ttlMs, truncated } = parseSubscription(params, cancel);
-    const id = subscriptionId(this.owner, url, rule);
-    // Serialize mutations of one subscription, including cancellation during verification.
-    const prior = this.mutations.get(id);
-    const mutate = async (): Promise<Record<string, unknown>> => {
-      if (cancel) {
-        this.revoke(id);
-        return {};
-      }
-      if (!this.authorized() || this.closed || !secret) throw new PublicError("QQ 账号尚未就绪，无法订阅。");
-      callbackUrl(url, this.config.callbackHosts);
-      const destination = { id, url, secret };
-      await this.verify.verify(this.owner, destination);
-      if (!this.authorized() || this.closed) throw new PublicError("QQ 连接已断开，请重新订阅。");
-      this.prune();
-      const now = Date.now();
-      const old = this.store.active(id, now);
-      const previous =
-        old && old.secret !== secret ? { secret: old.secret, until: now + rotationWindow } : old?.previous;
-      const expires = now + ttlMs;
-      this.store.set({ ...destination, owner: this.owner, rule, expires, previous });
-      if (!old) this.generations.set(id, Symbol());
-      return { id, refreshBefore: new Date(expires).toISOString(), cursor: null, truncated };
-    };
-    const pending = prior ? prior.then(mutate, mutate) : mutate();
-    this.mutations.set(id, pending);
+    for (const row of this.store.values()) if (row.expires <= now) this.mute(row.id);
+    // 先停发，后一次性提交删除。写盘失败时保留待删除集合，重复取消也会重试。
     try {
-      return await pending;
-    } finally {
-      if (this.mutations.get(id) === pending) this.mutations.delete(id);
+      this.store.prune(now, this.removals);
+      this.removals.clear();
+      this.storageProblem = undefined;
+    } catch (error) {
+      this.storageProblem = safeError(error).message;
+      throw error;
     }
   }
 
-  dispatch(event: Message) {
-    if (this.closed || event.data.self_id !== this.owner || !this.authorized()) return;
+  private maintain() {
+    try {
+      this.prune();
+    } catch {
+      this.report("订阅文件清理失败，请检查磁盘空间和 .imdot 权限。");
+    }
+  }
+
+  async change(params: unknown, cancel: boolean, grant?: string) {
+    if (this.stopping) throw new PublicError("MCP Events 正在停止。");
+    const { url, rule, secret, ttlMs, truncated } = parseSubscription(params, cancel);
+    const isBot = "botId" in this.config;
+    if (isBot !== "telegram" in rule) throw new PublicError("此平台未启用该事件。", -32602);
+    const id = subscriptionId(this.owner, url, rule);
+    if (grant !== undefined && (!grantId.safeParse(grant).success || !this.granted(grant)))
+      throw new PublicError("OAuth 授权无效，请重新授权。");
+    const prior = this.mutations.get(id);
+    if (cancel) {
+      // 取消不排在网络验证之后，也不能让之前排队的刷新在取消后重新写入。
+      prior?.controller.abort();
+      this.mutations.delete(id);
+      this.mute(id);
+      this.prune();
+      return {};
+    }
+
+    const controller = prior?.controller ?? new AbortController();
+    const { signal } = controller;
+    const mutate = async (): Promise<Record<string, unknown>> => {
+      if (signal.aborted) throw new PublicError("订阅变更已取消。");
+      if (!this.authorized() || !secret) throw new PublicError("平台账号尚未就绪，无法订阅。");
+      if (!this.granted(grant)) throw new PublicError("OAuth 授权无效，请重新授权。");
+      callbackUrl(url, this.config.callbackHosts);
+      const destination = { id, url, secret };
+      await this.verify.verify(this.owner, destination, signal, grant);
+      if (signal.aborted) throw new PublicError("订阅变更已取消。");
+      if (!this.authorized()) throw new PublicError("平台连接已断开，请重新订阅。");
+      if (!this.granted(grant)) throw new PublicError("OAuth 授权无效，请重新授权。");
+      this.prune();
+      const now = Date.now();
+      const old = this.store.active(id, now);
+      const revision = this.revisions.get(id);
+      const sameGrant = old && old.grant === grant;
+      const previous = sameGrant
+        ? old.secret !== secret
+          ? { secret: old.secret, until: now + rotationWindow }
+          : old.previous
+        : undefined;
+      const expires = Math.min(now + ttlMs, this.grantExpiry(grant));
+      if (expires <= now) throw new PublicError("OAuth 授权已失效，请重新授权。");
+      this.store.set({ ...destination, owner: this.owner, grant, rule, expires, previous });
+      // 仅同一授权的连续续期可继承队列和旧签名。
+      const generation = sameGrant && revision ? revision.generation : Symbol();
+      this.revisions.set(id, { generation, blocked: false });
+      if (revision && revision.generation !== generation) this.queue.cancel(revision.generation);
+      return { id, refreshBefore: new Date(expires).toISOString(), cursor: null, truncated };
+    };
+    const pending = prior ? prior.pending.then(mutate, mutate) : mutate();
+    this.mutations.set(id, { controller, pending });
+    try {
+      return await pending;
+    } finally {
+      if (this.mutations.get(id)?.pending === pending) this.mutations.delete(id);
+    }
+  }
+
+  dispatch(event: IncomingEvent) {
+    const owner = "telegram" in event ? event.data.bot_id : event.data.self_id;
+    if (this.stopping || owner !== this.owner || !this.authorized()) return;
     for (const sub of this.store.values()) {
-      const generation = this.generations.get(sub.id);
-      if (!generation || sub.expires <= Date.now() || !matches(sub.rule, event)) continue;
-      if (this.queue.length >= 1024) {
-        this.fail("Webhook 待投递队列已满，丢弃本次事件。");
+      const revision = this.revisions.get(sub.id);
+      if (!revision || sub.expires <= Date.now()) continue;
+      if (!matchesEvent(sub.rule, event)) continue;
+      if (revision.blocked || !this.granted(sub.grant)) {
+        this.counts.skipped++;
         continue;
       }
-      const id = sub.id;
+      const { id } = sub;
+      const { generation } = revision;
       const eventId = "evt_" + randomUUID();
       const body = JSON.stringify({
         eventId,
@@ -134,73 +227,93 @@ export class McpEvents {
         data: event.data,
         cursor: null,
       });
-      this.counts.pending++;
-      this.queue.push(() => this.deliver(id, generation, eventId, body));
-    }
-    this.drain();
-  }
-
-  private drain() {
-    while (!this.closed && this.running < 8 && this.queue.length > 0) {
-      const job = this.queue.shift()!;
-      this.running++;
-      void job()
-        .catch((error) => this.fail(safeError(error).message))
-        .finally(() => {
-          this.running--;
-          this.counts.pending--;
-          this.drain();
-        });
+      this.queue.enqueue(generation, sub.url, (signal, attempt) =>
+        this.deliver(id, generation, eventId, body, signal, attempt),
+      );
     }
   }
 
-  private fail(message: string) {
-    this.counts.failed++;
-    this.problem = message;
+  private report(message: string) {
+    const now = Date.now();
+    if (now < this.nextLog) return;
+    this.nextLog = now + 5000;
     log("MCP Events · " + message);
   }
 
-  private current(id: string, generation: symbol): Subscription | undefined {
-    if (this.closed || !this.authorized() || this.generations.get(id) !== generation) return;
-    return this.store.active(id);
+  private fail(reason: Failure, status?: number) {
+    this.counts.failed++;
+    this.lastFailure = { at: new Date().toISOString(), reason, status };
+    if (reason === "queue_full") {
+      this.counts.dropped++;
+      this.problem = "Webhook 待投递队列已满，已丢弃事件。";
+    } else if (reason === "http") this.problem = "回调端点返回 HTTP " + status + "。";
+    else this.problem = "Webhook 回调失败（" + reason + "）。";
+    this.report(this.problem);
   }
 
-  private async deliver(id: string, generation: symbol, eventId: string, body: string) {
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      if (attempt) await delay(1000 * 2 ** (attempt - 1));
-      const row = this.current(id, generation);
-      if (!row) {
-        this.counts.skipped++;
-        return;
-      }
-      this.counts.attempts++;
-      let status: number;
-      try {
-        status = (await this.post(row, eventId, body, false)).status;
-      } catch (error) {
-        const { message, reason } = safeError(error);
-        if (attempt < maxRetries && (reason === "timeout" || reason === "connection_failed")) continue;
-        this.fail(message);
-        return;
-      }
-      if (status >= 200 && status < 300) {
-        this.counts.accepted++;
-        this.problem = undefined;
-        return;
-      }
-      if (status === 410 && this.generations.get(id) === generation && this.store.active(id) === row) {
-        this.revoke(id);
-      }
-      if (attempt === maxRetries || !(status === 408 || status === 429 || status >= 500)) {
-        this.fail("回调端点返回 HTTP " + status + "。");
-        return;
-      }
+  private async deliver(
+    id: string,
+    generation: symbol,
+    eventId: string,
+    body: string,
+    signal: AbortSignal,
+    attempt: number,
+  ) {
+    const revision = this.revisions.get(id);
+    const row = this.store.active(id);
+    if (revision?.generation !== generation || !row || !this.authorized() || !this.granted(row.grant)) {
+      this.counts.skipped++;
+      return;
     }
+    this.counts.attempts++;
+    if (attempt) this.counts.retries++;
+    let status: number | undefined;
+    let reason: Failure = "http";
+    try {
+      const { url, secret, previous } = row;
+      const destination = { id, url, secret, previous };
+      status = (await postWithDeadline(this.post, destination, eventId, body, false, signal)).status;
+    } catch (error) {
+      reason = callbackReason(error);
+    }
+    if (signal.aborted) return;
+    if (status !== undefined && status >= 200 && status < 300) {
+      this.counts.accepted++;
+      this.problem = undefined;
+      return;
+    }
+    if (reason === "timeout") this.counts.timeouts++;
+    const transient =
+      reason === "timeout" ||
+      reason === "connection_failed" ||
+      status === 408 ||
+      status === 425 ||
+      status === 429 ||
+      (status !== undefined && status >= 500);
+    if (transient) {
+      if (attempt < maxRetries) return 1000 * 2 ** attempt;
+      this.counts.exhausted++;
+    }
+    this.fail(reason, status);
+  }
+
+  private stopAccepting() {
+    if (this.stopping) return;
+    this.stopping = true;
+    for (const { controller } of this.mutations.values()) controller.abort();
+    this.mutations.clear();
+    this.verify.close();
+  }
+
+  async drain(timeoutMs: number): Promise<void> {
+    this.stopAccepting();
+    await this.queue.drain(timeoutMs);
   }
 
   close() {
-    this.closed = true;
+    this.stopAccepting();
     clearInterval(this.timer);
-    this.queue.length = 0;
+    this.queue.close();
+    if (this.removals.size) this.maintain();
   }
 }

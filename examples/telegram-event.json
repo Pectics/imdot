@@ -1,0 +1,18 @@
+{
+  "event": {
+    "update_id": 9001,
+    "message": {
+      "message_id": 501,
+      "message_thread_id": 12,
+      "date": 1770000000,
+      "chat": { "id": -1001234567890, "type": "supergroup" },
+      "from": { "id": 6000000002 },
+      "text": "周三讨论新方案。",
+      "reply_to_message": { "message_id": 499, "from": { "id": 7000123456 } }
+    }
+  },
+  "subscription": {
+    "name": "telegram.message",
+    "arguments": { "chat_id": -1001234567890, "reply_to_bot": true }
+  }
+}

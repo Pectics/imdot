@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "mcp": { "transport": "stdio" },
+  "telegram": {
+    "botId": 7000123456,
+    "tokenEnv": "IMDOT_TELEGRAM_TOKEN",
+    "polling": false,
+    "events": false,
+    "writes": []
+  }
+}

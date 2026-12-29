@@ -13,16 +13,25 @@ export interface Destination {
   previous?: { secret: string; until: number };
 }
 
-type Reason =
-  | "invalid_url"
-  | "blocked_address"
-  | "timeout"
-  | "challenge_failed"
-  | "connection_failed"
-  | "redirect"
-  | "payload_too_large";
+const reasons = [
+  "invalid_url",
+  "blocked_address",
+  "timeout",
+  "challenge_failed",
+  "connection_failed",
+  "redirect",
+  "payload_too_large",
+  "cancelled",
+] as const;
+type Reason = (typeof reasons)[number];
 function callbackError(reason: Reason) {
   return new PublicError("Webhook 回调失败（" + reason + "）。", -32015, reason);
+}
+
+// 即使是自定义的投递实现，也只接受固定的错误分类，不转发异常消息。
+export function callbackReason(error: unknown): Reason {
+  if (error instanceof PublicError) return reasons.find((r) => r === error.reason) ?? "connection_failed";
+  return "connection_failed";
 }
 
 export function isPublicAddress(address: string): boolean {
@@ -99,7 +108,49 @@ export type Post = (
   id: string,
   body: string,
   verify: boolean,
+  signal?: AbortSignal,
 ) => Promise<{ status: number; body: string }>;
+
+const timeout = 10_000;
+
+async function interruptible<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  const stopped = Promise.withResolvers<never>();
+  const abort = () => stopped.reject(callbackError("cancelled"));
+  if (signal.aborted) abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([work, stopped.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+// 验证与事件使用同一时限，覆盖 DNS、TLS 和挑战响应体。即使底层没有
+// 及时响应 abort，也必须释放队列并发位，忽略迟到的结果。
+export async function postWithDeadline(
+  post: Post,
+  row: Destination,
+  id: string,
+  body: string,
+  verify: boolean,
+  parent: AbortSignal,
+) {
+  if (parent.aborted) throw callbackError("cancelled");
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), timeout);
+  const signal = AbortSignal.any([parent, deadline.signal]);
+  try {
+    const response = await interruptible(post(row, id, body, verify, signal), signal);
+    if (!Number.isInteger(response.status) || response.status < 100 || response.status > 599)
+      throw callbackError("connection_failed");
+    return response;
+  } catch (error) {
+    if (parent.aborted) throw callbackError("cancelled");
+    throw callbackError(deadline.signal.aborted ? "timeout" : callbackReason(error));
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function readResponse(status: number, stream: Readable, verify: boolean) {
   try {
@@ -119,10 +170,9 @@ async function readResponse(status: number, stream: Readable, verify: boolean) {
 }
 
 export function httpsPost(hosts?: string[]): Post {
-  return async (row, id, body, verify) => {
+  return async (row, id, body, verify, signal = AbortSignal.timeout(timeout)) => {
     if (Buffer.byteLength(body) > 256 * 1024) throw callbackError("payload_too_large");
     const url = callbackUrl(row.url, hosts);
-    const signal = AbortSignal.timeout(10_000);
     const headers = signedHeaders(row, id, body);
     try {
       return await new Promise((resolve, reject) => {
@@ -137,41 +187,62 @@ export function httpsPost(hosts?: string[]): Post {
             rejectUnauthorized: true,
             minVersion: "TLSv1.2",
           },
-          (res) => resolve(readResponse(res.statusCode ?? 0, res, verify)),
+          (res) => void readResponse(res.statusCode ?? 0, res, verify).then(resolve, reject),
         );
         req.on("error", reject);
         req.end(body);
       });
     } catch (error) {
-      if (error instanceof PublicError) throw error;
-      if (error instanceof Error && error.cause instanceof PublicError) throw error.cause;
-      throw callbackError(signal.aborted ? "timeout" : "connection_failed");
+      if (signal.aborted) throw callbackError("timeout");
+      throw callbackError(callbackReason(error instanceof Error && error.cause ? error.cause : error));
     }
   };
 }
 
+type Pending = { controller: AbortController; request: Promise<void>; users: number };
+
 export class CallbackVerifier {
   private readonly verified = new Map<string, number>();
-  private readonly pending = new Map<string, Promise<void>>();
+  private readonly pending = new Map<string, Pending>();
 
   constructor(private readonly post: Post) {}
 
-  async verify(owner: number, destination: Destination) {
-    const key = JSON.stringify([owner, destination.url]);
+  async verify(owner: number, destination: Destination, signal?: AbortSignal, grant?: string) {
+    if (signal?.aborted) throw callbackError("cancelled");
+    const key = JSON.stringify([owner, destination.url, grant]);
     const now = Date.now();
     this.prune(now);
     if (this.verified.has(key)) return;
-    const active = this.pending.get(key);
-    if (active) return active;
-    if (this.pending.size >= 16) throw callbackError("timeout");
-    const request = this.challenge(destination);
-    this.pending.set(key, request);
+    let active = this.pending.get(key);
+    if (!active) {
+      if (this.pending.size >= 16) throw callbackError("timeout");
+      const controller = new AbortController();
+      const request = this.challenge(destination, controller.signal).then(() => {
+        if (controller.signal.aborted) throw callbackError("cancelled");
+        if (this.verified.size >= 256) this.verified.clear();
+        this.verified.set(key, Date.now() + 300_000);
+      });
+      active = { controller, request, users: 0 };
+      this.pending.set(key, active);
+    }
+    // 取消时同步解绑，避免紧接着的重订阅复用已作废的挑战。
+    // 同一回调可以被多个筛选条件共用，仅最后一个等待者可终止请求。
+    active.users++;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (--active.users === 0) {
+        this.pending.delete(key);
+        if (signal?.aborted) active.controller.abort();
+      }
+    };
+    signal?.addEventListener("abort", release, { once: true });
     try {
-      await request;
-      if (this.verified.size >= 256) this.verified.clear();
-      this.verified.set(key, Date.now() + 300_000);
+      await (signal ? interruptible(active.request, signal) : active.request);
     } finally {
-      this.pending.delete(key);
+      signal?.removeEventListener("abort", release);
+      release();
     }
   }
 
@@ -179,10 +250,22 @@ export class CallbackVerifier {
     for (const [key, until] of this.verified) if (until <= now) this.verified.delete(key);
   }
 
-  private async challenge(destination: Destination) {
+  close() {
+    for (const { controller } of this.pending.values()) controller.abort();
+    this.verified.clear();
+  }
+
+  private async challenge(destination: Destination, signal: AbortSignal) {
     const challenge = randomBytes(32).toString("base64url");
     const payload = JSON.stringify({ type: "verification", challenge });
-    const response = await this.post(destination, "verify_" + randomUUID(), payload, true);
+    const response = await postWithDeadline(
+      this.post,
+      destination,
+      "verify_" + randomUUID(),
+      payload,
+      true,
+      signal,
+    );
     if (response.status < 200 || response.status >= 300) throw callbackError("challenge_failed");
     let actual: unknown;
     try {

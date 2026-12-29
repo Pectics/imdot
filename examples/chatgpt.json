@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "mcp": {
+    "transport": "http",
+    "port": 8787,
+    "publicOrigin": "https://dot.example.invalid"
+  },
+  "snowluma": {
+    "url": "wss://qq.example.invalid/ws",
+    "selfId": 10001,
+    "reads": ["get_login_info", "get_status", "get_msg", "get_group_msg_history", "get_friend_msg_history"],
+    "writes": [],
+    "writeTargets": { "groups": [20001], "users": [30001] },
+    "events": true
+  },
+  "telegram": {
+    "botId": 7000123456,
+    "writes": [],
+    "writeChatIds": [-1001234567890],
+    "polling": true,
+    "events": true
+  },
+  "mandatory": {
+    "rules": [
+      { "message_type": "group", "group_id": 20001, "at_self": true },
+      { "notice_type": "notify", "sub_type": "poke", "user_id": 30001, "target_self": true },
+      { "telegram": "message", "chat_id": -1001234567890, "message_thread_id": 12 }
+    ],
+    "email": {
+      "provider": "smtp",
+      "host": "smtp.example.invalid",
+      "port": 465,
+      "tls": "implicit",
+      "owner": "owner@example.invalid",
+      "dot": "dot@example.invalid",
+      "includeText": false
+    }
+  }
+}

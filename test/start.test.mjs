@@ -36,8 +36,14 @@ test("start serves authenticated HTTP, QQ and event discovery together and relea
   });
   assert.equal((await post(port, "tools/list", {}, { headers: {} })).status, 401);
   const client = await connect(t, file, port);
-  assert.equal((await client.listTools()).tools.length, 23);
-  assert.equal((await post(port, "events/list")).body.result.events.length, 2);
+  assert.equal((await client.listTools()).tools.length, 53);
+  assert.equal((await post(port, "events/list")).body.result.events.length, 10);
+  const { httpRequests } = await status(t, file);
+  assert.equal(httpRequests["tools/list"].received, 1);
+  assert.equal(httpRequests["events/list"].received, 1);
+  assert.equal(httpRequests["events/list"].lastStatus, 200);
+  assert.ok(Date.parse(httpRequests["events/list"].lastAt));
+  assert.equal(httpRequests["events/subscribe"].received, 0);
   const call = await client.callTool({ name: "snowluma_get_status", arguments: {} });
   assert.equal(call.structuredContent.data.online, true);
 
@@ -81,10 +87,14 @@ test("start fails cleanly before connecting to QQ if HTTP cannot be started", as
 
 test("stdio start leaves the port and protocol to the client", async (t) => {
   const snow = await snowFixture(t);
-  const port = await freePort();
+  // Hold the port during startup, so another test cannot claim it between
+  // an ephemeral-port probe and our assertion that stdio didn't bind it.
+  const held = await bind(0);
+  t.after(() => held.close());
+  const port = held.address().port;
   const file = configFile(t, { version: 1, mcp: { transport: "stdio", port }, snowluma: snow.config });
   const service = await waitForService(t, file);
-  (await bind(port)).close();
+  assert.equal(held.listening, true);
   assert.match(service.capture.stderr, /stdio/);
   const client = await connect(t, file);
   const call = await client.callTool({ name: "snowluma_get_status", arguments: {} });
@@ -116,4 +126,46 @@ test("standalone daemon and HTTP can still restart independently with HTTP selec
   assert.equal(snow.opens, 1);
   await restarted.stop();
   await daemon.stop();
+});
+
+test("normal stop allows an in-flight HTTP write to receive its acknowledgement", async (t) => {
+  const { rpc } = await import("../dist/ipc.js");
+  const { loadConfig } = await import("../dist/config.js");
+  const snow = await snowFixture(t);
+  const port = await freePort();
+  const file = configFile(t, {
+    version: 1,
+    mcp: { transport: "http", port },
+    snowluma: { ...snow.config, timeoutMs: 4000, writes: ["send_private_msg"] },
+  });
+  const service = await waitForService(t, file);
+  const ctx = loadConfig(file);
+  let receipt;
+  snow.respond = ({ action }, reply) => {
+    assert.equal(action, "send_private_msg");
+    receipt = reply;
+  };
+  const pending = post(port, "tools/call", {
+    name: "snowluma_send_private_msg",
+    arguments: { user_id: 222333, message: "PRIVATE_STOP_TEST", idempotency_key: "wait-for-receipt" },
+  });
+  await until(() => !!receipt, "write submitted");
+  const report = await rpc(ctx, "status");
+  assert.equal(report.calls.pending, 1);
+  assert.ok(!JSON.stringify(report).includes("PRIVATE_STOP_TEST"));
+  service.proc.kill("SIGTERM");
+  await until(async () => {
+    try {
+      await rpc(ctx, "status");
+      return false;
+    } catch (error) {
+      assert.match(error.message, /正在停止/);
+      return true;
+    }
+  }, "stop started");
+  receipt({ message_id: -451 });
+  const result = await pending;
+  assert.equal(result.body.result.structuredContent.data.message_id, -451);
+  assert.equal((await service.done).code, 0);
+  assert.equal(snow.calls.filter((call) => call.action === "send_private_msg").length, 1);
 });
