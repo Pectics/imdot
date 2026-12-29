@@ -103,6 +103,11 @@ const microsoftSchema = z.strictObject({
 });
 // Existing v1 configurations without a provider are SMTP.
 const emailSchema = z.union([smtpSchema, microsoftSchema, gmailSchema]);
+const notificationPlatforms = z
+  .array(z.enum(["snowluma", "telegram"]))
+  .min(1)
+  .max(2)
+  .refine((names) => new Set(names).size === names.length, "通知平台不能重复");
 export type MicrosoftConfig = z.infer<typeof microsoftSchema>;
 export type SmtpConfig = z.infer<typeof smtpSchema>;
 
@@ -118,6 +123,12 @@ export const configSchema = z
     mcp: mcpSchema.prefault({}),
     snowluma: qqSchema.optional(),
     telegram: telegramSchema.optional(),
+    notifications: z
+      .strictObject({
+        platforms: notificationPlatforms.describe("所选平台的所有入站会话默认通知，允许 Dot 调整免打扰"),
+        email: emailSchema.optional().describe("与 Mandatory 同时启用时省略，复用 mandatory.email"),
+      })
+      .optional(),
     mandatory: z
       .strictObject({
         rules: z
@@ -128,7 +139,7 @@ export const configSchema = z
       })
       .optional(),
   })
-  .superRefine(({ snowluma, telegram, mandatory, mcp }, ctx) => {
+  .superRefine(({ snowluma, telegram, mandatory, notifications, mcp }, ctx) => {
     if (mcp.publicOrigin && mcp.transport !== "http")
       ctx.addIssue({ code: "custom", path: ["mcp", "publicOrigin"], message: "远程 OAuth 需要 HTTP 传输" });
     if (mcp.publicOrigin && snowluma && !snowluma.selfId)
@@ -142,8 +153,33 @@ export const configSchema = z
         path: ["mandatory", "rules"],
         message: "Telegram 规则需要配置机器人并启用 polling",
       });
-    if (mandatory && mandatory.email.owner.toLowerCase() === mandatory.email.dot.toLowerCase()) {
-      ctx.addIssue({ code: "custom", path: ["mandatory", "email", "dot"], message: "收件人应为 Dot" });
+    if (notifications) {
+      if (!!mandatory === !!notifications.email)
+        ctx.addIssue({
+          code: "custom",
+          path: ["notifications", "email"],
+          message: mandatory ? "已使用 mandatory.email，请移除此项" : "请配置自主通知发件邮箱",
+        });
+      if (notifications.platforms.includes("snowluma") && !snowluma?.selfId)
+        ctx.addIssue({
+          code: "custom",
+          path: ["notifications", "platforms"],
+          message: "QQ 自主通知需要 snowluma.selfId",
+        });
+      if (notifications.platforms.includes("telegram") && !telegram?.polling)
+        ctx.addIssue({
+          code: "custom",
+          path: ["notifications", "platforms"],
+          message: "Telegram 自主通知需要启用 polling",
+        });
+    }
+    const email = mandatory?.email ?? notifications?.email;
+    if (email && email.owner.toLowerCase() === email.dot.toLowerCase()) {
+      ctx.addIssue({
+        code: "custom",
+        path: [mandatory ? "mandatory" : "notifications", "email", "dot"],
+        message: "收件人应为 Dot",
+      });
     }
     if (snowluma && !snowluma.selfId && (snowluma.events || snowluma.writes.length || usesQQ)) {
       ctx.addIssue({
@@ -164,7 +200,7 @@ export const configSchema = z
       mcp.bearerEnv,
       qqEnv,
       telegram?.tokenEnv,
-      mandatory?.email.provider === "smtp" ? mandatory.email.passwordEnv : undefined,
+      email?.provider === "smtp" ? email.passwordEnv : undefined,
       gmailKeyName,
       "IMDOT_MICROSOFT_CACHE_KEY",
       "IMDOT_MICROSOFT_CLIENT_ID",
@@ -176,6 +212,11 @@ export const configSchema = z
 export type Config = z.infer<typeof configSchema>;
 export type SnowLumaConfig = z.infer<typeof qqSchema>;
 export type EmailConfig = z.infer<typeof emailSchema>;
+export type NotificationPlatform = NonNullable<Config["notifications"]>["platforms"][number];
+
+export function notificationEmail(config: Config): EmailConfig | undefined {
+  return config.mandatory?.email ?? config.notifications?.email;
+}
 
 // Pick the matching native branch for diagnostics without echoing input values,
 // arbitrary unknown keys or platform error text.
@@ -238,9 +279,18 @@ export function loadConfig(filename: string) {
   const socket = resolve(dir, "daemon.sock");
   // Prevent a front end with a different account or permission set using a stale daemon.
   // Changing just the HTTP port or MCP transport must not force a QQ reconnect.
-  const { version, snowluma, telegram, mandatory, mcp } = config;
+  const { version, snowluma, telegram, mandatory, notifications, mcp } = config;
   const fingerprint = createHash("sha256")
-    .update(JSON.stringify({ version, snowluma, telegram, mandatory, publicOrigin: mcp.publicOrigin }))
+    .update(
+      JSON.stringify({
+        version,
+        snowluma,
+        telegram,
+        mandatory,
+        notifications,
+        publicOrigin: mcp.publicOrigin,
+      }),
+    )
     .digest("hex");
   return { config, file, dir, socket, fingerprint };
 }

@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { z } from "zod";
-import { hostName, type EmailConfig, type SmtpConfig } from "./config.js";
+import { hostName, notificationEmail, type EmailConfig, type SmtpConfig } from "./config.js";
 import { PublicError, safeError } from "./errors.js";
 import { bundledClientId, type Login } from "./microsoft.js";
 import { authorizeGmail } from "./gmail.js";
@@ -149,9 +149,8 @@ async function gmailSetup(q: Questions, draft: Draft, existing?: EmailConfig) {
   }
 }
 
-export async function emailSetup(q: Questions, draft: Draft) {
-  const previous = draft.config.mandatory;
-  const old = previous?.email;
+export async function mailboxSetup(q: Questions, draft: Draft): Promise<EmailConfig | undefined> {
+  const old = notificationEmail(draft.config);
   for (;;) {
     const provider = await q.choose(
       "发件服务商",
@@ -167,7 +166,7 @@ export async function emailSetup(q: Questions, draft: Draft) {
           description: "使用自己的桌面应用客户端，通过浏览器授权。",
         },
         { value: "smtp", name: "其他邮箱 · SMTP", description: "输入服务器设置和密码或授权码。" },
-        { value: "skip", name: previous ? "保留原配置" : "暂不启用邮件" },
+        { value: "skip", name: old ? "保留原配置" : "暂不启用邮件" },
       ],
       old?.provider,
     );
@@ -199,12 +198,25 @@ export async function emailSetup(q: Questions, draft: Draft) {
               old?.sentCopy,
             ),
           };
+    console.log("  开启正文预览后，邮件和发件副本会包含聊天内容片段。关闭后仍会包含来源、时间等信息。");
     const includeText = await q.yes("附带外部消息正文预览？", old?.includeText);
-    const rules =
-      previous && (await q.yes("保留已有的 " + previous.rules.length + " 条通知规则？", true))
-        ? previous.rules
-        : await ownerRules(q, draft.config);
-    draft.config.mandatory = { email: { ...delivery, dot, includeText }, rules };
-    return;
+    return { ...delivery, dot, includeText };
   }
+}
+
+export async function setupRules(q: Questions, draft: Draft, email: EmailConfig) {
+  const config = draft.config;
+  const eligible = config.snowluma?.selfId ? config : { ...config, snowluma: undefined };
+  draft.setNotifications(email, { rules: await ownerRules(q, eligible) });
+}
+
+export async function emailSetup(q: Questions, draft: Draft) {
+  const { mandatory, notifications } = draft.config;
+  const email = await mailboxSetup(q, draft);
+  if (!email) return;
+  const keep = mandatory
+    ? await q.yes("保留已有的 " + mandatory.rules.length + " 条通知规则？", true)
+    : !!notifications;
+  if (keep) draft.setNotifications(email);
+  else await setupRules(q, draft, email);
 }

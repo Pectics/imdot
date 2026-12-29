@@ -1,5 +1,5 @@
 import { Draft } from "./wizard-draft.js";
-import { emailSetup } from "./wizard-email.js";
+import { emailSetup, mailboxSetup, setupRules } from "./wizard-email.js";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { styleText } from "node:util";
@@ -8,12 +8,15 @@ import {
   bearerPattern,
   hostName,
   loadConfig,
+  notificationEmail,
   parseConfig,
   publicOrigin,
   snowTokenPattern,
   wsUrl,
   writes,
   type Config,
+  type EmailConfig,
+  type NotificationPlatform,
 } from "./config.js";
 import { envPath } from "./credentials.js";
 import { doctor } from "./doctor.js";
@@ -28,7 +31,7 @@ import {
   telegramWriteNames,
   telegramWrites,
 } from "./telegram/config.js";
-import { idList, ownerRules, toId } from "./wizard-rules.js";
+import { idList, toId } from "./wizard-rules.js";
 
 function heading(title: string) {
   console.log("\n" + styleText(["bold", "cyan"], title));
@@ -77,6 +80,16 @@ async function setupMcp(q: Questions, draft: Draft) {
   }
 }
 
+function accountChanged(draft: Draft, platform: NotificationPlatform) {
+  console.log("  账号变更，请重新选择写权限，并核对保留的强制通知规则和目标。");
+  const { notifications } = draft.config;
+  if (!notifications?.platforms.includes(platform)) return;
+  draft.setNotifications(notificationEmail(draft.config)!, {
+    platforms: notifications.platforms.filter((name) => name !== platform),
+  });
+  console.log("  已关闭该平台的自主通知。可在核对配置时为新账号重新开启。");
+}
+
 async function setupQQ(q: Questions, draft: Draft) {
   const old = draft.config.snowluma;
   heading("SnowLuma · 正向 WebSocket");
@@ -104,7 +117,7 @@ async function setupQQ(q: Questions, draft: Draft) {
       "请粘贴不含 Bearer 前缀的访问令牌，长度不超过 4096 个可见 ASCII 字符。",
     );
   const changed = old && old.selfId !== selfId;
-  if (changed) console.log("  登录账号变更，请重新选择写权限，并核对通知规则和目标。");
+  if (changed) accountChanged(draft, "snowluma");
   const enabled = await q.multi(
     "允许的写操作（不选即只读）",
     writes.map((value, i) => ({ value, name: writeNames[i]! })),
@@ -200,7 +213,7 @@ async function setupTelegram(q: Questions, draft: Draft) {
     throw new PublicError("无法从 Telegram 令牌确认机器人 ID，请核对凭据及进程环境。");
   console.log("  机器人 ID  " + botId);
   const changed = old && old.botId !== botId;
-  if (changed) console.log("  机器人变更，请重新选择写权限，并核对通知规则和目标。");
+  if (changed) accountChanged(draft, "telegram");
   const enabled = await q.multi(
     "允许的写操作（不选即只读）",
     telegramWrites.map((value, i) => ({ value, name: telegramWriteNames[i]! })),
@@ -215,8 +228,10 @@ async function setupTelegram(q: Questions, draft: Draft) {
       )
     : old?.writeChatIds;
   console.log("  长轮询会消费此机器人的更新。仅在没有其他消费者或 webhook 时启用。");
-  const required = draft.config.mandatory?.rules.some((rule) => "telegram" in rule);
-  if (required) console.log("  已有 Telegram 邮件规则，需保持长轮询。可在重新设置规则或关闭邮件后停用。");
+  const required =
+    draft.config.mandatory?.rules.some((rule) => "telegram" in rule) ||
+    draft.config.notifications?.platforms.includes("telegram");
+  if (required) console.log("  需保持长轮询。停用前请先移除 Telegram 强制规则并关闭该平台的自主通知。");
   const polling = required || (await q.yes("独占接收 Telegram 更新？", old?.polling));
   draft.config.telegram = {
     botId,
@@ -249,8 +264,41 @@ async function firstSetup(q: Questions, draft: Draft) {
   if (platform !== "qq") await setupTelegram(q, draft);
   if (draft.config.snowluma || draft.config.telegram?.polling) {
     heading("独立通知");
+    if (q.interactive) console.log("  仅需 Dot 自主通知时，请在下项选「否」，再到核对菜单末项选择平台。");
     if (await q.yes("启用所有者指定的邮件通知？")) await emailSetup(q, draft);
   }
+}
+
+const notificationScope = "  仅管理 imdot 邮件通知，不更改 QQ、Telegram 的原生通知设置或 MCP Events。";
+
+function mailPrivacy(email: EmailConfig) {
+  const preview = email.includeText ? "已开启 · 邮件含聊天内容片段" : "关闭 · 邮件仍含来源、时间等信息";
+  const copy = email.sentCopy === "bcc-owner" ? "额外密送给自己" : "由服务商管理";
+  return "正文预览  " + preview + " · 发件副本" + copy;
+}
+
+async function setupNotifications(q: Questions, draft: Draft) {
+  const { snowluma, telegram, notifications } = draft.config;
+  const current = notificationEmail(draft.config);
+  heading("Dot 自主通知");
+  console.log("  默认范围为所选平台所有会话的全部入站消息。Dot 可设置免打扰。");
+  console.log(notificationScope);
+  if (draft.config.mcp.publicOrigin) console.log("  改变自主通知平台或收件 Dot 后，远端连接需要重新配对。");
+  if (draft.config.mandatory) console.log("  自主通知独立于强制规则，关闭后强制规则仍有效。");
+  if (current) console.log("  沿用当前邮箱。" + mailPrivacy(current));
+  if (!snowluma?.selfId) console.log("  QQ 需先配置登录 QQ 号。");
+  if (!telegram?.polling) console.log("  Telegram 需先开启长轮询。");
+  const platforms = await q.multi(
+    "开启自主通知的平台（全不选即关闭）",
+    [
+      ...(snowluma?.selfId ? [{ value: "snowluma" as const, name: "QQ · " + snowluma.selfId }] : []),
+      ...(telegram?.polling ? [{ value: "telegram" as const, name: "Telegram · " + telegram.botId }] : []),
+    ],
+    notifications?.platforms ?? [],
+  );
+  if (!platforms.length && !notifications) return;
+  const email = current ?? (await mailboxSetup(q, draft));
+  if (email) draft.setNotifications(email, { platforms });
 }
 
 async function review(q: Questions, draft: Draft): Promise<boolean> {
@@ -258,7 +306,7 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
   let editing = !!draft.original;
   for (;;) {
     const qq = config.snowluma;
-    const email = config.mandatory?.email;
+    const email = notificationEmail(config);
     heading("核对配置");
     console.log(
       "  MCP    " +
@@ -282,6 +330,7 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
           " 位好友",
       );
     const bot = config.telegram;
+    const unavailable = qq?.selfId || bot?.polling ? undefined : "请先设置登录 QQ 号或开启 Telegram 长轮询";
     console.log(
       "  Telegram  " +
         (bot
@@ -297,6 +346,20 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
       "  事件   " + ([qq?.events && "QQ", bot?.events && "Telegram"].filter(Boolean).join("、") || "关闭"),
     );
     console.log("  邮件   " + (email ? email.provider + " · " + email.owner + " → " + email.dot : "关闭"));
+    if (email) console.log("  " + mailPrivacy(email));
+    console.log(
+      "  强制通知  " + (config.mandatory ? config.mandatory.rules.length + " 条所有者规则" : "关闭"),
+    );
+    const platforms = config.notifications?.platforms.map((name) =>
+      name === "snowluma" ? "QQ" : "Telegram",
+    );
+    console.log(
+      "  自主通知  " +
+        (platforms
+          ? "已开启 · " + platforms.join("、") + " · 默认通知所有会话的全部入站消息"
+          : "关闭 · " + (unavailable ?? "可在菜单末项选择平台")),
+    );
+    if (platforms) console.log(notificationScope);
     const action = await q.choose(
       "下一步",
       [
@@ -309,23 +372,40 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
         ...(bot ? [{ value: "botReads" as const, name: "选择 Telegram 只读工具" }] : []),
         ...(qq ? [{ value: "events" as const, name: "修改 QQ 事件订阅设置" }] : []),
         ...(qq?.writes.length ? [{ value: "targets" as const, name: "限制 QQ 写入目标" }] : []),
-        ...(qq || bot?.polling ? [{ value: "email" as const, name: "配置邮件或重新授权" }] : []),
+        ...(qq || bot?.polling
+          ? [
+              {
+                value: "email" as const,
+                name: email ? "配置邮件或重新授权" : "配置邮件和强制通知规则",
+                description: "强制通知和自主通知共用邮箱、正文预览及发件副本设置。",
+                disabled: unavailable,
+              },
+            ]
+          : []),
         ...(qq || bot
           ? [
               {
                 value: "remove" as const,
                 name: "移除平台",
-                description: "同时移除对应邮件规则。保留凭证和私有状态文件。",
+                description: "同时移除该平台的强制规则和自主通知。保留凭证和私有状态文件。",
               },
             ]
           : []),
         ...(email
           ? [
-              { value: "rules" as const, name: "重新设置邮件规则" },
-              { value: "disable" as const, name: "关闭邮件通知" },
+              {
+                value: "rules" as const,
+                name: config.mandatory ? "重新设置强制通知规则" : "添加强制通知规则",
+              },
             ]
           : []),
+        ...(config.mandatory ? [{ value: "disable" as const, name: "关闭强制通知并移除规则" }] : []),
         { value: "cancel", name: "放弃修改并退出" },
+        {
+          value: "notifications",
+          name: "开启或关闭 Dot 自主通知（多选平台）",
+          disabled: unavailable,
+        },
       ],
       editing ? "mcp" : "save",
     );
@@ -368,17 +448,15 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
           ],
           "back",
         );
-        if (which === "back" || !(await q.yes("确认停用该平台并移除相关邮件规则？"))) break;
+        if (which === "back" || !(await q.yes("确认停用该平台并移除对应的强制规则和自主通知？"))) break;
         delete config[which];
-        if (config.mandatory) {
-          config.mandatory.rules = config.mandatory.rules.filter((rule) =>
-            which === "telegram" ? !("telegram" in rule) : "telegram" in rule,
-          );
-          if (!config.mandatory.rules.length) {
-            config.mandatory = undefined;
-            draft.login = undefined;
-          }
-        }
+        if (email)
+          draft.setNotifications(email, {
+            rules: config.mandatory?.rules.filter((rule) =>
+              which === "telegram" ? !("telegram" in rule) : "telegram" in rule,
+            ),
+            platforms: config.notifications?.platforms.filter((platform) => platform !== which),
+          });
         break;
       }
       case "events":
@@ -388,11 +466,13 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
         await emailSetup(q, draft);
         break;
       case "rules":
-        config.mandatory!.rules = await ownerRules(q, config);
+        await setupRules(q, draft, email!);
         break;
       case "disable":
-        config.mandatory = undefined;
-        draft.login = undefined;
+        draft.setNotifications(email!, { rules: [] });
+        break;
+      case "notifications":
+        await setupNotifications(q, draft);
         break;
       case "cancel":
         throw new PublicError("已取消，当前修改未保存。");

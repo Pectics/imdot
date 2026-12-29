@@ -4,6 +4,8 @@
 
 **遇到结果未知，先查服务商记录，再决定是否补发。** SMTP 可能已经接收正文，Graph 也可能已经处理发件请求。imdot 不会在这时自动重发或切换服务商。
 
+启用[自主通知](notifications.md)后，两条邮件路径共用发件账号，但分别排队。同一消息可以各发一封。下表中的并发上限和规则计数针对 Mandatory。自主通知的 `notifications.delivery` 按聚合后的邮件计数，并发上限为 1。
+
 ## 看懂运行状态
 
 运行 `pnpm run status`，查看 `mandatory`。值为 `null` 表示未启用。计数从本次 daemon 启动开始累计。

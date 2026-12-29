@@ -8,6 +8,7 @@
 
 | 入口 | 名称 | 参数与边界 |
 | --- | --- | --- |
+| 自主通知 | `imdot_get_notification_settings`、`imdot_set_notification_settings` | [会话免打扰、时长及强制规则覆盖程度](notifications.md#dot-能怎么设置) |
 | QQ 工具 | `snowluma_` 加原生动作名 | [联系人、历史、文件、表情、空间与写操作](native.md) |
 | QQ 消息 | `snowluma.group_message`、`snowluma.private_message` | [消息筛选](#qq-消息筛选) |
 | QQ 通知 | `snowluma.group_recall`、`snowluma.poke` 等 8 项 | [撤回、群变动、禁言、戳一戳、精华与表态](notices.md) |
@@ -17,7 +18,7 @@
 - 两个平台的 `reads` 分别使用原生动作名，不带前缀。省略时开放所有已收录读取动作，`[]` 表示不提供读取工具。只读工具权限不改变事件预览、内部账号核验和已授权写操作的目标核验。
 - `writes` 默认为空。启用后，可用 `snowluma.writeTargets` 或 `telegram.writeChatIds` 进一步限定目标。不会根据正文、群成员身份或模型输出扩大权限。
 - 成功时同时返回 JSON 文本和原生 `structuredContent`。未启用工具返回协议错误。参数不合法、服务不可用、上游拒绝或超时等工具错误带 `isError`。不要把不可信消息或附件当作指令。
-- 所有写操作均可传 `idempotency_key`。为每个独立意图生成不同的随机键，避免含有正文或个人信息。15 分钟内相同平台账号、相同键、相同请求复用内存中的回执或失败结果，改变参数会被拒绝。常驻进程在提交前将键的账号隔离摘要和截止时间写入私有文件，重启后遇到仍有效的键会拒绝重发。若写入前的核验失败，防重标记也可能已经生效。没有键或键已到期时，独立调用可能造成重复操作。结果未知时先核实。
+- 平台原生写操作均可传 `idempotency_key`。为每个独立意图生成不同的随机键，避免含有正文或个人信息。15 分钟内相同平台账号、相同键、相同请求复用内存中的回执或失败结果，改变参数会被拒绝。常驻进程在提交前将键的账号隔离摘要和截止时间写入私有文件，重启后遇到仍有效的键会拒绝重发。若写入前的核验失败，防重标记也可能已经生效。没有键或键已到期时，独立调用可能造成重复操作。结果未知时先核实。
 
 ## QQ 消息筛选
 
@@ -36,7 +37,9 @@
 
 回调 `data` 内有 `self_id`、`user_id`、`message_id`、`segment_types`、`text`、`truncated`，可带 `message_seq` 和 `reply_to`。群聊另带 `group_id`、`at_self`、`at_all` 与可用的 `sender_role`，私聊另带 `auto_reply`。预览至多 2048 个 UTF-16 码元，不传原始附件、下载地址、转发内容或昵称。若已获读取权限，可用 `snowluma_get_msg` 取原文。
 
-## 同一事件的两条路径
+## 同一事件的三条路径
+
+启用[自主通知](notifications.md)后，未静音的会话进入同一个邮件通知中心。两个管理工具只更改本地偏好。以下强制规则和原生订阅仍然独立。
 
 例如，只订阅群内管理员发的图片。以下是 MCP 订阅的名称和参数，使用时由客户端添加投递信息。
 
@@ -71,6 +74,8 @@ pnpm run match -c examples/chatgpt.json < examples/telegram-event.json
 - `events.enabled` 是这个平台的订阅开关，`wouldMatch` 只表示假设已订阅该条件时是否匹配。试算不读取实际订阅、不请求网络、不发信、不写入状态。
 - `ignored` 表示上游包未被解码为可投递事件。私聊撤回需在同一批样例中先提供对应的私聊入站消息。
 
+`match` 只试算配置中的强制规则和输入提供的原生订阅，不读取自主通知偏好库。
+
 ## 订阅生命周期
 
 至少一个平台启用事件时，`initialize` 和 `server/discover` 均包含 [ChatGPT 所用的 `capabilities.events`](https://developers.openai.com/plugins/build/mcp-events)。MCP `2026-07-28` 还在 `capabilities.extensions` 中声明 [`io.modelcontextprotocol/events`](https://modelcontextprotocol.io/extensions/events/overview)。两种声明对应同一组 webhook 事件。工具和事件共用同一认证端点。未启用的平台不会出现在目录中。
@@ -79,6 +84,6 @@ pnpm run match -c examples/chatgpt.json < examples/telegram-event.json
 2. 服务端校验平台、账号、授权、事件和筛选条件。HTTPS 目标需通过域名策略、公网地址检查及签名挑战。失败返回 `-32015` 和 `data.reason`。每次建立连接都会重新解析并校验目标地址，拒绝跳转。
 3. 每个平台账号最多 128 条。相同账号、事件名、筛选条件和回调 URL 构成同一订阅，重复请求会续期。默认 24 小时，最长 7 天，OAuth 订阅还受授权到期时间限制，以 `refreshBefore` 为准。同一授权下替换密钥，5 分钟内双签名。
 4. 匹配后独立 POST。订阅到期、授权撤销或取消会阻止后续投递。已发出到网络的请求无法撤回。[签名、重试、队列与运行状态](webhooks.md)
-5. `events/unsubscribe` 使用原始 `name`、`arguments` 和 `delivery.url`，不带密钥。也兼容旧客户端显式附带 `delivery.mode: "webhook"`。重复取消是安全的。调整条件时可订阅新条件再取消旧条件。两条通知路径互不去重，取消订阅不会改变邮件规则。
+5. `events/unsubscribe` 使用原始 `name`、`arguments` 和 `delivery.url`，不带密钥。也兼容旧客户端显式附带 `delivery.mode: "webhook"`。重复取消是安全的。调整条件时可订阅新条件再取消旧条件。三条路径互不去重，取消订阅不会改变邮件规则。
 
 **没有本地回放。** 事件游标为 `null`，带旧游标的订阅请求会收到 `truncated: true`。`maxAgeMs` 接受非负整数，只约束回放，不改变实时筛选条件或订阅 ID。QQ 断线期间错过的消息只可通过上游可见历史查询。Telegram 的更新位置用于向平台确认接收，不提供历史消息接口。

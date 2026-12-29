@@ -33,7 +33,7 @@
   <text x="430" y="145" style="fill:white" class="head">daemon</text>
   <text x="406" y="170" style="fill:#bee1e7" class="note">常驻进程</text>
   <text x="406" y="217" style="fill:white" class="note">登录校验与自动重连</text>
-  <text x="406" y="250" style="fill:white" class="note">所有者指定的邮件规则</text>
+  <text x="406" y="250" style="fill:white" class="note">强制规则与会话免打扰</text>
   <text x="406" y="283" style="fill:white" class="note">Agent 的事件订阅</text>
   <text x="406" y="329" style="fill:#78e6cc" class="note">不保存聊天记录</text>
   <path class="link" d="M641 146H684Q695 146 695 135V122Q695 111 706 111H792"/>
@@ -45,8 +45,8 @@
   <rect x="802" y="66" width="284" height="91" rx="13" class="box"/>
   <rect x="802" y="182" width="284" height="91" rx="13" class="box"/>
   <rect x="802" y="298" width="284" height="91" rx="13" fill="#e3efe8" stroke="#8dbaad" stroke-width="1.5"/>
-  <text x="824" y="104" class="head">Mandatory Email</text>
-  <text x="824" y="133" class="note">所有者邮箱 → Dot</text>
+  <text x="824" y="104" class="head">强制邮件与自主通知</text>
+  <text x="824" y="133" class="note">独立队列 · 共用所有者邮箱</text>
   <text x="824" y="221" class="head">MCP Events</text>
   <text x="824" y="250" class="note">签名回调 → 订阅客户端</text>
   <text x="824" y="337" class="head">MCP 前端</text>

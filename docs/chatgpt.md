@@ -110,6 +110,8 @@ pnpm run doctor --remote --client-mode cimd
 
 按 [OpenAI 的 MCP Events 指南](https://developers.openai.com/plugins/build/mcp-events#test-in-chatgpt)刷新插件工具，在有权使用 imdot 的云端会话或 Dot 中测试。使用 `pnpm start` 合并启动时，`pnpm run status` 的 `httpRequests` 记录已鉴权请求的次数、最近时间和 HTTP 状态，不记录参数。对比刷新和订阅前后的 `events/list`、`events/subscribe`、`events/unsubscribe`。目录可能被缓存，HTTP 200 也可能包含协议错误。通过 `events.subscriptions` 确认有有效订阅，再验证匹配的消息能否唤醒对话。
 
+如果当前客户端无法创建自定义事件订阅，可选择[自主邮件通知](notifications.md)。两个管理工具不要求客户端具备原生订阅能力。启用或关闭该功能、更改自主通知平台集合或更换收件 Dot 时，远程授权范围会变化，需要重新配对并刷新工具。已绑定旧授权的原生事件会暂停，需核实并按需重新订阅。
+
 ## 4　确认授权边界
 
 - 支持本机登记的自定义客户端和 ChatGPT 的稳定 [CIMD](https://chatgpt.com/oauth/client.json) 和回调 `https://chatgpt.com/connector_platform_oauth_redirect`。CIMD 模式会核对该文档。自定义模式独立验证客户端密钥，无需下载 CIMD。两种方式都校验登记的回调、S256 PKCE 和 `resource`，返回精确的 `iss`，并隔离授权码、刷新令牌与撤销操作。未实现 DCR。
@@ -118,7 +120,7 @@ pnpm run doctor --remote --client-mode cimd
 - `oauth.activeAccess` 为未过期的访问令牌数，`oauth.nextAccessExpiry` 为其中最早到期时间。空闲期间访问令牌过期时，可续期授权仍能保留。下次由 ChatGPT 发起调用后，检查 `oauth.refreshes` 是否增加。该值只统计当前有效授权的成功轮换，授权到期或撤销后对应计数也会移除。
 - 备用客户端文件格式错误或权限不符合要求时，HTTP 前端停用自定义客户端注册，保留独立的 CIMD 流程。修复本机文件后即可重新使用自定义客户端。
 - HTTP 前端重启后已发放的令牌仍可使用。正在填写的浏览器表单需要重开。变更公网域名、平台账号或平台权限后，需要重启并重新授权。只改本地端口或所有者邮件规则不会改变 OAuth 授权范围。
-- `pnpm run revoke` 撤销当前配置目录下的**所有** OAuth 连接、待用配对码和未交换的授权码。切换回本机模式后也可以执行。关联的事件停止后续投递，`events.suspended` 显示暂停的订阅数。已发往网络的请求无法撤回。所有者邮件、其他本机授权和本机客户端订阅独立运行。
+- `pnpm run revoke` 撤销当前配置目录下的**所有** OAuth 连接、待用配对码和未交换的授权码。切换回本机模式后也可以执行。关联的事件停止后续投递，`events.suspended` 显示暂停的订阅数。已发往网络的请求无法撤回。所有者邮件、自主通知投递、其他本机授权和本机客户端订阅独立运行。撤销远端授权不会关闭邮件。
 - 仅向可信所有者开放。不要把自己的账号做成共享服务。命令行、代理和客户端都不应记录凭据、请求体或包含授权参数的查询串。
 
 ## 导出私有插件

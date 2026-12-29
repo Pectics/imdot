@@ -6,7 +6,11 @@ import { prepareDir } from "./ipc.js";
 
 // Create the file with private permissions before SQLite opens it. The containing
 // directory is owner-only and checked independently of the file's mode.
-export function openPrivateDb(ctx: Context, name: "authorization.sqlite" | "writes.sqlite", schema: string) {
+export function openPrivateDb(
+  ctx: Context,
+  name: "authorization.sqlite" | "writes.sqlite" | "notifications.sqlite",
+  schema: string,
+) {
   prepareDir(ctx);
   const path = join(ctx.dir, name);
   try {

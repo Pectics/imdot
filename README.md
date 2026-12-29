@@ -2,9 +2,11 @@
 
 *I'm Dot. Everywhere.*
 
-让已有的 Dot 接入 QQ 与 Telegram。你可以指定哪些事一定要尝试发邮件通知 Dot，Dot 也可以独立订阅其他事件。两条路径可以同时命中。imdot 不运行模型、不创建 Agent，也不归档聊天记录。[项目蓝图](IMPLEMENTATION_BLUEPRINT.md)
+让已有的 Dot 接入 QQ 与 Telegram。你可以指定强制邮件规则，让 Dot 管理[通知中心的免打扰设置](docs/notifications.md)，也可以使用原生 MCP Events。三条路径可同时命中。imdot 不运行模型、不创建 Agent，也不归档聊天记录。[项目蓝图](IMPLEMENTATION_BLUEPRINT.md)
 
 ![imdot 的平台连接、通知与 MCP 前端](docs/architecture.svg)
+
+**客户端暂时不能订阅事件？** 用 `pnpm run setup` 在「核对配置」页选择「开启或关闭 Dot 自主通知」，同一邮箱可接收 QQ 和 Telegram 分组预览。默认关闭。开启后，所选平台全部入站会话默认通知，Dot 通过两个 MCP 工具调整免打扰。[开启步骤与权限](docs/notifications.md#开启和关闭)
 
 ## 已有配置，怎么启动？
 
@@ -40,15 +42,15 @@ pnpm run setup
 
 1. 选择 QQ、Telegram、两者，或暂时保持空服务。选择 MCP 接入方式。
 2. 按[配置指南](docs/setup.md)粘贴平台令牌，核对账号。建议先只读。Telegram 长轮询会独占并消费更新，只在确实由 imdot 接手时开启。
-3. 按需启用 MCP Events、所有者邮件或两者。邮件可用 Microsoft、[Gmail](docs/gmail.md) 或 SMTP。向导将普通配置保存到 `imdot.json`，将凭证保存到同目录的 `.env`，权限均为 0600。
+3. 按需启用 MCP Events、所有者强制邮件和 Dot 自主通知。邮件可用 Microsoft、[Gmail](docs/gmail.md) 或 SMTP。向导将普通配置保存到 `imdot.json`，将凭证保存到同目录的 `.env`，权限均为 0600。
 4. 保存并检查连接，运行 `pnpm start`。再次运行向导可修改任一模块。自定义配置路径时，各命令都传相同的 `-c /绝对路径/imdot.json`。
 
 ### 从本地安装包运行
 
-源码目录的 `pnpm run bundle` 生成 `release/imdot-0.3.0.tgz`。已经拿到安装包时可跳过编译，用 Node 和 npm 安装到自己的目录。安装依赖需要访问包仓库。
+源码目录的 `pnpm run bundle` 生成 `release/imdot-0.4.0.tgz`。已经拿到安装包时可跳过编译，用 Node 和 npm 安装到自己的目录。安装依赖需要访问包仓库。
 
 ```bash
-npm install --prefix "$HOME/.local/imdot" --ignore-scripts ./release/imdot-0.3.0.tgz
+npm install --prefix "$HOME/.local/imdot" --ignore-scripts ./release/imdot-0.4.0.tgz
 export PATH="$HOME/.local/imdot/node_modules/.bin:$PATH"
 imdot --version
 imdot init
@@ -77,7 +79,7 @@ pnpm run catalog -c examples/chatgpt.json
 ## 使用边界
 
 - 一份配置属于一位所有者，可同时接入一个 QQ 账号和一个 Telegram 机器人。工具按配置注册，写入可按动作和目标收窄。没有通用动作透传、聊天镜像或替 Dot 决策的逻辑。平台内容始终视为不可信外部数据。
-- [所有者邮件](docs/delivery.md)与[签名事件回调](docs/webhooks.md)独立排队和重试。待发内容只保留在内存，长期离线、队满或强制中断时可能丢失。没有本地事件回放。Telegram 只消费平台仍保留的更新。
+- [所有者邮件](docs/delivery.md)、[Dot 自主通知](docs/notifications.md)和[签名事件回调](docs/webhooks.md)独立排队和重试。待发内容只保留在内存，长期离线、队满或强制中断时可能丢失。没有本地事件回放。Telegram 只消费平台仍保留的更新。
 - 写入时为同一意图提供相同的 `idempotency_key`。15 分钟内，跨前端复用回执，常驻进程重启后拒绝同键重发。结果未知时先在原平台核实。
 - SnowLuma 按 [SDK 2.4.2 发布包](https://registry.npmjs.org/@snowluma%2fsdk/2.4.2) 核对，运行时直接使用正向 WebSocket。SDK 已停止支持，扩展动作受上游版本和账号权限影响。请自行核验第三方软件来源与使用许可。
 
