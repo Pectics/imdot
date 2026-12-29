@@ -198,3 +198,74 @@ test("drain deadline and close settle running, sleeping and queued work once, ev
   assert.equal(closed, 1);
   assert.equal(sent, 2);
 });
+
+test("a blocked notification send cannot fill Mandatory slots; one mailbox closes only after both drain", async (t) => {
+  const submitted = [],
+    hold = Promise.withResolvers();
+  let closed = 0;
+  const owner = new MailQueue({
+    async send(message, submit) {
+      submit();
+      submitted.push(message.subject);
+      if (message.subject === "first") await hold.promise;
+      return { copyFailed: false };
+    },
+    close() {
+      closed++;
+    },
+  });
+  const autonomous = owner.forNotifications();
+  t.after(() => {
+    hold.resolve();
+    autonomous.close();
+    owner.close();
+  });
+  assert.equal(autonomous.status.concurrency, 1);
+  autonomous.enqueue(mail("first"));
+  autonomous.enqueue(mail("second"));
+  owner.enqueue(mail("urgent"));
+  await tick();
+  assert.deepEqual(submitted, ["first", "urgent"]);
+  assert.equal(owner.status.accepted, 1);
+  assert.equal(autonomous.status.pending, 2);
+  assert.equal(owner.status.pending, 0);
+  hold.resolve();
+  await tick();
+  assert.equal(autonomous.status.waiting, 1);
+  assert.deepEqual(submitted, ["first", "urgent"]);
+  await autonomous.drain(7000);
+  assert.deepEqual(submitted, ["first", "urgent", "second"]);
+  autonomous.close();
+  assert.equal(autonomous.status.accepted, 2);
+  assert.equal(closed, 0);
+  owner.enqueue(mail("urgent-2"));
+  await owner.drain(500);
+  assert.equal(owner.status.accepted, 2);
+  owner.close();
+  assert.equal(closed, 1);
+});
+
+test("shared provider Retry-After is respected without sharing retry statistics", async (t) => {
+  t.mock.method(process.stderr, "write", () => true);
+  let calls = 0;
+  const owner = new MailQueue({
+    async send() {
+      calls++;
+      throw new MailFailure("temporary", "provider throttle", { retryAfterMs: 120000 });
+    },
+    close() {},
+  });
+  const autonomous = owner.forNotifications();
+  t.after(() => {
+    autonomous.close();
+    owner.close();
+  });
+  autonomous.enqueue(mail("low"));
+  await tick();
+  assert.ok(owner.status.cooldownMs > 60000);
+  assert.equal(owner.status.failed, 0);
+  assert.equal(owner.enqueue(mail("high")), false);
+  assert.equal(calls, 1);
+  assert.equal(owner.status.exhausted, 1);
+  assert.equal(autonomous.status.exhausted, 1);
+});

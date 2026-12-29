@@ -11,6 +11,8 @@ import type { IncomingEvent } from "./events/routing.js";
 import { TelegramConnection } from "./telegram/connection.js";
 import { TelegramTools } from "./telegram/tools.js";
 import { decodeUpdate } from "./telegram/events.js";
+import { Notifications } from "./notifications/service.js";
+import { getSettings, setSettings } from "./notifications/tools.js";
 import { MandatoryEmail } from "./email.js";
 import { McpEvents } from "./events/service.js";
 import type { Grants } from "./oauth/store.js";
@@ -33,6 +35,8 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
   let grants: Grants | undefined;
   let authProblem: PublicError | undefined;
   let email: MandatoryEmail | undefined;
+  let notifications: Notifications | undefined;
+  let notificationProblem: PublicError | undefined;
   let qq: SnowLumaConnection | undefined;
   let bot: TelegramConnection | undefined;
   let qqTools: SnowLumaTools | undefined;
@@ -45,7 +49,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
   let botEventsProblem: PublicError | undefined;
   const granted = (id: string) => grants?.expiresAt(id) ?? false;
 
-  function receive(event: IncomingEvent) {
+  function receive(event: IncomingEvent, update?: unknown, username?: string) {
     incoming++;
     // Each sink owns its queue. A filter or transport failure in either path
     // must not prevent the other from trying the same event.
@@ -59,6 +63,11 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
     } catch {
       log("MCP Events 分发失败。");
     }
+    try {
+      notifications?.dispatch(event, update, username);
+    } catch {
+      log("自主通知分发失败。");
+    }
   }
 
   // Acquire the private socket before opening credentials, connecting or polling.
@@ -69,6 +78,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
       const telegramStatus =
         botEvents?.status ?? (botEventsProblem ? { problem: botEventsProblem.message } : null);
       const mailStatus = email?.status ?? null;
+      const notices = notifications?.status;
       let oauth;
       try {
         oauth = grants?.status;
@@ -82,6 +92,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
         (!snowluma || qq?.online === true) &&
         (!telegram || bot?.online === true) &&
         (!mandatory || mailStatus?.available === true) &&
+        (!ctx.config.notifications || notices?.delivery.available === true) &&
         (!snowluma?.events ||
           (snowStatus && "pendingRemovals" in snowStatus && !snowStatus.pendingRemovals)) &&
         (!telegram?.events ||
@@ -103,6 +114,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
         calls: calls.status,
         httpRequests: discovery?.requests,
         mandatory: mailStatus,
+        notifications: notices ?? offline(notificationProblem),
         // Retain the v1 single-adapter status shape.
         events:
           snowluma && telegram
@@ -117,6 +129,11 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
     if (!parsed.success) throw new PublicError("请指定工具或事件名。", -32602);
     const { name } = parsed.data;
     if (method === "tools/call") {
+      if (name === getSettings || name === setSettings) {
+        if (notificationProblem) throw notificationProblem;
+        const service = notifications;
+        if (service) return calls.track(async () => service.call(params), !!grant);
+      }
       if (name.startsWith("snowluma_") && qqTools) return calls.track(() => qqTools!.call(params), !!grant);
       if (name.startsWith("telegram_") && botTools) return calls.track(() => botTools!.call(params), !!grant);
       if (name.startsWith("snowluma_") && qqProblem) throw qqProblem;
@@ -141,7 +158,12 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
     drainBot = !!bot?.online;
     // Keep the socket claimed until no delivery worker can write subscription state.
     // Only drain jobs accepted under a verified identity, with live grant checks.
-    const draining = [qqEvents?.drain(shutdownMs), botEvents?.drain(shutdownMs), email?.drain(shutdownMs)];
+    const draining = [
+      qqEvents?.drain(shutdownMs),
+      botEvents?.drain(shutdownMs),
+      email?.drain(shutdownMs),
+      notifications?.drain(shutdownMs),
+    ];
     qq?.close();
     bot?.close();
     try {
@@ -149,6 +171,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
     } finally {
       qqEvents?.close();
       botEvents?.close();
+      notifications?.close();
       email?.close();
       guard.close();
       grants?.close();
@@ -172,7 +195,14 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
     }
     if (snowluma) {
       try {
-        const connection = new SnowLumaConnection(snowluma, receive, ctx.file);
+        const connection = new SnowLumaConnection(
+          snowluma,
+          receive,
+          ctx.file,
+          ctx.config.notifications?.platforms.includes("snowluma")
+            ? (group, id) => notifications?.rememberSent(group, id)
+            : undefined,
+        );
         qq = connection;
         qqTools = new SnowLumaTools(
           snowluma,
@@ -187,9 +217,9 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
       try {
         const connection = new TelegramConnection(
           telegram,
-          (update) => {
+          (update, username) => {
             const event = decodeUpdate(update, telegram.botId);
-            if (event) receive(event);
+            if (event) receive(event, update, username);
           },
           ctx,
         );
@@ -207,6 +237,14 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
     if (qqProblem) log(qqProblem.message);
     if (botProblem) log(botProblem.message);
     if (mandatory) email = new MandatoryEmail(ctx, mandatory);
+    if (ctx.config.notifications) {
+      try {
+        notifications = new Notifications(ctx, email);
+      } catch (error) {
+        notificationProblem = safeError(error);
+        log(notificationProblem.message);
+      }
+    }
     if (snowluma?.events) {
       try {
         qqEvents = new McpEvents(ctx.dir, snowluma, () => drainQQ ?? !!qq?.online, undefined, granted);

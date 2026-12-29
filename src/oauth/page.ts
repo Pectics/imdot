@@ -1,6 +1,12 @@
 // Only a server-generated nonce and fixed text enter this page. No credentials,
 // upstream identity, OAuth state, request URLs or client-supplied markup.
-export function consent(nonce: string, retry: boolean, offline: boolean, short = false) {
+export function consent(
+  nonce: string,
+  retry: boolean,
+  offline: boolean,
+  short = false,
+  notifications = false,
+) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -45,7 +51,7 @@ export function consent(nonce: string, retry: boolean, offline: boolean, short =
     imdot
   </header>
   <h1>允许 ChatGPT 连接？</h1>
-  <p>ChatGPT 可使用你在终端核准的读取、写入和事件订阅权限。${offline ? "授权可续期，最长 90 天。" : "授权有效期 1 小时。"}仅批准自己发起的连接。</p>
+  <p>ChatGPT 可使用你在终端核准的读取、写入和事件订阅权限。${notifications ? "可查询并修改 Dot 自主通知的免打扰设置，无法更改所有者强制规则。" : ""}${offline ? "授权可续期，最长 90 天。" : "授权有效期 1 小时。"}仅批准自己发起的连接。</p>
   <form action="/oauth/consent" method="post">
     <input type="hidden" name="nonce" value="${nonce}">
     <label for="pair">一次性配对码</label>

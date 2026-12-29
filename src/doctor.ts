@@ -1,4 +1,4 @@
-import { secret, type Context } from "./config.js";
+import { notificationEmail, secret, type Context } from "./config.js";
 import { verifyEmail } from "./email.js";
 import { PublicError, safeError } from "./errors.js";
 import { type ClientMode, selectCustomClient } from "./oauth/probe.js";
@@ -8,6 +8,7 @@ import { TelegramConnection } from "./telegram/connection.js";
 
 export async function doctor(ctx: Context, offline: boolean, clientMode: ClientMode = "auto") {
   const { snowluma, telegram, mcp, mandatory } = ctx.config;
+  const email = notificationEmail(ctx.config);
   if (clientMode !== "auto" && !mcp.publicOrigin)
     throw new PublicError("选择 OAuth 客户端需要配置 ChatGPT 远程 OAuth 的 mcp.publicOrigin。");
   if (offline && clientMode === "provided")
@@ -17,6 +18,8 @@ export async function doctor(ctx: Context, offline: boolean, clientMode: ClientM
   console.log(
     "  Mandatory Email " +
       (mandatory ? "已配置" : "关闭") +
+      " · 自主通知 " +
+      (ctx.config.notifications?.platforms.join("、") ?? "关闭") +
       " · MCP Events " +
       (events.length ? "已配置 " + events.length + " 项" : "关闭"),
   );
@@ -68,14 +71,14 @@ export async function doctor(ctx: Context, offline: boolean, clientMode: ClientM
       }
     });
   }
-  if (mandatory)
+  if (email)
     await check(
       {
         microsoft: "Microsoft 账号与发件授权",
         gmail: "Google 账号与 Gmail 发件授权",
         smtp: "SMTP 连接、TLS 与登录",
-      }[mandatory.email.provider],
-      () => verifyEmail(ctx, mandatory.email),
+      }[email.provider],
+      () => verifyEmail(ctx, email),
     );
   if (failed) throw new PublicError("连接检查未全部通过，配置文件未被改动。");
   console.log("✓ 检查完成。没有发送消息、邮件或创建订阅。");

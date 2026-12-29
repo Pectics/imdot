@@ -90,7 +90,7 @@ function masked(id: number) {
   return digits.length > 4 ? "尾号 " + digits.slice(-3) : "（已隐藏）";
 }
 
-function summary(data: Notice["data"]) {
+export function noticeSummary(data: Notice["data"]) {
   switch (data.notice_type) {
     case "group_recall":
       return "群消息撤回";
@@ -115,7 +115,7 @@ function summary(data: Notice["data"]) {
 
 export function noticeMail(event: Exclude<SnowEvent, Message>): { subject: string; text: string } {
   const { data, timestamp } = event;
-  const title = summary(data);
+  const title = noticeSummary(data);
   const person = (id: number) => (id === data.self_id ? "本人" : "QQ " + masked(id));
   const lines = ["SnowLuma · QQ " + title, "时间 " + timestamp];
   if ("group_id" in data && data.group_id !== undefined) lines.push("群号" + masked(data.group_id));

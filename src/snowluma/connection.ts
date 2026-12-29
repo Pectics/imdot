@@ -43,6 +43,7 @@ export class SnowLumaConnection {
     private readonly config: SnowLumaConfig,
     private readonly onMessage: (event: SnowEvent) => void,
     file: string,
+    private readonly rememberSent?: (groupId: number, messageId: number) => void,
   ) {
     this.token = snowToken(file, config);
     this.account = config.selfId;
@@ -103,6 +104,18 @@ export class SnowLumaConnection {
       return;
     }
     if (!this.config.selfId) return;
+    if (
+      this.rememberSent &&
+      (msg.post_type === "message_sent" || msg.post_type === "message") &&
+      msg.message_type === "group" &&
+      msg.self_id === this.account &&
+      msg.user_id === this.account
+    ) {
+      const group = z.int().positive().safeParse(msg.group_id);
+      const sent = messageId.safeParse(msg.message_id);
+      if (group.success && sent.success) this.rememberSent(group.data, sent.data);
+      return;
+    }
     const event = decodeEvent(value, this.config.selfId);
     if (event) this.onMessage(event);
   }
@@ -183,6 +196,14 @@ export class SnowLumaConnection {
       !z.object({ message_id: messageId }).safeParse(result.data).success
     ) {
       throw new PublicError("未获得有效的 SnowLuma 消息 ID，发送结果未知，请先核实。");
+    }
+    if (
+      this.rememberSent &&
+      typeof params.group_id === "number" &&
+      (action === "send_group_msg" || action === "send_group_forward_msg" || action === "send_custom_face")
+    ) {
+      const sent = z.object({ message_id: messageId }).safeParse(result.data);
+      if (sent.success) this.rememberSent(params.group_id, sent.data.message_id);
     }
     return result;
   }

@@ -16,7 +16,8 @@ export class MailQueue {
   private readonly waiters = new Set<() => void>();
   private readonly stop = new AbortController();
   private state: "open" | "draining" | "closed" = "open";
-  private cooldown = 0;
+  private readonly concurrency: number;
+  private nextBatch = 0;
   private readonly counts = {
     attempts: 0,
     accepted: 0,
@@ -38,8 +39,23 @@ export class MailQueue {
   constructor(
     private readonly transport?: MailTransport,
     private readonly unavailable = "邮件服务未就绪，请检查配置和凭据。",
+    private readonly channel: "mandatory" | "notifications" = "mandatory",
+    private readonly account = { cooldown: 0 },
   ) {
+    this.concurrency = channel === "notifications" ? 1 : mailConcurrency;
     if (!transport) this.report(unavailable);
+  }
+
+  // Share the authenticated provider (including token refresh) and provider
+  // Retry-After only. The owner keeps its own queue, workers and retry budget.
+  forNotifications() {
+    const client = this.transport;
+    return new MailQueue(
+      client && { send: (mail, submit) => client.send(mail, submit), close() {} },
+      this.unavailable,
+      "notifications",
+      this.account,
+    );
   }
 
   private get pending() {
@@ -47,7 +63,7 @@ export class MailQueue {
   }
 
   private get cooldownMs() {
-    return Math.max(0, Math.ceil(this.cooldown - performance.now()));
+    return Math.max(0, Math.ceil(this.account.cooldown - performance.now()));
   }
 
   get status() {
@@ -60,7 +76,7 @@ export class MailQueue {
       capacity,
       queued: this.queue.length,
       inFlight: this.active.size - waiting,
-      concurrency: mailConcurrency,
+      concurrency: this.concurrency,
       waiting,
       cooldownMs: this.cooldownMs,
       problem: this.problem,
@@ -95,7 +111,7 @@ export class MailQueue {
       this.fail("exhausted", throttled, this.queue.length);
       this.queue.length = 0;
     }
-    while (!this.stop.signal.aborted && this.active.size < mailConcurrency && this.queue.length) {
+    while (!this.stop.signal.aborted && this.active.size < this.concurrency && this.queue.length) {
       const worker: Worker = { phase: "preparing" };
       this.active.add(worker);
       void this.deliver(worker, this.queue.shift()!);
@@ -116,19 +132,21 @@ export class MailQueue {
     const now = performance.now();
     if (now < this.nextLog && this.state !== "closed") return;
     this.nextLog = now + 5000;
-    log("Mandatory Email · " + message);
+    log((this.channel === "mandatory" ? "Mandatory Email · " : "自主通知 · ") + message);
   }
 
   private async deliver(worker: Worker, message: OutgoingMail) {
     const { signal } = this.stop;
-    let next = 0;
+    // A slow login or provider stall can leave several already-rendered
+    // batches queued. Keep them spaced even after connectivity returns.
+    let next = this.nextBatch;
     let copyRejected = false;
     try {
       for (let attempt = 0; !signal.aborted; attempt++) {
         // A provider throttle applies to subsequent work on this account too.
         // Recheck after waking in case the other worker extended the delay.
         let pause: number;
-        while ((pause = Math.ceil(Math.max(next, this.cooldown) - performance.now())) > 0) {
+        while ((pause = Math.ceil(Math.max(next, this.account.cooldown) - performance.now())) > 0) {
           if (pause > maxDelay) return this.fail("exhausted", throttled);
           worker.phase = "waiting";
           await delay(pause, undefined, { signal }).catch(() => {});
@@ -146,6 +164,7 @@ export class MailQueue {
                 retryAfterMs: pause,
               });
             signal.throwIfAborted();
+            if (this.channel === "notifications") this.nextBatch = performance.now() + 5000;
             worker.phase = "submitting";
           });
           if (signal.aborted) return;
@@ -166,7 +185,7 @@ export class MailQueue {
           const backoff = Math.max(1000 * 2 ** attempt, retryAfterMs ?? 0);
           if (retryAfterMs !== undefined) {
             const pause = Number.isSafeInteger(backoff) ? backoff : maxDelay;
-            this.cooldown = Math.max(this.cooldown, performance.now() + pause);
+            this.account.cooldown = Math.max(this.account.cooldown, performance.now() + pause);
           }
           if (failure.kind === "temporary" && attempt < maxRetries && backoff <= maxDelay) {
             if (copy) {
@@ -214,7 +233,6 @@ export class MailQueue {
     }
     this.queue.length = 0;
     this.active.clear();
-    this.cooldown = 0;
     this.stop.abort();
     this.transport?.close();
     for (const done of this.waiters) done();

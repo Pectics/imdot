@@ -84,6 +84,12 @@ MCP Events 与 Mandatory Notifications 相互独立，允许同一事件同时�
 
 如果长期出现重复通知，应由 Agent 根据自身需求调整 MCP Events 订阅规则，imdot 不主动干预两套机制的语义。
 
+### 2.6 自主通知兼容方案
+
+在客户端暂时无法使用 MCP Events 时，所有者可按平台启用[自主邮件通知](docs/notifications.md)。启用后默认接收已接入的全部会话，Dot 可通过 `imdot_get_notification_settings` 和 `imdot_set_notification_settings` 查询和修改单个会话的免打扰偏好。
+
+各 IM Adapter 独立解释会话、提及、回复和通知优先级。自主通知共用一个跨平台聚合器，按平台、会话折叠预览。频率自动调节，Dot 不管理发件参数。Mandatory 使用独立队列和原格式。三条路径分别处理同一原生事件，互相不会取消投递。
+
 ## 3. 数据与存储原则
 
 imdot 默认不承担 IM 聊天记录的归档、镜像或同步职责。

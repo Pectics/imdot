@@ -100,12 +100,13 @@ export class TelegramConnection {
   private state: "connecting" | "ready" | "offline" = "offline";
   private pending = 0;
   private failures = 0;
+  private username?: string;
   private problem?: string;
   private unsaved?: Offset;
 
   constructor(
     private readonly config: TelegramConfig,
-    private readonly onUpdate: (update: unknown) => void,
+    private readonly onUpdate: (update: unknown, username?: string) => void,
     ctx: Context,
   ) {
     this.api = new TelegramApi(secret(ctx.file, config.tokenEnv));
@@ -125,6 +126,8 @@ export class TelegramConnection {
     const bot = z.object({ id: z.literal(this.config.botId), is_bot: z.literal(true) });
     if (!bot.safeParse(result.result).success)
       throw new IdentityError("Telegram 机器人身份无效或与 telegram.botId 不匹配。");
+    const info = z.object({ username: z.string().regex(/^[A-Za-z0-9_]{1,32}$/) }).safeParse(result.result);
+    this.username = info.success ? info.data.username : undefined;
     return result;
   }
 
@@ -187,7 +190,7 @@ export class TelegramConnection {
         const id = update.update_id;
         if (id < (cursor.offset ?? 0)) continue;
         try {
-          await this.onUpdate(update);
+          await this.onUpdate(update, this.username);
         } catch {
           throw new PublicError("Telegram 更新分发失败，未确认本条更新。");
         }

@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import type { Context } from "../config.js";
+import { notificationEmail, type Context } from "../config.js";
 import { PublicError } from "../errors.js";
 import { openPrivateDb } from "../private-db.js";
 
@@ -26,9 +26,22 @@ export class Grants {
     if (!origin) throw new PublicError("请先在 setup 中选择 ChatGPT 远程接入并配置公网 HTTPS 域名。");
     // The consent covers platform permissions. Editing owner-only email rules
     // or the local proxy port must not silently invalidate independent subscriptions.
-    const { version, snowluma, telegram } = ctx.config;
+    const { version, snowluma, telegram, notifications } = ctx.config;
     this.issuer = digest(origin);
-    this.binding = digest(JSON.stringify({ origin, version, snowluma, telegram }));
+    // An existing tools-only grant must not gain permission to silence notifications.
+    // Omit this key for legacy configs to preserve their exact binding.
+    this.binding = digest(
+      JSON.stringify({
+        origin,
+        version,
+        snowluma,
+        telegram,
+        notifications: notifications && {
+          platforms: notifications.platforms.toSorted(),
+          recipient: notificationEmail(ctx.config)!.dot.toLowerCase(),
+        },
+      }),
+    );
     try {
       this.db = openPrivateDb(
         ctx,
@@ -298,6 +311,12 @@ export function ownerCommand(ctx: Context, command: "pair" | "revoke") {
             (config.writes.length ? "，允许写入 " + config.writes.join("、") : "，未授权写入"),
         );
     }
+    if (ctx.config.notifications)
+      console.log(
+        "  允许管理自主通知免打扰 · " +
+          ctx.config.notifications.platforms.join("、") +
+          "。不能修改强制规则。",
+      );
     console.log("一次性配对码（5 分钟内有效）  " + grants.pair());
     console.log("请勿转发或粘贴到聊天中。重新生成会使上一个配对码失效。");
   } finally {

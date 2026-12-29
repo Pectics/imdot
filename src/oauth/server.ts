@@ -150,7 +150,7 @@ export class ChatGptAuth {
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "same-origin",
     });
-    res.end(consent(nonce, retry, flow.offline, short));
+    res.end(consent(nonce, retry, flow.offline, short, !!this.ctx.config.notifications));
   }
 
   private async authorize(res: ServerResponse, query: string) {

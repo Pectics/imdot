@@ -1,7 +1,14 @@
 import { lstatSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
-import { loadConfig, parseConfig, type Config } from "./config.js";
+import {
+  loadConfig,
+  notificationEmail,
+  parseConfig,
+  type Config,
+  type EmailConfig,
+  type NotificationPlatform,
+} from "./config.js";
 import { commit, envPath, localSettings, readLocal, updateEnv, type Update } from "./credentials.js";
 import { cacheKeyName, encryptedCache, type Login } from "./microsoft.js";
 import { gmailCache, gmailKeyName, type GmailLogin } from "./gmail.js";
@@ -57,10 +64,29 @@ export class Draft {
     return next;
   }
 
+  setNotifications(
+    email: EmailConfig,
+    {
+      rules = this.config.mandatory?.rules ?? [],
+      platforms = this.config.notifications?.platforms ?? [],
+    }: {
+      rules?: NonNullable<Config["mandatory"]>["rules"];
+      platforms?: NotificationPlatform[];
+    } = {},
+  ) {
+    // Both channels share one mailbox. Keep it with the owner rules while any remain.
+    this.config.mandatory = rules.length ? { email, rules } : undefined;
+    this.config.notifications = platforms.length
+      ? { platforms, ...(rules.length ? {} : { email }) }
+      : undefined;
+    if ((!rules.length && !platforms.length) || this.login?.provider !== email.provider)
+      this.login = undefined;
+  }
+
   save() {
     const config = parseConfig(this.config);
-    const { mcp, snowluma, mandatory } = config;
-    const email = mandatory?.email;
+    const { mcp, snowluma } = config;
+    const email = notificationEmail(config);
     const active = [
       mcp.transport === "http" && !mcp.publicOrigin && mcp.bearerEnv,
       config.telegram?.tokenEnv,

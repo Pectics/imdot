@@ -17,7 +17,7 @@ pnpm test
 pnpm audit
 ```
 
-只验证两条通知主链可单独运行 `pnpm run smoke`。也可先 `pnpm run build`，再执行 `node --test test/native.test.mjs` 等单项。运行期间自动创建的测试目录位于项目根或系统临时目录下，测试结束后清理。测试账号、地址、签名密钥和密码均为合成值。
+只验证三条通知路径可单独运行 `pnpm run smoke`。也可先 `pnpm run build`，再执行 `node --test test/native.test.mjs` 等单项。运行期间自动创建的测试目录位于项目根或系统临时目录下，测试结束后清理。测试账号、地址、签名密钥和密码均为合成值。
 
 | 用例 | 验证点 |
 | --- | --- |
@@ -26,6 +26,7 @@ pnpm audit
 | [官方 webhook 接收器](../test/modern-webhook.test.mjs) | 新版 SDK 验证 imdot 的签名挑战、事件及密钥轮换，拒绝签名错误、订阅未绑定和正文改动 |
 | [SnowLuma 工具](../test/native.test.mjs) | 配合[互动测试](../test/native-interactions.test.mjs)，通过 CLI 和正向 WS 核对 64 项工具的动作名和参数映射。覆盖乱序回执、运行时换号、断线重连、实时历史、写操作防重和错误边界 |
 | [Microsoft 邮件](../test/microsoft.test.mjs) | 使用真实 MSAL 与模拟授权服务，覆盖设备码、浏览器回调及 PKCE、缓存加密与刷新、Graph 发件与错误隔离 |
+| [自主通知](../test/notification-e2e.test.mjs) | 两代 MCP、OAuth 校验、跨平台聚合、静音与恢复、重启、三路同时命中及故障隔离。另有[确定性调度测试](../test/notification-digest.test.mjs) |
 | [通知集成](../test/integration.test.mjs) | 模拟 SMTP 直接 TLS 和 STARTTLS、HTTPS 签名挑战、订阅刷新与恢复、失败隔离、撤销、双路命中、压力、磁盘写入失败和数据留存边界 |
 | [进程与本地通道](../test/ipc.test.mjs) | 常驻进程异常退出后恢复、同名文件保护、私有目录和符号链接检查 |
 | [按配置启动](../test/start.test.mjs) | HTTP 和 QQ 一起启动、stdio 客户端接入、空服务、端口占用、重复启动和退出清理 |
