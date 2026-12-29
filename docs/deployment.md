@@ -1,33 +1,25 @@
 # 部署和客户端接入
 
-[首页](../README.md) · [配置](setup.md) · [验证](verification.md) · [协议](reference.md)
+[首页](../README.md) · [配置](setup.md) · [ChatGPT 配对](chatgpt.md) · [容器与 systemd](container.md) · [验证](verification.md)
 
-在项目目录完成[账号配置](setup.md)后执行 `pnpm start`。选用 Streamable HTTP 时，同一个进程负责 QQ、通知和本机 MCP 端口。选用 stdio 时，前端由 MCP 客户端启动。
+先完成 `pnpm run setup`。默认在项目目录运行 `pnpm start`。修改源码后请先重新构建。使用其他目录的配置时，所有命令都加上同一个 `-c /绝对路径/imdot.json`。
 
 ## 进程边界
 
-| 进程 | 负责 | 所需凭据 |
-| --- | --- | --- |
-| `start` | 按配置运行 QQ、通知和 HTTP 前端 | QQ 与通知凭据，HTTP 模式还需 Bearer |
-| `daemon` | 一个 QQ 长连接、原生动作、邮件和签名 webhook | SnowLuma 令牌，启用邮件时另需 Microsoft 授权缓存和密钥或 SMTP 凭据 |
-| `mcp --transport stdio` | 由客户端启动，在 stdin/stdout 上运行 MCP | 与 daemon 同一受信任的操作系统用户，无需 QQ 或 SMTP 密钥 |
-| `mcp --transport http` | 在 `127.0.0.1:端口/mcp` 提供 Streamable HTTP | 只需 HTTP Bearer |
+| 命令 | 责任 |
+| --- | --- |
+| `start` | 按配置启动 IM 连接、通知和 HTTP 前端。stdio 前端由客户端拉起 |
+| `daemon` | 持有平台连接、执行原生工具、匹配与投递两条通知链。需要平台及已启用的通知凭据 |
+| `mcp --transport stdio` | 在 stdin/stdout 处理协议，日志仅写 stderr。仅向同一可信系统用户开放 |
+| `mcp --transport http` | 固定监听回环地址，使用本机 Bearer 或远程 OAuth，前端无需平台和邮箱令牌 |
 
-一个配置目录，一个常驻进程，一个所有者。stdio 与 HTTP 前端可以同时运行。前端和 daemon 通过配置旁的 `.imdot/daemon.sock` 通信。目录权限 0700，socket 和订阅文件 0600。Unix socket 绝对路径不超过 100 字节。同一操作系统账户对本地接口具有完整访问权，不应与不受信任的用户、插件或租户共用。
+每个配置目录一位所有者、一个 daemon。独立前端可同时使用 stdio 和 HTTP，通过配置旁的 `.imdot/daemon.sock` 与 daemon 通信。目录 0700，socket 及状态文件 0600。Unix socket 绝对路径不超过 100 字节。同一系统用户能访问本地接口，请勿与不受信任的插件、其他租户共用账户。空配置只有 MCP 前端，无需 daemon。
 
 ## 本机客户端
 
-在安装目录运行 `pnpm install --frozen-lockfile --ignore-scripts` 和 `pnpm run setup`。程序按需从配置同目录的 `.env` 查询凭证，进程环境优先。自定义配置路径时，给启动和状态命令传入同一份配置。
-
-```bash
-pnpm start -c "$PWD/imdot.json"
-```
-
-配置了 QQ 时，在另一终端执行 `pnpm run status -c "$PWD/imdot.json"`。HTTP 监听成功后可从 `mcp.url` 复制地址，QQ 在线状态见 `snowluma.state`。
-
 ### stdio
 
-在向导中选择 stdio。为 MCP 客户端指定 Node、入口、配置文件的绝对路径。用 `command -v node` 找出实际 Node 位置。标准输入输出由客户端接管，禁止向 stdout 写启动横幅。
+在客户端配置 Node、入口和配置文件的绝对路径。用 `command -v node` 找到当前 Node。
 
 ```json
 {
@@ -45,27 +37,34 @@ pnpm start -c "$PWD/imdot.json"
 
 ### Streamable HTTP
 
-在向导中选择 Streamable HTTP，运行 `pnpm start` 后直接使用终端显示的地址。HTTP 监听失败时，启动命令会释放本地 socket 并退出。
+选择本机 Streamable HTTP，客户端使用 `http://127.0.0.1:8787/mcp` 或实际端口。通过客户端的私密设置提供 `Authorization: Bearer <令牌>`。令牌来自 `mcp.bearerEnv` 指定的环境变量，默认 `IMDOT_MCP_TOKEN`，进程环境优先于配置同目录的 `.env`。
 
-使用向导在 `.env` 中保存的 `IMDOT_MCP_TOKEN` 或进程环境中的覆盖值。选择 Streamable HTTP、URL `http://127.0.0.1:8787/mcp`，客户端传 `Authorization: Bearer <同一令牌>`。服务只接受本机 Host 和没有浏览器 Origin 的请求。使用官方 SDK 的无状态 JSON 响应模式，每个 POST 一条 JSON-RPC 消息，请求体上限 512 KiB。通知返回 202。GET/DELETE 返回 405，没有独立的长连接 SSE。MCP Events 使用出站 HTTPS 回调。[MCP 传输规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+**云端 ChatGPT 请使用[远程 OAuth](chatgpt.md)**。启用 `mcp.publicOrigin` 后，HTTP 不再接受本机固定 Bearer。所有模式均保持本机回环监听，MCP 拒绝浏览器 Origin。只信任本机 Host 和显式配置的公开 Host。每个 POST 一条 JSON-RPC 消息，请求体上限 512 KiB。通知返回 202，GET 和 DELETE 不提供独立 SSE 流。MCP Events 使用出站 HTTPS 回调。
+
+### 协议版本
+
+- [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) 在单次请求中携带版本及客户端信息。客户端可先用 `server/discover` 发现工具和事件能力，也可直接调用已知工具。保留 `MCP-Protocol-Version`、`Mcp-Method` 以及工具调用的 `Mcp-Name`。请求头与正文不一致返回 HTTP 400、`-32020`。发现与工具列表只允许私有缓存，当前新鲜期为零。
+- [MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 等旧客户端继续走 `initialize`，HTTP 使用单个 JSON 响应。两代客户端共用地址、权限和 daemon，HTTP 逐请求认证，不依赖前端会话。stdio 按首个协商结果固定连接版本。
+- 升级到 0.3.0 时请同时更新并重启 daemon 和 MCP 前端，以支持新版事件取消格式。保持原配置及 `.imdot` 时无需仅为协议升级重新配对。
 
 ## 分开部署
 
-如果需要在保持 QQ 在线时单独重启 HTTP 前端，可分别运行 `pnpm run daemon` 和 `pnpm run mcp --transport http`。每个命令在独立终端运行。也可用 Node 的 `--env-file` 分别指定凭证文件。HTTP 前端只需要 Bearer。
+在两个独立的终端中分别运行 `pnpm run daemon` 和 `pnpm run mcp --transport http`。为了在前端鉴权配置故障时仍保持平台和邮件工作，建议分开部署。独立 daemon 遇到损坏的 OAuth 授权库会报告未就绪并停发关联订阅，仍可处理本机工具及所有者邮件。合并启动时 HTTP 初始化失败会让启动命令退出。可使用 [systemd 用户服务](container.md#systemd-用户服务) 分开监督。只改本地 HTTP 端口或在本机两种传输之间切换时，可单独重启前端。要变更公开域名、平台账号、权限、回调策略和邮件规则，需重启 daemon 和前端。配置不一致时本机请求会被拒绝。客户端还需重新扫描工具和事件。
 
-### Linux 常驻服务示例
+## 就绪与停机
 
-[daemon 单元](../examples/systemd/imdot-daemon.service) 与 [HTTP 单元](../examples/systemd/imdot-mcp.service) 分开监督，没有相互绑定的停止或重启策略。示例假设项目位于 `%h/workspace/imdot`，Node 由 nvm 管理。先根据实际位置修改 PATH 和工作目录，再由所有者自行安装到用户级 systemd。示例不含密钥。
+`pnpm run status` 从 daemon 读取脱敏 JSON。单独的 HTTP 前端不出现在 daemon 的 `mcp` 状态中。可以用 `pnpm run status --check` 获取同样的 JSON，并在未就绪时得到非零退出码。
 
-- 使用向导生成的 `.env` 时无需额外的环境文件。要单独注入，可在私有的 `~/.config/imdot/daemon.env` 放 QQ 令牌及 SMTP 授权码或 Microsoft 缓存密钥。
-- 需要覆盖 HTTP Bearer 时，在 `~/.config/imdot/mcp.env` 放 `IMDOT_MCP_TOKEN`，该文件只给 HTTP 服务使用。两个环境文件权限都应为 0600。
-- 将已检查过的 unit 文件放在用户的 `~/.config/systemd/user/` 后，运行 `systemctl --user daemon-reload`。先启动 `systemctl --user start imdot-daemon.service`，检查状态，再按需启动 `imdot-mcp.service`。使用 stdio 时只运行前者。是否开机启动、登出后保持运行由所有者或主机管理员决定。
-- 前端重启可用 `systemctl --user restart imdot-mcp.service`。只改独立前端的端口和传输方式无需停止 QQ。QQ、权限、邮件规则、订阅访问策略变更需要重启 daemon 和前端，并在工具或事件目录改变时重新扫描。
+- `ready` 要求已配置的平台连接全部就绪、已启用的事件服务已加载且没有待持久删除的订阅、已配置的邮件组件可接收任务。某个平台离线时，其他平台可继续工作。此检查不验证外部邮件送达、订阅是否匹配或远端 HTTPS 的可达性。
+- `snowluma.state` 和 `telegram.state` 分别显示连接状态。QQ 断开后按 1–30 秒退避重连。Telegram 遇到 429 时尊重上游等待时间，遇到已注册 webhook 时暂停轮询并定期复查。
+- 仅接入一个平台时，查看 `events`。双平台时查看 `events.snowluma` 与 `events.telegram`。所有者邮件共用 `mandatory`。详细计数见[事件](webhooks.md)与[邮件](delivery.md)。
+- `calls` 只统计到达 daemon 的工具请求，包括已复用的回执。可查看 `succeeded`、`failed`、`pending`、并发峰值 `highWatermark` 和最近耗时 `lastDurationMs`。其中 `calls.oauth` 单独统计通过有效 OAuth 授权执行的成功和失败次数，方便区分远程调用与本机测试。计数随 daemon 重启归零，不保存工具名、参数或结果。
+- 正常 SIGINT / SIGTERM 会先停止接收新工具请求，给在途工具最多 5 秒返回回执，再给邮件和回调最多 8 秒并行排空。保留 socket 直到投递组件关闭。强制停止可能丢失内存任务。已在途的写请求、邮件或回调可能已生效，结果不明时请先查上游。
 
-## 升级、数据和故障
+## 升级与回退
 
-1. 在单独目录构建并测试新版本。保留上一个可运行版本和私有配置。订阅文件含回调地址和签名密钥，仅在确实需要迁移时加密保管。
-2. 若只更新兼容的 MCP 前端，切换入口并重启它，检查 `tools/list` 和 `status`。变更常驻逻辑或配置时安排短暂停机，避免并行运行两个 QQ 连接。不要自动重发中断的写操作。
-3. `status` 输出连接状态、匹配与投递计数、订阅数量和脱敏故障，计数随 daemon 重启清零。`accepted` 表示 Microsoft Graph 接受发件请求、SMTP 接受 Dot 地址或回调返回 2xx。连接断开后，daemon 将按 1–30 秒退避重连。
-4. daemon 维护订阅信息及按需刷新的 Microsoft 授权缓存。订阅文件采用临时文件、同步和原子重命名。损坏或权限异常时保留文件、报告错误，邮件仍可运行。离线期间没有事件补发。服务商的消息保留与邮箱副本策略由各自平台决定。
-5. 如果 `events.pendingRemovals` 大于零，说明已暂停投递的订阅仍待从磁盘移除。常驻进程每 30 秒重试清理。请先恢复磁盘空间和目录权限，重复取消订阅，确认该计数归零后再重启 daemon。强行重启可能加载磁盘中的旧订阅。
+1. 在独立的源码目录运行 `pnpm install --frozen-lockfile --ignore-scripts`、`pnpm run check`、`pnpm test`。保留上一版源码、锁文件和原始私有配置。不要将真实凭据复制到测试目录。
+2. 用新 CLI 对原始配置运行 `doctor --offline` 和 `catalog`。v1 旧配置可直接加载。省略 `reads` 时会看到更多读取工具，按需在向导核对页收窄。所有写操作仍逐项授权。先确认 `events.pendingRemovals` 为零，再停止旧服务。
+3. 停机后将 `imdot.json`、`.env`、`.imdot/` 作为同一私有备份加密保管，跳过临时 socket。订阅文件含筛选条件、回调地址和密钥。授权缓存与密钥都须保护。保持旧服务停止，先启动新 daemon，再启动对应版本的 MCP 前端，或仅用 `start` 合并启动。
+4. 用 `status --check` 和客户端只读查询验证。如曾临时关闭 HTTP 鉴权，请在启用新版本前更换本地 Bearer，复核旧订阅及平台授权。不要沿用无认证的反向代理入口。
+5. 回退前先停机，使用旧代码、旧配置和匹配的状态格式。不要用旧备份恢复已经撤销的授权或订阅。升级后若已发生新操作，应核实 Telegram 更新位置、未确认的写请求与邮件受理情况，避免重复处理。

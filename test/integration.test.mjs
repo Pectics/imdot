@@ -101,7 +101,7 @@ test("SMTP and signed MCP Events run independently through CLI, survive front en
   assert.equal(snow.opens, 1);
   const stdio = await connect(t, file);
   const list = await stdio.request({ method: "events/list", params: {} }, z.looseObject({}));
-  assert.equal(list.events.length, 2);
+  assert.equal(list.events.length, 10);
   const dir = join(dirname(file), ".imdot");
   assert.equal(statSync(dir).mode & 0o777, 0o700);
   assert.equal(statSync(join(dir, "daemon.sock")).mode & 0o777, 0o600);
@@ -174,13 +174,25 @@ test("STARTTLS and webhook failures are isolated, ack, retry, redirect, 413 and 
   }
   await until(() => mail.mails.length === 4, "SMTP survives webhook errors");
   const s = await status(t, file);
-  assert.equal(s.events.subscriptions, 0);
+  assert.equal(s.events.subscriptions, 1);
   assert.equal(s.events.accepted, 2);
   assert.equal(s.events.failed, 3);
   assert.equal(s.events.attempts, 6);
+  assert.equal(s.events.retries, 1);
+  assert.equal(s.events.pending, 0);
+  assert.equal(s.events.lastFailure.status, 410);
   assert.equal(s.mandatory.accepted, 4);
   assert.equal(mail.auth > 0, true);
   assert.equal(hook.events.length, 6);
+  snow.send(incoming(-15, "event after 410"));
+  await until(() => hook.events.length === 7 && mail.mails.length === 5, "next event after 410");
+  verifySigned(hook.events[6], sub.result.id, key(1));
+  assert.equal(hook.events[6].body.data.message_id, -15);
+  const next = (await status(t, file)).events;
+  assert.equal(next.accepted, 3);
+  assert.equal(next.attempts, 7);
+  assert.equal(next.failed, 3);
+  assert.equal(next.problem, undefined);
 });
 
 test("invalid subscription, callback verification failure, DNS restrictions and expiry never enable delivery", async (t) => {
@@ -321,11 +333,11 @@ test("a backed-up SMTP pool cannot delay webhooks and overlapping owner rules st
   assert.equal(second.mandatory.pending, 0);
 });
 
-test("unsubscribe and HTTP 410 silence even when saving fails, then persist once storage recovers", async (t) => {
+test("with storage unavailable, 410 keeps delivery active and unsubscribe silences until removal persists", async (t) => {
   const { mkdirSync, renameSync, rmdirSync } = await import("node:fs");
   const { snow, mail, hook, file, port, subscribe, unsub } = await fixture(t);
   const dir = join(dirname(file), ".imdot");
-  for (const reason of ["unsubscribe", "gone"]) {
+  for (const after410 of [false, true]) {
     assert.ok((await subscribe()).result);
     const store = join(
       dir,
@@ -335,14 +347,22 @@ test("unsubscribe and HTTP 410 silence even when saving fails, then persist once
     // Deterministically fail the store's atomic replacement, also when running as root.
     renameSync(store, original);
     mkdirSync(store);
-    if (reason === "unsubscribe") {
-      const result = await post(port, "events/unsubscribe", unsub);
-      assert.match(result.body.error.message, /写入订阅失败/);
-    } else {
+    if (after410) {
       hook.responses.push(410);
       snow.send(incoming(-301, "event"));
       await until(() => hook.events.length === 1 && mail.mails.length === 2, "410 reply");
+      const active = (await status(t, file)).events;
+      assert.equal(active.subscriptions, 1);
+      assert.equal(active.pendingRemovals, 0);
+      assert.equal(active.lastFailure.reason, "http");
+      assert.equal(active.lastFailure.status, 410);
+      snow.send(incoming(-303, "event with storage unavailable"));
+      await until(() => hook.events.length === 2 && mail.mails.length === 3, "delivery with broken storage");
+      assert.equal(hook.events[1].body.data.message_id, -303);
+      assert.equal((await status(t, file)).events.accepted, 1);
     }
+    const result = await post(port, "events/unsubscribe", unsub);
+    assert.match(result.body.error.message, /写入订阅失败/);
     const muted = await status(t, file);
     assert.equal(muted.events.subscriptions, 0);
     assert.equal(muted.events.pendingRemovals, 1);
@@ -351,7 +371,7 @@ test("unsubscribe and HTTP 410 silence even when saving fails, then persist once
     snow.send(incoming(-302, "event muted"));
     await until(() => mail.mails.length === expected, "email despite pending removal");
     const final = await status(t, file);
-    assert.equal(final.events.attempts, reason === "unsubscribe" ? 0 : 1);
+    assert.equal(final.events.attempts, after410 ? 2 : 0);
     assert.equal(final.events.pending, 0);
     rmdirSync(store);
     renameSync(original, store);

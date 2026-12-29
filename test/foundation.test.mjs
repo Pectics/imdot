@@ -49,11 +49,22 @@ test("HTTP discovery lists only configured SnowLuma tools and events, even witho
   const catalog = (await post(port, "events/list")).body.result.events;
   assert.deepEqual(
     catalog.map((e) => e.name),
-    ["snowluma.group_message", "snowluma.private_message"],
+    [
+      "snowluma.group_message",
+      "snowluma.private_message",
+      "snowluma.group_recall",
+      "snowluma.friend_recall",
+      "snowluma.group_increase",
+      "snowluma.group_decrease",
+      "snowluma.group_ban",
+      "snowluma.poke",
+      "snowluma.essence",
+      "snowluma.group_msg_emoji_like",
+    ],
   );
   const client = await connect(t, file, port);
   const tools = (await client.listTools()).tools;
-  assert.equal(tools.length, 23);
+  assert.equal(tools.length, 53);
   assert.ok(tools.every((t) => t.annotations.readOnlyHint));
   const result = await client.callTool({ name: "snowluma_get_login_info", arguments: {} });
   assert.equal(result.isError, true);

@@ -1,5 +1,5 @@
 // Deliberately separate from the offline test suite. No message payload, account
-// number or credential is written to this process's stdout, stderr or config.
+// number or credential is printed. The temporary config may pin a numeric ID but never includes a token.
 import { fork } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
@@ -7,15 +7,22 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import {
+  Client as ModernClient,
+  StreamableHTTPClientTransport as ModernHTTP,
+} from "@modelcontextprotocol/client";
+import { StdioClientTransport as ModernStdio } from "@modelcontextprotocol/client/stdio";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { loadConfig, wsUrl } from "../dist/config.js";
+import { parseArgs } from "node:util";
+import { loadConfig, snowToken, wsUrl } from "../dist/config.js";
 import { rpc } from "../dist/ipc.js";
 
 const cli = resolve("dist/cli.js");
 const children = [],
   clients = [];
+const credentials = {};
 const env = { IMDOT_MCP_TOKEN: randomBytes(32).toString("base64url") };
 
 let stage = "配置",
@@ -24,7 +31,7 @@ let stage = "配置",
 
 function run(cmd, file, ...extra) {
   const proc = fork(cli, [cmd, "-c", file, ...extra], {
-    env: cmd === "daemon" ? {} : env,
+    env: cmd === "daemon" ? credentials : env,
     stdio: ["ignore", "ignore", "pipe", "ipc"],
   });
   children.push(proc);
@@ -58,9 +65,20 @@ async function waitFor(proc, probe) {
 }
 
 async function main() {
-  const url = wsUrl.parse(process.env.IMDOT_LIVE_URL);
-  const tokenFile = process.env.IMDOT_LIVE_TOKEN_FILE;
-  if (new URL(url).protocol !== "wss:" || !tokenFile || !isAbsolute(tokenFile)) throw new Error();
+  const { values } = parseArgs({ options: { config: { type: "string", short: "c" } } });
+  let snowluma;
+  if (values.config) {
+    const source = loadConfig(values.config);
+    const qq = source.config.snowluma;
+    if (!qq?.selfId || new URL(qq.url).protocol !== "wss:") throw new Error();
+    credentials.IMDOT_SNOWLUMA_TOKEN = snowToken(source.file, qq);
+    snowluma = { url: qq.url, selfId: qq.selfId };
+  } else {
+    const url = wsUrl.parse(process.env.IMDOT_LIVE_URL);
+    const tokenFile = process.env.IMDOT_LIVE_TOKEN_FILE;
+    if (new URL(url).protocol !== "wss:" || !tokenFile || !isAbsolute(tokenFile)) throw new Error();
+    snowluma = { url, tokenFile };
+  }
   dir = mkdtempSync(resolve(".test-live-"));
   const file = join(dir, "imdot.json");
   const probe = createServer().listen(0, "127.0.0.1");
@@ -73,7 +91,7 @@ async function main() {
     JSON.stringify({
       version: 1,
       mcp: { port },
-      snowluma: { url, tokenFile, events: false, writes: [] },
+      snowluma: { ...snowluma, events: false, writes: [] },
     }),
     { mode: 0o600, flag: "wx" },
   );
@@ -87,39 +105,55 @@ async function main() {
   const endpoint = new URL("http://127.0.0.1:" + port + "/mcp");
   for (const transport of ["stdio", "http"]) {
     stage = "MCP " + transport;
-    const client = new Client({ name: "imdot-readonly", version: "1" });
-    clients.push(client);
     if (transport === "http") {
       const http = run("mcp", file, "--transport", "http");
       await waitFor(http, async () => (await fetch(endpoint)).status === 401);
     }
-    const connection =
-      transport === "stdio"
-        ? new StdioClientTransport({
-            command: process.execPath,
-            args: [cli, "mcp", "-c", file],
-            env: {},
-            stderr: "ignore",
-          })
-        : new StreamableHTTPClientTransport(endpoint, {
-            requestInit: { headers: { Authorization: "Bearer " + env.IMDOT_MCP_TOKEN } },
-          });
-    await client.connect(connection);
-    const catalog = await client.listTools();
-    if (
-      client.getServerCapabilities().events ||
-      !catalog.tools.every((tool) => tool.annotations?.readOnlyHint)
-    )
-      throw new Error();
-    const result = await client.callTool({ name: "snowluma_get_status", arguments: {} });
-    if (
-      result.isError ||
-      result.structuredContent?.data?.online !== true ||
-      result.structuredContent?.data?.good !== true
-    )
-      throw new Error();
-    console.log("PASS  MCP " + transport + " · tools/list · snowluma_get_status");
-    await client.close();
+    // Pin each era so a fallback cannot be reported as a successful modern call.
+    const implementations = [
+      { version: "2025-11-25", Client, Stdio: StdioClientTransport, HTTP: StreamableHTTPClientTransport },
+      { version: "2026-07-28", Client: ModernClient, Stdio: ModernStdio, HTTP: ModernHTTP },
+    ];
+    for (const impl of implementations) {
+      stage = "MCP " + transport + " · " + impl.version;
+      const modern = impl.Client === ModernClient;
+      const client = new impl.Client(
+        { name: "imdot-readonly", version: "1" },
+        modern ? { versionNegotiation: { mode: { pin: impl.version } } } : {},
+      );
+      clients.push(client);
+      const connection =
+        transport === "stdio"
+          ? new impl.Stdio({
+              command: process.execPath,
+              args: [cli, "mcp", "-c", file],
+              env: {},
+              stderr: "ignore",
+            })
+          : new impl.HTTP(endpoint, {
+              requestInit: { headers: { Authorization: "Bearer " + env.IMDOT_MCP_TOKEN }, redirect: "error" },
+            });
+      await client.connect(connection, { timeout: 8000 });
+      if (modern && client.getNegotiatedProtocolVersion() !== impl.version) throw new Error();
+      const catalog = await client.listTools();
+      const capabilities = client.getServerCapabilities();
+      if (
+        capabilities.events ||
+        capabilities.extensions?.["io.modelcontextprotocol/events"] ||
+        !catalog.tools.some((tool) => tool.name === "snowluma_get_status") ||
+        !catalog.tools.every((tool) => tool.annotations?.readOnlyHint)
+      )
+        throw new Error();
+      const result = await client.callTool({ name: "snowluma_get_status", arguments: {} });
+      if (
+        result.isError ||
+        result.structuredContent?.data?.online !== true ||
+        result.structuredContent?.data?.good !== true
+      )
+        throw new Error();
+      console.log("PASS  " + stage + " · tools/list · snowluma_get_status");
+      await client.close();
+    }
   }
 }
 

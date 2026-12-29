@@ -1,304 +1,42 @@
-import { randomBytes } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { Draft } from "./wizard-draft.js";
+import { emailSetup } from "./wizard-email.js";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { styleText } from "node:util";
-import { Worker } from "node:worker_threads";
 import { z } from "zod";
 import {
   bearerPattern,
   hostName,
   loadConfig,
   parseConfig,
-  port,
+  publicOrigin,
   snowTokenPattern,
   wsUrl,
   writes,
   type Config,
-  type EmailConfig,
-  type SmtpConfig,
 } from "./config.js";
-import { commit, envPath, localSettings, readLocal, updateEnv, type Update } from "./credentials.js";
+import { envPath } from "./credentials.js";
 import { doctor } from "./doctor.js";
 import { PublicError, safeError } from "./errors.js";
 import { httpEndpoint } from "./mcp.js";
-import { bundledClientId, cacheKeyName, encryptedCache, type Login } from "./microsoft.js";
-import { Questions } from "./prompts.js";
-import { qqId, type Rule } from "./snowluma/filters.js";
-
-const toId = z
-  .string()
-  .regex(/^[1-9]\d*$/)
-  .transform(Number)
-  .pipe(qqId);
-const toPort = z.string().regex(/^\d+$/).transform(Number).pipe(port);
-const writeNames = ["发送群消息", "发送私聊消息", "表态", "撤回消息"];
-const randomKey = () => randomBytes(32).toString("base64url");
+import { toPort, Questions } from "./prompts.js";
+import { readLabels, reads, writeNames } from "./snowluma/actions.js";
+import {
+  telegramReadLabels,
+  telegramReads,
+  telegramTokenPattern,
+  telegramWriteNames,
+  telegramWrites,
+} from "./telegram/config.js";
+import { idList, ownerRules, toId } from "./wizard-rules.js";
 
 function heading(title: string) {
   console.log("\n" + styleText(["bold", "cyan"], title));
 }
 
-class Draft {
-  readonly original: string | undefined;
-  readonly config: Config;
-  private readonly env: string | undefined;
-  private readonly saved: ReturnType<typeof localSettings>;
-  private readonly changes = new Map<string, string>();
-  login?: Login;
-
-  constructor(readonly file: string) {
-    this.original = readLocal(file);
-    this.config = this.original === undefined ? parseConfig({ version: 1 }) : loadConfig(file).config;
-    this.env = readLocal(envPath(file));
-    this.saved = localSettings(this.env ?? "");
-  }
-
-  value(name: string) {
-    return process.env[name] ?? this.changes.get(name) ?? this.saved[name];
-  }
-
-  async credential(
-    q: Questions,
-    title: string,
-    name: string,
-    pattern: RegExp,
-    hint: string,
-    generate = false,
-  ) {
-    const current = this.value(name);
-    const keep = current && pattern.test(current) && current.trim();
-    const label = keep ? "回车保留" : generate ? "回车自动生成" : "可直接粘贴";
-    const input = await q.credential(title + "（" + label + "）", (v) => {
-      if (!v && (keep || generate)) return true;
-      return v.trim() && pattern.test(v) ? true : hint;
-    });
-    if (!input && keep) return;
-    this.changes.set(name, input || randomKey());
-    if (process.env[name] !== undefined)
-      console.log("  当前进程环境已设置 " + name + "，将优先使用该值。新值保存在 .env。");
-  }
-
-  save() {
-    const config = parseConfig(this.config);
-    const { mcp, snowluma, mandatory } = config;
-    const email = mandatory?.email;
-    const active = [
-      mcp.transport === "http" && mcp.bearerEnv,
-      snowluma && !snowluma.tokenFile && (snowluma.tokenEnv ?? "IMDOT_SNOWLUMA_TOKEN"),
-      email?.provider === "smtp" && email.passwordEnv,
-    ];
-    const changes = new Map([...this.changes].filter(([name]) => active.includes(name)));
-    const updates: Update[] = [];
-    if (email?.provider === "microsoft" && this.login) {
-      const key = this.value(cacheKeyName) ?? randomKey();
-      if (!this.value(cacheKeyName)) changes.set(cacheKeyName, key);
-      const dir = join(dirname(this.file), ".imdot");
-      updates.push(encryptedCache({ dir, socket: join(dir, "daemon.sock") }, email, this.login.cache, key));
-    }
-    if (changes.size) updates.push(updateEnv(this.file, this.env, changes));
-    updates.push({ path: this.file, before: this.original, after: JSON.stringify(config, null, 2) + "\n" });
-    commit(updates);
-    console.log("\n✓ 已保存 " + this.file);
-    if (changes.size) console.log("✓ 凭证已保存到 " + envPath(this.file));
-  }
-}
-
-async function ownerRules(q: Questions) {
-  const rules: Rule[] = [];
-  do {
-    const scope = await q.choose(
-      "哪些消息需要通知 Dot？",
-      [
-        { value: "private", name: "私聊" },
-        { value: "mention", name: "指定群内 @我" },
-        { value: "group", name: "指定群所有消息", description: "可能产生大量邮件。" },
-      ],
-      "mention",
-    );
-    const groupId = scope === "private" ? undefined : await q.ask("群号", toId, "请输入正整数群号。");
-    const userId = await q.ask("限定发送者 QQ 号", z.union([toId, z.literal("")]), "留空不限发送者。", "");
-    const contains = await q.ask(
-      "正文须包含",
-      z.string().max(200),
-      "按字面匹配，区分大小写，留空不限正文。",
-      "",
-    );
-    const common = { ...(userId && { user_id: userId }), ...(contains && { contains }) };
-    if (groupId)
-      rules.push({
-        message_type: "group",
-        group_id: groupId,
-        ...(scope === "mention" && { at_self: true }),
-        ...common,
-      });
-    else rules.push({ message_type: "private", ...common });
-  } while (rules.length < 128 && (await q.yes("继续添加规则？")));
-  return rules;
-}
-
-function signIn(clientId: string, method: "browser" | "device") {
-  const worker = new Worker(new URL("./login-worker.js", import.meta.url), {
-    workerData: { clientId, method },
-  });
-  return new Promise<Login>((resolve, reject) => {
-    const cancel = () => reject(new PublicError("已取消本次登录，其他设置已保留。"));
-    const timer = setTimeout(cancel, 15 * 60_000);
-    process.once("SIGINT", cancel);
-    worker.once("message", ({ login, error }) => (login ? resolve(login) : reject(new PublicError(error))));
-    worker.once("error", () => reject(new PublicError("无法启动 Microsoft 登录。")));
-    worker.once("exit", () => {
-      clearTimeout(timer);
-      process.off("SIGINT", cancel);
-      reject(new PublicError("Microsoft 登录已中断。"));
-    });
-  }).finally(() => worker.terminate());
-}
-
-async function microsoftSetup(q: Questions, draft: Draft, existing?: EmailConfig) {
-  const old = existing?.provider === "microsoft" ? existing : undefined;
-  let clientId = old?.clientId ?? (draft.value("IMDOT_MICROSOFT_CLIENT_ID")?.trim() || bundledClientId);
-  const remote =
-    process.env.SSH_CONNECTION ||
-    process.env.VSCODE_IPC_HOOK_CLI ||
-    (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY);
-  for (;;) {
-    const ready = z.guid().safeParse(clientId).success;
-    if (!ready)
-      console.log("  IMDOT_MICROSOFT_CLIENT_ID 格式无效。请选择 imdot 默认应用或输入自己的应用 ID。");
-    const action = await q.choose(
-      "Microsoft 登录",
-      [
-        ...(old ? [{ value: "keep" as const, name: "保留 " + old.owner + " 的授权" }] : []),
-        ...(ready
-          ? [
-              { value: "browser" as const, name: "打开本机浏览器登录" },
-              {
-                value: "device" as const,
-                name: "使用设备码登录",
-                description: "可在另一台电脑或手机上登录。",
-              },
-            ]
-          : []),
-        ...(clientId !== bundledClientId ? [{ value: "default" as const, name: "使用 imdot 默认应用" }] : []),
-        { value: "custom", name: "使用自己的 Microsoft 应用" },
-        { value: "back", name: "返回邮箱选择" },
-      ],
-      old?.clientId === clientId ? "keep" : !ready ? "default" : remote ? "device" : "browser",
-    );
-    if (action === "back") return;
-    if (action === "keep" && old) return old;
-    if (action === "default") {
-      clientId = bundledClientId;
-      continue;
-    }
-    if (action === "custom") {
-      clientId = await q.ask(
-        "应用程序（客户端）ID",
-        z.union([z.guid(), z.literal("")]),
-        "从 Entra 应用注册中复制 GUID，留空返回。",
-        "",
-      );
-      if (!clientId) return;
-      continue;
-    }
-    if (action !== "browser" && action !== "device") continue;
-    try {
-      console.log("  等待 Microsoft 登录并授权 imdot 发送邮件…（Ctrl+C 返回）");
-      const login = await signIn(clientId, action);
-      console.log("✓ 已授权 " + login.owner);
-      draft.login = login;
-      const { clientId: id, owner, accountId, provider } = login;
-      return { clientId: id, owner, accountId, provider, sentCopy: "provider" as const };
-    } catch (error) {
-      console.error("✗ " + safeError(error).message);
-    }
-  }
-}
-
-async function smtpSetup(q: Questions, draft: Draft, old?: SmtpConfig) {
-  const host = await q.ask("SMTP 主机名", hostName, "例如 smtp.example.com，无需协议或端口。", old?.host);
-  const tls = await q.choose(
-    "传输加密",
-    [
-      { value: "implicit", name: "直接 TLS（通常为 465）" },
-      { value: "starttls", name: "STARTTLS（通常为 587）" },
-    ],
-    old?.tls,
-  );
-  const smtpPort = await q.ask(
-    "SMTP 端口",
-    toPort,
-    "端口范围 1–65535。",
-    tls === old?.tls ? String(old.port) : tls === "implicit" ? "465" : "587",
-  );
-  const owner = await q.ask("你的发件邮箱", z.email(), "填写 Dot 能识别的所有者邮箱。", old?.owner);
-  const username = await q.ask(
-    "SMTP 登录名",
-    z.string().min(1).max(255),
-    "通常为完整邮箱名。",
-    old?.owner === owner ? (old.username ?? owner) : owner,
-  );
-  const passwordEnv = old?.passwordEnv ?? "IMDOT_SMTP_PASSWORD";
-  await draft.credential(q, "SMTP 密码或授权码", passwordEnv, /^[^\r\n\0]+$/, "请输入单行密码或授权码。");
-  return { provider: "smtp" as const, host, port: smtpPort, tls, owner, username, passwordEnv };
-}
-
-async function emailSetup(q: Questions, draft: Draft) {
-  const previous = draft.config.mandatory;
-  const old = previous?.email;
-  for (;;) {
-    const provider = await q.choose(
-      "发件服务商",
-      [
-        {
-          value: "microsoft",
-          name: "Microsoft Outlook / Hotmail / Microsoft 365",
-          description: "登录 Microsoft，授权通过 Graph 发信。",
-        },
-        { value: "gmail", name: "Gmail", disabled: "暂未开放" },
-        { value: "smtp", name: "其他邮箱 · SMTP", description: "输入服务器设置和密码或授权码。" },
-        { value: "skip", name: previous ? "保留原配置" : "暂不启用邮件" },
-      ],
-      old?.provider,
-    );
-    if (provider === "skip") return;
-    const sender =
-      provider === "microsoft"
-        ? await microsoftSetup(q, draft, old)
-        : await smtpSetup(q, draft, old?.provider === "smtp" ? old : undefined);
-    if (!sender) continue;
-    const dot = await q.ask(
-      "Dot 收件邮箱",
-      z.email().refine((v) => v.toLowerCase() !== sender.owner.toLowerCase()),
-      "在 Dot 通信设置中核对收件地址，应与发件人不同。",
-      old?.dot,
-    );
-    const delivery =
-      sender.provider === "microsoft"
-        ? sender
-        : {
-            ...sender,
-            sentCopy: await q.choose(
-              "发件副本",
-              [
-                { value: "provider", name: "由服务商管理" },
-                { value: "bcc-owner", name: "额外密送给自己" },
-              ],
-              old?.sentCopy,
-            ),
-          };
-    const includeText = await q.yes("附带外部消息正文预览？", old?.includeText);
-    const rules =
-      previous && (await q.yes("保留已有的 " + previous.rules.length + " 条通知规则？", true))
-        ? previous.rules
-        : await ownerRules(q);
-    draft.config.mandatory = { email: { ...delivery, dot, includeText }, rules };
-    return;
-  }
-}
-
 async function setupMcp(q: Questions, draft: Draft) {
   const { mcp } = draft.config;
-  mcp.transport = await q.choose(
+  const mode = await q.choose(
     "MCP 接入方式",
     [
       { value: "stdio", name: "stdio", description: "由本机 MCP 客户端启动。" },
@@ -307,11 +45,27 @@ async function setupMcp(q: Questions, draft: Draft) {
         name: "Streamable HTTP",
         description: "pnpm start 自动监听 127.0.0.1，使用独立 Bearer。",
       },
+      {
+        value: "chatgpt",
+        name: "ChatGPT · 远程 OAuth",
+        description: "使用独立 HTTPS 域名和本机配对码，需反向代理。",
+      },
     ],
-    mcp.transport,
+    mcp.publicOrigin ? "chatgpt" : mcp.transport,
   );
+  mcp.transport = mode === "stdio" ? "stdio" : "http";
+  mcp.publicOrigin =
+    mode === "chatgpt"
+      ? await q.ask(
+          "公网 HTTPS 域名",
+          publicOrigin,
+          "例如 https://dot.example.com，不含 /mcp 或查询参数。",
+          mcp.publicOrigin,
+        )
+      : undefined;
   if (mcp.transport === "http") {
     mcp.port = await q.ask("本机监听端口", toPort, "范围 1–65535。", String(mcp.port));
+    if (mcp.publicOrigin) return;
     await draft.credential(
       q,
       "HTTP Bearer",
@@ -349,26 +103,29 @@ async function setupQQ(q: Questions, draft: Draft) {
       snowTokenPattern,
       "请粘贴不含 Bearer 前缀的访问令牌，长度不超过 4096 个可见 ASCII 字符。",
     );
+  const changed = old && old.selfId !== selfId;
+  if (changed) console.log("  登录账号变更，请重新选择写权限，并核对通知规则和目标。");
   const enabled = await q.multi(
     "允许的写操作（不选即只读）",
     writes.map((value, i) => ({ value, name: writeNames[i]! })),
-    old?.writes ?? [],
+    changed ? [] : (old?.writes ?? []),
   );
   draft.config.snowluma = {
     url,
     selfId,
     ...(tokenFile ? { tokenFile } : { tokenEnv }),
+    reads: old?.reads,
     writes: enabled,
+    writeTargets: old?.writeTargets,
     timeoutMs: old?.timeoutMs ?? 10_000,
     events: old?.events ?? true,
     callbackHosts: old?.callbackHosts,
   };
 }
 
-async function setupEvents(q: Questions, config: Config) {
-  const qq = config.snowluma!;
-  qq.events = await q.yes("允许 Agent 使用 MCP Events？", qq.events);
-  if (!qq.events) return;
+async function setupEvents(q: Questions, platform: NonNullable<Config["snowluma"] | Config["telegram"]>) {
+  platform.events = await q.yes("允许 Agent 使用 MCP Events？", platform.events);
+  if (!platform.events) return;
   const hosts = await q.ask(
     "限制回调域名",
     z
@@ -376,9 +133,102 @@ async function setupEvents(q: Questions, config: Config) {
       .transform((v) => (v ? v.split(",").map((h) => h.trim()) : []))
       .pipe(z.array(hostName).max(32)),
     "用半角逗号分隔完整域名，留空允许通过验证的公网 HTTPS 回调。",
-    qq.callbackHosts?.join(",") ?? "",
+    platform.callbackHosts?.join(",") ?? "",
   );
-  qq.callbackHosts = hosts.length ? hosts : undefined;
+  platform.callbackHosts = hosts.length ? hosts : undefined;
+}
+
+async function selectReads<T extends string>(
+  q: Questions,
+  names: T[],
+  labels: Record<T, string>,
+  current?: T[],
+) {
+  const mode = await q.choose(
+    "可查询的原生动作",
+    [
+      { value: "all", name: "全部只读工具", description: "包括升级后新增的只读工具。" },
+      { value: "select", name: "逐项选择", description: "仅公开勾选的工具，升级时保持范围。" },
+      { value: "none", name: "不公开读取工具", description: "平台核验、已授权的写操作和通知仍独立运行。" },
+    ],
+    current === undefined ? "all" : current.length ? "select" : "none",
+  );
+  if (mode === "all") return undefined;
+  if (mode === "none") return [];
+  return q.multi(
+    "允许读取的内容",
+    names.map((value) => ({ value, name: labels[value] + " · " + value })),
+    current ?? [],
+  );
+}
+
+async function qqTargets(q: Questions, config: Config) {
+  const qq = config.snowluma!;
+  const old = qq.writeTargets;
+  if (!(await q.yes("将写操作限制在指定群聊或私聊？", true))) {
+    qq.writeTargets = undefined;
+    return;
+  }
+  const groups = await q.ask(
+    "可写入的群号",
+    idList(),
+    "用半角逗号分隔，留空禁止群写入。",
+    old?.groups.join(",") ?? "",
+  );
+  const users = await q.ask(
+    "可写入的私聊 QQ 号",
+    idList(),
+    "用半角逗号分隔，留空禁止私聊写入。",
+    old?.users.join(",") ?? "",
+  );
+  qq.writeTargets = { groups, users };
+}
+
+async function setupTelegram(q: Questions, draft: Draft) {
+  const old = draft.config.telegram;
+  heading("Telegram · Bot API");
+  const tokenEnv = old?.tokenEnv ?? "IMDOT_TELEGRAM_TOKEN";
+  const credential = await draft.credential(
+    q,
+    "BotFather 签发的机器人令牌",
+    tokenEnv,
+    telegramTokenPattern,
+    "请粘贴完整的数字 ID:令牌，不带 bot 前缀。",
+  );
+  const botId = Number(credential.split(":")[0]);
+  if (!Number.isSafeInteger(botId) || botId <= 0 || botId >= 2 ** 52)
+    throw new PublicError("无法从 Telegram 令牌确认机器人 ID，请核对凭据及进程环境。");
+  console.log("  机器人 ID  " + botId);
+  const changed = old && old.botId !== botId;
+  if (changed) console.log("  机器人变更，请重新选择写权限，并核对通知规则和目标。");
+  const enabled = await q.multi(
+    "允许的写操作（不选即只读）",
+    telegramWrites.map((value, i) => ({ value, name: telegramWriteNames[i]! })),
+    changed ? [] : (old?.writes ?? []),
+  );
+  const ids = enabled.length
+    ? await q.ask(
+        "限制可写入的聊天 ID",
+        idList(true),
+        "用半角逗号分隔，保留负号，留空不限制目标。",
+        old?.writeChatIds?.join(",") ?? "",
+      )
+    : old?.writeChatIds;
+  console.log("  长轮询会消费此机器人的更新。仅在没有其他消费者或 webhook 时启用。");
+  const required = draft.config.mandatory?.rules.some((rule) => "telegram" in rule);
+  if (required) console.log("  已有 Telegram 邮件规则，需保持长轮询。可在重新设置规则或关闭邮件后停用。");
+  const polling = required || (await q.yes("独占接收 Telegram 更新？", old?.polling));
+  draft.config.telegram = {
+    botId,
+    tokenEnv,
+    reads: old?.reads,
+    writes: enabled,
+    writeChatIds: ids?.length ? ids : undefined,
+    polling,
+    events: polling && !!old?.events,
+    callbackHosts: old?.callbackHosts,
+  };
+  if (polling) await setupEvents(q, draft.config.telegram);
 }
 
 async function firstSetup(q: Questions, draft: Draft) {
@@ -386,13 +236,21 @@ async function firstSetup(q: Questions, draft: Draft) {
   const platform = await q.choose("IM 平台", [
     { value: "qq", name: "QQ · SnowLuma", description: "通过已授权的正向 WebSocket 连接。" },
     { value: "none", name: "暂不接入平台", description: "先验证空 MCP 服务。" },
+    { value: "telegram", name: "Telegram · Bot API" },
+    { value: "both", name: "QQ 和 Telegram" },
   ]);
   await setupMcp(q, draft);
   if (platform === "none") return;
-  await setupQQ(q, draft);
-  heading("独立通知");
-  await setupEvents(q, draft.config);
-  if (await q.yes("启用所有者指定的邮件通知？")) await emailSetup(q, draft);
+  if (platform !== "telegram") {
+    await setupQQ(q, draft);
+    if (q.interactive && draft.config.snowluma!.writes.length) await qqTargets(q, draft.config);
+    await setupEvents(q, draft.config.snowluma!);
+  }
+  if (platform !== "qq") await setupTelegram(q, draft);
+  if (draft.config.snowluma || draft.config.telegram?.polling) {
+    heading("独立通知");
+    if (await q.yes("启用所有者指定的邮件通知？")) await emailSetup(q, draft);
+  }
 }
 
 async function review(q: Questions, draft: Draft): Promise<boolean> {
@@ -413,7 +271,31 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
           ? (qq.selfId ?? "自动识别") + " · " + (qq.writes.length ? qq.writes.length + " 项写权限" : "只读")
           : "未接入"),
     );
-    console.log("  事件   " + (qq?.events ? "已启用" : "关闭"));
+    if (qq) console.log("  QQ 读取  " + (qq.reads?.length ?? reads.length) + " 项");
+    if (config.mcp.publicOrigin) console.log("  OAuth  " + config.mcp.publicOrigin + "/mcp");
+    if (qq?.writeTargets)
+      console.log(
+        "  写入   限定 " +
+          qq.writeTargets.groups.length +
+          " 个群和 " +
+          qq.writeTargets.users.length +
+          " 位好友",
+      );
+    const bot = config.telegram;
+    console.log(
+      "  Telegram  " +
+        (bot
+          ? bot.botId +
+            " · 读取 " +
+            (bot.reads?.length ?? telegramReads.length) +
+            " 项 · " +
+            (bot.writes.length ? bot.writes.length + " 项写权限" : "只读") +
+            (bot.polling ? " · 长轮询" : "")
+          : "未接入"),
+    );
+    console.log(
+      "  事件   " + ([qq?.events && "QQ", bot?.events && "Telegram"].filter(Boolean).join("、") || "关闭"),
+    );
     console.log("  邮件   " + (email ? email.provider + " · " + email.owner + " → " + email.dot : "关闭"));
     const action = await q.choose(
       "下一步",
@@ -422,10 +304,19 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
         { value: "save", name: "仅保存配置" },
         { value: "mcp", name: "修改 MCP 接入方式" },
         { value: "qq", name: qq ? "修改 QQ 连接与权限" : "接入 QQ" },
-        ...(qq
+        { value: "telegram", name: bot ? "修改 Telegram 连接与权限" : "接入 Telegram" },
+        ...(qq ? [{ value: "reads" as const, name: "选择 QQ 只读工具" }] : []),
+        ...(bot ? [{ value: "botReads" as const, name: "选择 Telegram 只读工具" }] : []),
+        ...(qq ? [{ value: "events" as const, name: "修改 QQ 事件订阅设置" }] : []),
+        ...(qq?.writes.length ? [{ value: "targets" as const, name: "限制 QQ 写入目标" }] : []),
+        ...(qq || bot?.polling ? [{ value: "email" as const, name: "配置邮件或重新授权" }] : []),
+        ...(qq || bot
           ? [
-              { value: "events" as const, name: "修改 MCP Events" },
-              { value: "email" as const, name: "配置邮件或重新授权" },
+              {
+                value: "remove" as const,
+                name: "移除平台",
+                description: "同时移除对应邮件规则。保留凭证和私有状态文件。",
+              },
             ]
           : []),
         ...(email
@@ -441,23 +332,63 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
     editing = false;
     switch (action) {
       case "save":
-        return false;
       case "check":
-        return true;
+        try {
+          parseConfig(config);
+          return action === "check";
+        } catch (error) {
+          console.error("✗ " + safeError(error).message);
+          break;
+        }
       case "mcp":
         await setupMcp(q, draft);
         break;
       case "qq":
         await setupQQ(q, draft);
         break;
+      case "telegram":
+        await setupTelegram(q, draft);
+        break;
+      case "reads":
+        if (qq) qq.reads = await selectReads(q, reads, readLabels, qq.reads);
+        break;
+      case "botReads":
+        if (bot) bot.reads = await selectReads(q, telegramReads, telegramReadLabels, bot.reads);
+        break;
+      case "targets":
+        await qqTargets(q, config);
+        break;
+      case "remove": {
+        const which = await q.choose(
+          "移除哪个平台？",
+          [
+            ...(qq ? [{ value: "snowluma" as const, name: "QQ" }] : []),
+            ...(bot ? [{ value: "telegram" as const, name: "Telegram" }] : []),
+            { value: "back", name: "返回" },
+          ],
+          "back",
+        );
+        if (which === "back" || !(await q.yes("确认停用该平台并移除相关邮件规则？"))) break;
+        delete config[which];
+        if (config.mandatory) {
+          config.mandatory.rules = config.mandatory.rules.filter((rule) =>
+            which === "telegram" ? !("telegram" in rule) : "telegram" in rule,
+          );
+          if (!config.mandatory.rules.length) {
+            config.mandatory = undefined;
+            draft.login = undefined;
+          }
+        }
+        break;
+      }
       case "events":
-        await setupEvents(q, config);
+        await setupEvents(q, config.snowluma!);
         break;
       case "email":
         await emailSetup(q, draft);
         break;
       case "rules":
-        config.mandatory!.rules = await ownerRules(q);
+        config.mandatory!.rules = await ownerRules(q, config);
         break;
       case "disable":
         config.mandatory = undefined;
@@ -485,18 +416,45 @@ export async function wizard(filename: string) {
       const probe = q.interactive ? await review(q, draft) : await q.yes("保存后检查连接？");
       draft.save();
       const ctx = loadConfig(file);
-      const { snowluma, mcp } = ctx.config;
+      const { snowluma, telegram, mcp } = ctx.config;
       const path = "'" + file.replaceAll("'", "'\\''") + "'";
       const configArg = file === resolve("imdot.json") ? "" : " -c " + path;
-      if (snowluma || mcp.transport === "http") console.log("启动服务  pnpm start" + configArg);
-      if (mcp.transport === "http") {
+      const source = resolve("dist") === import.meta.dirname && existsSync("src/cli.ts");
+      const command = (name: string) =>
+        source
+          ? name === "start"
+            ? "pnpm start"
+            : "pnpm run " + name
+          : resolve("dist") === import.meta.dirname
+            ? "node dist/cli.js " + name
+            : "imdot " + name;
+      if (snowluma || telegram || mcp.transport === "http")
+        console.log("启动服务  " + command("start") + configArg);
+      if (mcp.publicOrigin) {
+        console.log("ChatGPT MCP 地址  " + mcp.publicOrigin + "/mcp");
+        console.log(
+          "请将该域名通过 HTTPS 反向代理到 http://127.0.0.1:" + mcp.port + "，配置见 docs/chatgpt.md。",
+        );
+        console.log(
+          "保持服务运行，另开终端检查公网入口  " +
+            command("doctor") +
+            configArg +
+            " --remote --client-mode cimd",
+        );
+        console.log(
+          "在 ChatGPT 添加上述 MCP 地址，等待自动发现，选择 OAuth 和 CIMD。基础权限范围分两行填 imdot 和 offline_access。",
+        );
+        console.log("在自己的域名打开授权页后再生成配对码  " + command("pair") + configArg);
+      } else if (mcp.transport === "http") {
         console.log("MCP 地址  " + httpEndpoint(mcp.port));
         console.log("客户端认证  Bearer 令牌取自 " + mcp.bearerEnv);
       } else {
-        console.log("MCP 客户端启动命令  node dist/cli.js mcp -c " + path);
+        console.log(
+          "MCP 客户端启动命令  " + (source ? "node dist/cli.js mcp" : command("mcp")) + " -c " + path,
+        );
       }
-      if (snowluma) console.log("查看状态  pnpm run status" + configArg);
-      console.log("连接检查  pnpm run doctor" + configArg);
+      if (snowluma || telegram) console.log("查看状态  " + command("status") + configArg);
+      console.log("连接检查  " + command("doctor") + configArg);
       console.log("图文配置见 docs/setup.md，客户端接入和常驻部署见 docs/deployment.md。\n");
       for (;;) {
         try {

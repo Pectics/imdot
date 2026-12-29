@@ -1,8 +1,10 @@
 import { checkbox, confirm, input, password, select } from "@inquirer/prompts";
 import { createInterface } from "node:readline";
 import { z } from "zod";
+import { port } from "./config-fields.js";
 import { PublicError } from "./errors.js";
 
+export const toPort = z.string().regex(/^\d+$/).transform(Number).pipe(port);
 const cancelled = () => new PublicError("已取消，当前修改未保存。");
 type Choice<T> = { value: T; name: string; description?: string; disabled?: string };
 
@@ -25,9 +27,11 @@ export class Questions {
   }
 
   async ask<T>(message: string, schema: z.ZodType<T>, hint: string, fallback?: string): Promise<T> {
-    const label = message + (fallback === "" ? "（可留空）" : "");
+    const canClear = !!fallback && schema.safeParse("").success;
+    const label = message + (canClear ? "（输入 :clear 清空）" : fallback === "" ? "（可留空）" : "");
+    const normalize = (v: string) => (canClear && v.trim() === ":clear" ? "" : v.trim());
     const validate = (v: string) =>
-      v.trim() === "?" ? hint : schema.safeParse(v.trim()).success || "格式不正确。" + hint;
+      v.trim() === "?" ? hint : schema.safeParse(normalize(v)).success || "格式不正确。" + hint;
     if (this.interactive) {
       const value = await input({
         message: label,
@@ -36,12 +40,12 @@ export class Questions {
         theme: { validationFailureMode: "clear" },
       });
       if (value.trim() === ":q") throw cancelled();
-      return schema.parse(value.trim());
+      return schema.parse(normalize(value));
     }
     for (;;) {
       const value = (await this.line(label + (fallback ? " [" + fallback + "]" : ""))) || fallback || "";
       const valid = validate(value);
-      if (valid === true) return schema.parse(value);
+      if (valid === true) return schema.parse(normalize(value));
       console.log(valid);
     }
   }
@@ -104,13 +108,19 @@ export class Questions {
       return checkbox<T>({
         message,
         choices: choices.map((c) => ({ ...c, checked: initial.includes(c.value) })),
-        theme: { style: { keysHelpTip: () => "空格切换 · 回车确认 · 不选即只读" } },
+        theme: { style: { keysHelpTip: () => "空格切换 · 回车确认" } },
       });
     const fallback = choices.flatMap((c, i) => (initial.includes(c.value) ? [i + 1] : [])).join(",") || "0";
     const value = await this.ask(
       message + " " + choices.map((c, i) => i + 1 + " " + c.name).join("  "),
-      z.string().regex(/^(0|[1-4](?:,[1-4])*)$/),
-      "用逗号分隔编号，0 只读。",
+      z
+        .string()
+        .refine(
+          (answer) =>
+            answer === "0" ||
+            answer.split(",").every((index) => /^[1-9]\d*$/.test(index) && Number(index) <= choices.length),
+        ),
+      "用逗号分隔编号，0 全不选。",
       fallback,
     );
     return choices.filter((_, i) => value.split(",").includes(String(i + 1))).map((c) => c.value);
