@@ -61,10 +61,10 @@ export function child(t, command, file, args = [], env = {}, input) {
     stdio: "pipe",
   });
   const capture = { stdout: "", stderr: "" };
-  proc.stdout.on("data", (data) => {
+  proc.stdout.setEncoding("utf8").on("data", (data) => {
     capture.stdout += data;
   });
-  proc.stderr.on("data", (data) => {
+  proc.stderr.setEncoding("utf8").on("data", (data) => {
     capture.stderr += data;
   });
   if (input !== undefined) proc.stdin.end(input);

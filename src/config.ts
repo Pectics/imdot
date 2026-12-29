@@ -7,7 +7,7 @@ import { setting } from "./credentials.js";
 import { PublicError } from "./errors.js";
 import { telegramSchema } from "./telegram/config.js";
 import { telegramRuleSchema } from "./telegram/events.js";
-import { reads, writes } from "./snowluma/actions.js";
+import { allReads, allWrites } from "./snowluma/extended/index.js";
 import { qqId, ruleSchema } from "./snowluma/filters.js";
 
 import { envName, port, hostName, callbackHosts } from "./config-fields.js";
@@ -25,7 +25,7 @@ export const wsUrl = z
       (url.protocol === "ws:" && ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname))
     );
   });
-export { writes };
+export { writes } from "./snowluma/actions.js";
 export const publicOrigin = z
   .string()
   .max(300)
@@ -60,11 +60,11 @@ const qqSchema = z.strictObject({
     .describe("存放单行 SnowLuma 令牌的绝对路径，不能与 tokenEnv 共用"),
   timeoutMs: z.int().min(500).max(60_000).default(10_000),
   reads: z
-    .array(z.enum(reads))
-    .max(reads.length)
+    .array(z.enum(allReads))
+    .max(allReads.length)
     .optional()
-    .describe("公开的原生读取动作，省略时全部，空数组关闭"),
-  writes: z.array(z.enum(writes)).max(writes.length).default([]),
+    .describe("公开的 QQ 读取动作。省略时提供原有基础读取工具，扩展读取须显式选择。空数组关闭"),
+  writes: z.array(z.enum(allWrites)).max(allWrites.length).default([]),
   writeTargets: z
     .strictObject({
       groups: z.array(qqId).max(1024).default([]),

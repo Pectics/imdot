@@ -64,7 +64,7 @@
 ## 升级与回退
 
 1. 在独立的源码目录运行 `pnpm install --frozen-lockfile --ignore-scripts`、`pnpm run check`、`pnpm test`。保留上一版源码、锁文件和原始私有配置。不要将真实凭据复制到测试目录。
-2. 用新 CLI 对原始配置运行 `doctor --offline` 和 `catalog`。v1 旧配置可直接加载。省略 `reads` 时会看到更多读取工具，按需在向导核对页收窄。所有写操作仍逐项授权。先确认 `events.pendingRemovals` 为零，再停止旧服务。
+2. 用新 CLI 对原始配置运行 `doctor --offline` 和 `catalog`。v1 旧配置可直接加载。从 0.4 升级到 0.5 时，省略 `snowluma.reads` 仍提供 53 项基础读取。需要[扩展读取](snowluma-actions.md)时在向导核对页添加，显式列表保持不变。所有写操作仍逐项授权。先确认 `events.pendingRemovals` 为零，再停止旧服务。
 3. 停机后将 `imdot.json`、`.env`、`.imdot/` 作为同一私有备份加密保管，跳过临时 socket。订阅文件含筛选条件、回调地址和密钥。授权缓存与密钥都须保护。保持旧服务停止，先启动新 daemon，再启动对应版本的 MCP 前端，或仅用 `start` 合并启动。
 4. 用 `status --check` 和客户端只读查询验证。如曾临时关闭 HTTP 鉴权，请在启用新版本前更换本地 Bearer，复核旧订阅及平台授权。不要沿用无认证的反向代理入口。
 5. 回退前先停机，使用旧代码、旧配置和匹配的状态格式。不要用旧备份恢复已经撤销的授权或订阅。升级后若已发生新操作，应核实 Telegram 更新位置、未确认的写请求与邮件受理情况，避免重复处理。

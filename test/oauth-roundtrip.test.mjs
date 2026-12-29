@@ -71,7 +71,7 @@ test("OAuth SDK retry across refresh writes once through the daemon and enforces
       ...snow.config,
       reads: [],
       events: false,
-      writes: ["send_group_msg"],
+      writes: ["send_group_msg", "send_msg", "bot_exit"],
       writeTargets: { groups: [group] },
     },
   });
@@ -98,9 +98,10 @@ test("OAuth SDK retry across refresh writes once through the daemon and enforces
   const { tools } = await client.listTools();
   assert.deepEqual(
     tools.map((tool) => tool.name),
-    [name],
+    [name, "snowluma_send_msg"],
   );
-  assert.equal(tools[0]._meta.securitySchemes[0].type, "oauth2");
+  for (const tool of tools)
+    assert.deepEqual(tool._meta.securitySchemes, [{ type: "oauth2", scopes: ["imdot"] }]);
 
   const message = "fixture only [CQ:at,qq=all]";
   const send = (group_id, idempotency_key) => ({ name, arguments: { group_id, message, idempotency_key } });
@@ -120,6 +121,13 @@ test("OAuth SDK retry across refresh writes once through the daemon and enforces
   assert.equal(grants.authenticate("Bearer " + renewed.access_token), grant);
   assert.deepEqual((await client.callTool(request)).structuredContent, first.structuredContent);
 
+  const extra = {
+    name: "snowluma_send_msg",
+    arguments: { group_id: group, message: "additional fixture", idempotency_key: "extra" },
+  };
+  const extraResult = await client.callTool(extra);
+  assert.deepEqual(extraResult.structuredContent?.data, { message_id: -2 });
+  assert.deepEqual((await client.callTool(extra)).structuredContent, extraResult.structuredContent);
   // A fresh key ensures that a key conflict cannot mask a missing target check.
   const denied = await client.callTool(send(group + 1, "other-target"));
   assert.equal(denied.isError, true);
@@ -137,10 +145,11 @@ test("OAuth SDK retry across refresh writes once through the daemon and enforces
   await assert.rejects(rpc(ctx, "tools/call", revoked, grant), /OAuth 授权已失效/);
   const { calls, oauth } = await rpc(ctx, "status");
   assert.equal(oauth.sessions, 0);
-  assert.equal(calls.succeeded, 2);
+  assert.equal(calls.succeeded, 4);
   assert.equal(calls.failed, 1);
-  assert.deepEqual(calls.oauth, { succeeded: 2, failed: 1 });
+  assert.deepEqual(calls.oauth, { succeeded: 4, failed: 1 });
   assert.deepEqual(writes, [
     { action: "send_group_msg", params: { group_id: group, message, auto_escape: true } },
+    { action: "send_msg", params: { group_id: group, message: "additional fixture", auto_escape: true } },
   ]);
 });

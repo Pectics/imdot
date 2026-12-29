@@ -4,6 +4,7 @@ import test from "node:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { allReads, allWrites, toolName } from "../dist/snowluma/extended/index.js";
 import manifest from "../package.json" with { type: "json" };
 import { webhook } from "./notifications.mjs";
 import { daemonReady, group, incoming, snowFixture, status } from "./snowluma.mjs";
@@ -19,7 +20,11 @@ for (const transport of ["stdio", "http"]) {
     const cert = localTls(t);
     const hook = await webhook(t, cert.tls);
     const port = transport === "http" ? await freePort() : undefined;
-    const file = configFile(t, { version: 1, mcp: { transport, port }, snowluma: snow.config });
+    const file = configFile(t, {
+      version: 1,
+      mcp: { transport, port },
+      snowluma: { ...snow.config, reads: allReads, writes: allWrites },
+    });
     await daemonReady(t, file, {
       NODE_OPTIONS: cert.client + " --import=" + new URL("./loopback-hook.mjs", import.meta.url).href,
     });
@@ -57,6 +62,16 @@ for (const transport of ["stdio", "http"]) {
     assert.equal(events.supported, true);
 
     const { tools } = await client.listTools();
+    assert.deepEqual(tools.map((t) => t.name).sort(), [...allReads, ...allWrites].map(toolName).sort());
+    const alias = "snowluma__ocr_image";
+    assert.ok(tools.some((t) => t.name === alias && t.annotations?.readOnlyHint));
+    snow.respond = ({ action, params }, reply) => {
+      assert.equal(action, ".ocr_image");
+      assert.deepEqual(params, { image: "fixture-image" });
+      reply({ texts: [] });
+    };
+    const recognized = await client.callTool({ name: alias, arguments: { image: "fixture-image" } });
+    assert.deepEqual(recognized.structuredContent?.data, { texts: [] });
     const name = "snowluma_get_status";
     assert.ok(tools.some((tool) => tool.name === name));
     const result = await client.callTool({ name, arguments: {} });

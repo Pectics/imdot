@@ -14,7 +14,6 @@ import {
   publicOrigin,
   snowTokenPattern,
   wsUrl,
-  writes,
   type Config,
   type EmailConfig,
   type NotificationPlatform,
@@ -24,7 +23,16 @@ import { doctor } from "./doctor.js";
 import { PublicError, safeError } from "./errors.js";
 import { httpEndpoint } from "./mcp.js";
 import { toPort, Questions } from "./prompts.js";
-import { readLabels, reads, writeNames } from "./snowluma/actions.js";
+import { reads } from "./snowluma/actions.js";
+import { qqChoices } from "./wizard-qq.js";
+import {
+  allReads,
+  allReadLabels,
+  allWrites,
+  allWriteNames,
+  effectiveGrants,
+  grantHints,
+} from "./snowluma/extended/index.js";
 import {
   telegramReadLabels,
   telegramReads,
@@ -119,9 +127,10 @@ async function setupQQ(q: Questions, draft: Draft) {
     );
   const changed = old && old.selfId !== selfId;
   if (changed) accountChanged(draft, "snowluma");
-  const enabled = await q.multi(
+  const enabled = await qqChoices(
+    q,
     "允许的写操作（不选即只读）",
-    writes.map((value, i) => ({ value, name: writeNames[i]! })),
+    allWrites.map((value, i) => ({ value, name: allWriteNames[i]! })),
     changed ? [] : (old?.writes ?? []),
   );
   draft.config.snowluma = {
@@ -157,23 +166,39 @@ async function selectReads<T extends string>(
   names: T[],
   labels: Record<T, string>,
   current?: T[],
+  defaults?: T[],
 ) {
   const mode = await q.choose(
     "可查询的原生动作",
     [
-      { value: "all", name: "全部只读工具", description: "包括升级后新增的只读工具。" },
+      defaults
+        ? {
+            value: "all",
+            name: "基础只读工具",
+            description: "保留原有 " + defaults.length + " 项，不开放扩展读取。",
+          }
+        : { value: "all", name: "全部只读工具", description: "包括升级后新增的只读工具。" },
       { value: "select", name: "逐项选择", description: "仅公开勾选的工具，升级时保持范围。" },
       { value: "none", name: "不公开读取工具", description: "平台核验、已授权的写操作和通知仍独立运行。" },
+      ...(defaults
+        ? [
+            {
+              value: "extended" as const,
+              name: "全部当前只读工具",
+              description: "包含申请、媒体和空间等扩展读取，升级时保持范围。",
+            },
+          ]
+        : []),
     ],
     current === undefined ? "all" : current.length ? "select" : "none",
   );
   if (mode === "all") return undefined;
   if (mode === "none") return [];
-  return q.multi(
-    "允许读取的内容",
-    names.map((value) => ({ value, name: labels[value] + " · " + value })),
-    current ?? [],
-  );
+  if (mode === "extended") return [...names];
+  const choices = names.map((value) => ({ value, name: labels[value] + " · " + value }));
+  return defaults
+    ? qqChoices(q, "允许读取的内容", choices, current ?? defaults)
+    : q.multi("允许读取的内容", choices, current ?? []);
 }
 
 async function qqTargets(q: Questions, config: Config) {
@@ -307,6 +332,7 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
   let editing = !!draft.original;
   for (;;) {
     const qq = config.snowluma;
+    const active = qq && effectiveGrants(qq);
     const email = notificationEmail(config);
     heading("核对配置");
     console.log(
@@ -317,10 +343,13 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
     console.log(
       "  QQ     " +
         (qq
-          ? (qq.selfId ?? "自动识别") + " · " + (qq.writes.length ? qq.writes.length + " 项写权限" : "只读")
+          ? (qq.selfId ?? "自动识别") +
+            " · " +
+            (active?.writes.length ? active.writes.length + " 项写权限" : "只读")
           : "未接入"),
     );
-    if (qq) console.log("  QQ 读取  " + (qq.reads?.length ?? reads.length) + " 项");
+    if (active) console.log("  QQ 读取  " + active.reads.length + " 项");
+    if (qq) for (const hint of grantHints(qq)) console.log("  提示 · " + hint);
     if (config.mcp.publicOrigin) console.log("  OAuth  " + config.mcp.publicOrigin + "/mcp");
     if (qq?.writeTargets)
       console.log(
@@ -445,7 +474,7 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
         await setupTelegram(q, draft);
         break;
       case "reads":
-        if (qq) qq.reads = await selectReads(q, reads, readLabels, qq.reads);
+        if (qq) qq.reads = await selectReads(q, allReads, allReadLabels, qq.reads, reads);
         break;
       case "botReads":
         if (bot) bot.reads = await selectReads(q, telegramReads, telegramReadLabels, bot.reads);

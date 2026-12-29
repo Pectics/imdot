@@ -208,6 +208,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
           snowluma,
           (action, params) => connection.invoke(action, params),
           guard.forAccount("snowluma", snowluma.selfId),
+          (action, data) => connection.assertReceipt(action, data),
         );
       } catch (error) {
         qqProblem = safeError(error);

@@ -57,6 +57,7 @@ export async function snowFixture(t) {
       return;
     }
     state.opens++;
+    state.onOpen?.(ws);
     ws.on("message", (raw) => {
       const msg = JSON.parse(raw);
       state.calls.push(msg);
@@ -75,6 +76,7 @@ export async function snowFixture(t) {
         case "get_login_info":
           return reply({ user_id: state.user, nickname: "fixture" });
         case "get_status":
+          state.beforeStatus?.();
           return reply({ online: state.online, good: state.online, time: 60 });
         default:
           return state.respond ? state.respond(msg, reply) : reply(null, 404);

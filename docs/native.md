@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [配置指南](setup.md) · [事件与协议](reference.md) · [本地验证](verification.md)
 
-配置 SnowLuma 后，省略 `reads` 时 Agent 可以调用 **53 个只读工具**。另有 **11 项写权限**，每项都由所有者单独开启。没有 QQ 配置时不会注册这些工具。运行中的目录和参数以 MCP `tools/list` 为准。
+配置 SnowLuma 后，省略 `reads` 时 Agent 可以调用 **53 个只读工具**。本页介绍这 53 项和 11 项基础写操作。另见[扩展工具](snowluma-actions.md)，可按需增选 42 项读取、103 项写入。所有写操作均需单独授权。没有 QQ 配置时不会注册这些工具。运行中的目录和参数以 MCP `tools/list` 为准。
 
 ## 从一条消息开始
 
@@ -28,7 +28,7 @@
 
 QQ 号和群号用正安全整数。消息 ID 为非零有符号 32 位整数，保留负号，勿替换成 `message_seq`。历史查询默认取 20 条，可选 1–100 条。给定锚点时，`reverse_order` 默认为 `true`，向旧消息查，传 `false` 向新消息查。可见范围由上游决定，imdot 不归档聊天记录。
 
-## 只读目录
+## 基础只读目录
 
 表中列出动作名，MCP 工具名统一加 `snowluma_`。前导下划线也保留，例如 `snowluma__get_group_notice`、`snowluma__get_friend_dress`。参数后的 `?` 表示可省略。除表中列出的字段外，额外参数会被拒绝。
 
@@ -40,8 +40,8 @@ QQ 号和群号用正安全整数。消息 ID 为非零有符号 32 位整数，
 | `get_status` | 无 | 在线状态 `online`、健康状态 `good` 和会话运行秒数 `time` |
 | `get_version_info` | 无 | 应用与协议版本 |
 | `get_online_clients` | `no_cache?` | 在线设备名称、类型和应用 ID |
-| `can_send_image`、`can_send_record` | 无 | 上游的图片、语音能力标志 `yes`。imdot 不提供这些媒体的发送接口 |
-| `get_recent_contact` | 无 | 最近联系人和会话 |
+| `can_send_image`、`can_send_record` | 无 | 上游的图片、语音能力标志 `yes`。发送媒体需独立授权 `send_msg` |
+| `get_recent_contact` | 无 | 兼容旧配置。2.4.2 固定返回空数组，不能据此判断最近会话 |
 | `get_friend_list`、`get_friends_with_category` | `with_profile?` | 好友简表或按分组查看 `buddyList`。传 `true` 可按需补查公开资料 |
 | `get_stranger_info` | `user_id` | 核对昵称、备注和可见资料 |
 | `nc_get_user_status` | `user_id` | 用户在线状态码 `status`、`ext_status` |
@@ -68,7 +68,7 @@ QQ 号和群号用正安全整数。消息 ID 为非零有符号 32 位整数，
 | --- | --- | --- |
 | `get_msg` | `message_id` | 原始消息和消息段 |
 | `get_group_msg_history`、`get_friend_msg_history` | 分别为 `group_id` 或 `user_id`，另可传 `message_id?`、`count?`、`reverse_order?` | 从上游实时查询会话历史 |
-| `get_forward_msg` | `id` 和 `message_id` 二选一 | 用合并转发资源 ID 展开内容，或提供原消息 ID。此处也接受带符号的十进制消息 ID 字符串 |
+| `get_forward_msg` | `id` 和 `message_id` 二选一 | 用合并转发资源 ID 展开内容，或提供原消息 ID。此处也接受带符号的十进制消息 ID 字符串。负数 ID 需另外授权 `get_msg` 以解析资源 |
 | `get_ptt_text` | `message_id` | 获取上游提供的语音转写 `text` |
 | `get_msg_emoji_likes` | `message_id` | 表态列表、数量、最近表态时间和用户 |
 | `get_emoji_likes` | `message_id`、`emoji_id` | 查询某种表态，ID 是数字字符串 |
@@ -87,12 +87,12 @@ QQ 号和群号用正安全整数。消息 ID 为非零有符号 32 位整数，
 | `get_group_root_files` | `group_id` | 群文件根目录 |
 | `get_group_files_by_folder` | `group_id`、`folder_id` | 传群目录中的文件夹 ID，保留开头的斜杠 |
 | `get_group_file_url` | `group_id`、`file_id`、`busid?` | 用群文件条目中的标识获取下载地址 |
-| `get_private_file_url` | `user_id`、`file_id`、`file_hash` | 用同一私聊文件的标识和哈希获取下载地址 |
+| `get_private_file_url` | `user_id`、`file_id`、`file_hash?` | 用同一私聊文件的标识和可选哈希获取下载地址 |
 | `get_group_album_list` | `group_id` | 相册简表，含 `id`、名称、照片数和封面 |
 | `get_qun_album_list` | `group_id`、`attach_info?` | 分页列出相册。若 `has_more` 为真，用返回的 `attach_info` 续页 |
 | `get_group_album_media_list` | `group_id`、`album_id`、`attach_info?` | 读取 `mediaList`，续页时将 `nextAttachInfo` 原样传给 `attach_info` |
 
-两个文件地址工具只返回上游链接。imdot 不下载文件，也不接受自选 URL、路径或 HTTP 请求头来获取附件。链接可能附带临时访问权限，请勿写入公开日志或转发给无权访问的人。
+两个文件地址工具只返回上游链接。基础工具不下载文件。扩展工具可读取[受限的缓存媒体或流式上传](snowluma-actions.md#文件与流式传输)，不接受自选 URL、路径或 HTTP 请求头来获取附件。链接可能附带临时访问权限，请勿写入公开日志或转发给无权访问的人。
 
 ### QQ 空间
 
@@ -102,7 +102,7 @@ QQ 号和群号用正安全整数。消息 ID 为非零有符号 32 位整数，
 | `get_qzone_msg_list` | `target_uin?`、`pos?`、`num?` | 分页查说说，取 `msglist` 中的 `tid` |
 | `get_qzone_msg_detail` | `tid`、`target_uin?`、`pos?`、`num?` | 正文与一页顶层评论。内联回复可能不全，`comment_num` 为总数 |
 | `get_qzone_feed_detail` | `tid` | 传 24 位十六进制说说 ID，读取完整 `feed` 及原始扩展字段 |
-| `get_qzone_feeds` | `count?`、`page_num?`、`cursor?` | 好友动态。请求 1–100 条，页码 1–10。跳页会遍历之前的页，优先使用游标，不能和页码同时传 |
+| `get_qzone_feeds` | `count?`、`page_num?`、`cursor?` | 好友动态。请求 1–50 条，页码 1–10。跳页会遍历之前的页，优先使用游标，不能和页码同时传 |
 | `get_qzone_home_feeds` | `target_uin?`、`cursor?` | 指定空间主页的完整动态 |
 | `get_qzone_public_capabilities` | 无 | 当前账号的公共空间入口能力 |
 | `get_qzone_public_feeds` | `cursor?` | 公共空间推荐动态 |
@@ -145,7 +145,7 @@ QQ 号和群号用正安全整数。消息 ID 为非零有符号 32 位整数，
 
 - `text` 包含字面文字。`face` 使用系统表情 ID，允许可选的 `large` 和动画结果 `resultId`。后者是数字字符串，不能和 `large: false` 一起传。具体支持的动画结果取决于表情。
 - `reply` 最多一个，必须在首段，并附上正文。群聊还可传最多 3 个 `at` 段，每段限一位具体成员。数字形式的 `reply.data.id`、`at.data.qq` 和 `face.data.id` 会按 SDK 转为字符串。
-- 收藏表情走独立的 `send_custom_face` 工具。只传已有资源 ID 或 32 位 MD5，标识限 1–128 个英文字母、数字、下划线或连字符。可用同一会话的 `reply_to` 引用消息。没有添加或上传表情的权限。
+- 收藏表情走独立的 `send_custom_face` 工具。只传已有资源 ID 或 32 位 MD5，标识限 1–128 个英文字母、数字、下划线或连字符。可用同一会话的 `reply_to` 引用消息。添加或上传表情需要另外授权。
 
 ```json
 {
@@ -193,10 +193,10 @@ QQ 号和群号用正安全整数。消息 ID 为非零有符号 32 位整数，
 
 ## 限频、防重与失败处理
 
-- 同一 daemon 的普通消息、合并转发和收藏表情合计每 60 秒最多尝试 20 次。好友和群拍一拍合计每 60 秒最多 6 次，同一会话 10 秒内最多 1 次。各前端共享限额，计入通过参数校验、准备提交的请求。超过限制时直接拒绝，不排队补发。这些限制由 imdot 实施，上游可能还有自己的限制。
+- 同一 daemon 的普通消息、直接发送文件、转发、公告、签到、点赞和其他 `send_*` 写入（拍一拍除外）合计每 60 秒最多尝试 20 次。好友和群拍一拍合计每 60 秒最多 6 次，同一会话 10 秒内最多 1 次。各前端共享限额，计入通过参数校验、准备提交的请求。超过限制时直接拒绝，不排队补发。这些限制由 imdot 实施，上游可能还有自己的限制。
 - 表中支持防重的动作可传 1–100 位的 `idempotency_key`，字符限英文字母、数字、冒号、下划线和连字符。同一意图沿用同一个键。daemon 在 15 分钟内复用进行中的请求、精简回执或失败结果。同键不同动作、目标或内容会被拒绝。键不传给上游，内存最多保留 2048 条记录，重启后不恢复回执，但私有防重标记仍会阻止有效期内的同键重发。未传键时，每次调用都是独立请求。
 - 普通消息和收藏表情成功时返回 `message_id`。拍一拍和标记已读成功时 `data` 为 `null`。标记已读可能改变会话未读计数。超时、断线、回执不完整都可能意味着写入结果未知，先用历史或原生客户端核对，不要换键盲重发。imdot 不自动重试写入。
-- 工具未启用时会收到协议错误，参数、目标检查或上游调用失败时查看 `isError`。没有任意动作透传、平台凭据查询、群管理、批量触达、全体提醒或一键全已读。收到的其他原生段仍可通过 `get_msg` 读取。
+- 工具未启用时会收到协议错误，参数、目标检查或上游调用失败时查看 `isError`。不提供任意动作透传、平台凭据查询或全体提醒。群管理和全会话已读需要单独启用扩展工具。收到的其他原生段仍可通过 `get_msg` 读取。
 
 ## 契约与验证范围
 
@@ -206,5 +206,5 @@ QQ 号和群号用正安全整数。消息 ID 为非零有符号 32 位整数，
 
 ```bash
 pnpm exec tsc -p tsconfig.json
-node --test --test-timeout=45000 test/native*.test.mjs
+node --test --test-timeout=45000 test/native*.test.mjs test/snowluma-*.test.mjs
 ```

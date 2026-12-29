@@ -93,7 +93,7 @@ test("首次接入可只开 QQ 自主通知，预览、发件副本和凭据可�
     null,
     "12345",
     "local-only-token",
-    [],
+    "done",
     false,
     false,
     "notifications",
@@ -123,7 +123,7 @@ test("首次接入可只开 QQ 自主通知，预览、发件副本和凭据可�
 
 test("沿用首次强制通知流程和默认保存选项，新增平台不会开启自主通知", async (t) => {
   const { save, menus, selections } = session(t);
-  const qq = ["qq", "stdio", null, "12345", "local", [], false];
+  const qq = ["qq", "stdio", null, "12345", "local", "done", false];
   const first = await save(...qq, true, ...smtp, "private", "", "important", false);
   assert.deepEqual(first.mandatory, mandatory);
   assert.equal(first.notifications, undefined);
@@ -245,7 +245,7 @@ test("移除最后一条强制规则时邮箱随自主通知保留，重新接�
   assert.equal(single.snowluma, undefined);
   assert.equal(single.mandatory, undefined);
   assert.deepEqual(single.notifications, { platforms: ["telegram"], email });
-  const added = await save("qq", null, "12345", "local", [], "notifications", null);
+  const added = await save("qq", null, "12345", "local", "done", "notifications", null);
   assert.deepEqual(selections[0], { values: both, initial: ["telegram"] });
   assert.deepEqual(added.notifications, single.notifications);
   const removed = await save("remove", "telegram", true);
@@ -255,7 +255,7 @@ test("移除最后一条强制规则时邮箱随自主通知保留，重新接�
 
 test("换号仅取消对应自主通知，同一机器人的凭据更新保留长轮询且不打开事件", async (t) => {
   const { save } = session(t, { mandatory, notifications: { platforms: both } });
-  const qq = await save("qq", null, "12346", "new-qq", []);
+  const qq = await save("qq", null, "12346", "new-qq", "done");
   assert.deepEqual(qq.notifications, { platforms: ["telegram"] });
   assert.deepEqual(qq.mandatory, mandatory);
   const token = await save("telegram", "67890:new", [], false);
@@ -287,4 +287,34 @@ test("自主通知可覆盖或继承邮箱预览，不改变强制规则、发�
   assert.equal(disabled.notifications.includeText, false);
   const reset = await save("digestPreview", "inherit");
   assert.deepEqual(reset.notifications, { platforms: ["snowluma"], email: original.email });
+});
+
+test("QQ 申请授权可按分类打开，默认读取和原有通知设置完整保留", async (t) => {
+  const { save } = session(t, { mandatory, notifications: { platforms: both } });
+  const initial = await save(
+    "qq",
+    null,
+    "12345",
+    "local",
+    "好友与群申请",
+    ["set_friend_add_request"],
+    "done",
+    "reads",
+    "select",
+    "好友与群申请",
+    ["list_pending_requests"],
+    "done",
+  );
+  assert.deepEqual(initial.snowluma.writes, ["set_friend_add_request"]);
+  assert.equal(initial.snowluma.reads.length, 54);
+  assert.ok(initial.snowluma.reads.includes("list_pending_requests"));
+  assert.ok(initial.snowluma.reads.includes("get_msg"));
+  assert.deepEqual(initial.mandatory, mandatory);
+  assert.deepEqual(initial.notifications, { platforms: both });
+  const next = await save("reads", "extended");
+  assert.equal(next.snowluma.reads.length, 95);
+  assert.deepEqual(next.snowluma.writes, initial.snowluma.writes);
+  const restored = await save("reads", "all");
+  assert.equal(restored.snowluma.reads, undefined);
+  assert.deepEqual(restored.mandatory, mandatory);
 });

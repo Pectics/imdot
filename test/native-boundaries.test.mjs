@@ -159,8 +159,10 @@ test("bounded native reads preserve opaque cursors, optional fields, unknown res
   }));
   const first = await call("get_qzone_feeds", {});
   assert.deepEqual(first.data, { feeds: [], has_more: true, next_cursor: "next+/==", extra: null });
-  await call("get_qzone_feeds", { cursor: first.data.next_cursor, count: 100 });
+  await call("get_qzone_feeds", { cursor: first.data.next_cursor, count: 50 });
   await call("get_qzone_feeds", { page_num: 1 });
+  await call("get_qzone_home_feeds", { cursor: "x".repeat(65536) });
+  await call("get_private_file_url", { ...user, file_id: "file" });
   await call("get_group_msg_history", group);
   await call("get_forward_msg", { message_id: "-2147483648" });
   await call("get_forward_msg", { message_id: 2147483647 });
@@ -169,8 +171,10 @@ test("bounded native reads preserve opaque cursors, optional fields, unknown res
     calls.map(({ params }) => params),
     [
       {},
-      { cursor: "next+/==", count: 100 },
+      { cursor: "next+/==", count: 50 },
       { page_num: 1 },
+      { cursor: "x".repeat(65536) },
+      { ...user, file_id: "file" },
       { ...group, count: 20 },
       { message_id: "-2147483648" },
       { message_id: 2147483647 },
@@ -212,13 +216,14 @@ test("invalid read parameters are rejected locally without reflecting untrusted 
       { ...group, file_id: "https://invalid.example" },
     ],
     get_private_file_url: [
-      { ...user, file_id: "file" },
+      { ...user, file_id: "file", file_hash: "file:///a" },
       { ...user, file_hash: "hash", file_id: "file:///a" },
     ],
     get_qzone_feeds: [
       { cursor: "next", page_num: 1 },
       { cursor: "\n" },
-      { cursor: "x".repeat(8193) },
+      { cursor: "x".repeat(65537) },
+      { count: 51 },
       { page_num: 0 },
       { page_num: 11 },
       { count: 101 },

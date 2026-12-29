@@ -2,6 +2,7 @@ import { notificationEmail, secret, type Context } from "./config.js";
 import { verifyEmail } from "./email.js";
 import { PublicError, safeError } from "./errors.js";
 import { type ClientMode, selectCustomClient } from "./oauth/probe.js";
+import { grantHints } from "./snowluma/extended/index.js";
 import { SnowLumaConnection } from "./snowluma/connection.js";
 import { catalog } from "./catalog.js";
 import { TelegramConnection } from "./telegram/connection.js";
@@ -29,6 +30,7 @@ export async function doctor(ctx: Context, offline: boolean, clientMode: ClientM
   ) {
     throw new PublicError("请在 Linux/macOS 上选择更短的配置目录（Unix socket 路径不超过 100 字节）。");
   }
+  if (snowluma) for (const hint of grantHints(snowluma)) console.log("  提示 · " + hint);
   if (offline) {
     console.log("✓ 离线检查完成，未读取凭据或连接服务。");
     return;

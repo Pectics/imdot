@@ -14,6 +14,7 @@ const help = `imdot ${version} · I'm Dot. Everywhere.
   imdot schema                          输出本地配置的 JSON Schema
   imdot match                           从 stdin 读样例 JSON，离线试算通知规则
   imdot catalog                         离线查看本配置的工具和事件定义
+  imdot catalog --snowluma              列出 QQ 全部可选工具、参数、授权和未接入项，不读取配置
   imdot plugin  [--output 文件.zip]     导出远程 OAuth 插件清单，不上传
   imdot oauth-client                    生成或查看 ChatGPT 自定义客户端信息
                                         [--redirect-uri 回调地址] [--rotate]
@@ -50,6 +51,7 @@ async function main() {
       config: { type: "string", short: "c", default: "imdot.json" },
       transport: { type: "string" },
       offline: { type: "boolean" },
+      snowluma: { type: "boolean" },
       remote: { type: "boolean" },
       "client-mode": { type: "string" },
       check: { type: "boolean" },
@@ -71,6 +73,7 @@ async function main() {
   if (
     positionals.length !== 1 ||
     (values.transport && command !== "mcp") ||
+    (values.snowluma && command !== "catalog") ||
     ((values.offline || values.remote) && command !== "doctor") ||
     (values.offline && values.remote) ||
     (values["client-mode"] !== undefined && command !== "plugin" && command !== "doctor") ||
@@ -86,6 +89,11 @@ async function main() {
   if (command === "schema") {
     const { z } = await import("zod");
     console.log(JSON.stringify(z.toJSONSchema(configSchema, { target: "draft-7", io: "input" }), null, 2));
+    return;
+  }
+  if (command === "catalog" && values.snowluma) {
+    const { snowLumaInventory } = await import("./snowluma/inventory.js");
+    console.log(JSON.stringify(snowLumaInventory(), null, 2));
     return;
   }
   if (command === "init") return (await import("./wizard.js")).wizard(values.config);

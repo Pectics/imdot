@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { notificationEmail, type Context } from "../config.js";
 import { PublicError } from "../errors.js";
+import { effectiveGrants } from "../snowluma/extended/index.js";
 import { openPrivateDb } from "../private-db.js";
 
 const minute = 60_000;
@@ -299,8 +300,9 @@ export function ownerCommand(ctx: Context, command: "pair" | "revoke") {
   const grants = new Grants(ctx);
   try {
     console.log("仅在你刚刚从 ChatGPT 打开的 " + ctx.config.mcp.publicOrigin + " 授权页输入。");
+    const qq = ctx.config.snowluma;
     for (const [name, config] of [
-      ["SnowLuma", ctx.config.snowluma],
+      ["SnowLuma", qq && { ...effectiveGrants(qq), events: qq.events }],
       ["Telegram", ctx.config.telegram],
     ] as const) {
       if (config)

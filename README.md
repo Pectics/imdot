@@ -27,7 +27,7 @@ pnpm start
 
 stdio 和 Streamable HTTP 都支持 MCP `2026-07-28` 的 `server/discover` 和旧版 `initialize`。同一 HTTP 地址可以同时服务两代客户端。启用事件的平台会同时提供 ChatGPT 的事件能力声明与新版标准 Events 扩展，使用同一组订阅和签名回调。
 
-**从旧版升级**　原有 v1 配置、订阅 ID、Microsoft 授权和 SMTP 设置继续可用。HTTP 默认校验 Bearer。ChatGPT 远程模式需单独选择，不能直接将本机 Bearer 填入 ChatGPT。未配置 `reads` 时会公开该平台的全部只读工具，升级后包含新增工具。可在向导核对页选择需要的只读工具。新写操作默认关闭。[升级说明](docs/deployment.md#升级与回退)
+**从旧版升级**　原有 v1 配置、订阅 ID、Microsoft 授权和 SMTP 设置继续可用。HTTP 默认校验 Bearer。ChatGPT 远程模式需单独选择，不能直接将本机 Bearer 填入 ChatGPT。省略 `snowluma.reads` 时保留原有 53 项基础读取权限。QQ 扩展读取需在向导核对页选择。Telegram 的读取默认值不变。新写操作默认关闭。[升级说明](docs/deployment.md#升级与回退)
 
 **ChatGPT 里 CIMD 显示不可用？** 先保持服务运行，在另一终端执行 `pnpm run doctor --remote --client-mode cimd`。确认公网发现成功后重新打开高级 OAuth 设置。imdot 支持 CIMD，DCR 显示不可用是正常的。只有客户端确实要求固定凭据时才需要[自定义客户端](docs/chatgpt.md#仅用户自定义-oauth-客户端可选)。
 
@@ -47,10 +47,10 @@ pnpm run setup
 
 ### 从本地安装包运行
 
-源码目录的 `pnpm run bundle` 生成 `release/imdot-0.4.0.tgz`。已经拿到安装包时可跳过编译，用 Node 和 npm 安装到自己的目录。安装依赖需要访问包仓库。
+源码目录的 `pnpm run bundle` 生成 `release/imdot-0.5.0.tgz`。已经拿到安装包时可跳过编译，用 Node 和 npm 安装到自己的目录。安装依赖需要访问包仓库。
 
 ```bash
-npm install --prefix "$HOME/.local/imdot" --ignore-scripts ./release/imdot-0.4.0.tgz
+npm install --prefix "$HOME/.local/imdot" --ignore-scripts ./release/imdot-0.5.0.tgz
 export PATH="$HOME/.local/imdot/node_modules/.bin:$PATH"
 imdot --version
 imdot init
@@ -73,7 +73,7 @@ pnpm run catalog -c examples/chatgpt.json
 
 | 能力 | 原生工具 | 事件 |
 | --- | --- | --- |
-| [QQ · SnowLuma](docs/native.md) | 53 项读取、11 项写入。含实时历史、合并转发、群文件、空间、表态和已读操作 | [群聊与私聊](docs/reference.md)、[8 类原生通知](docs/notices.md)，包括撤回、戳一戳、进退群和表态 |
+| [QQ · SnowLuma](docs/native.md) | 95 项读取、114 项写入可选。支持[处理好友申请、群管理、媒体、相册、空间与流式传输](docs/snowluma-actions.md) | [群聊与私聊](docs/reference.md)、[8 类原生通知](docs/notices.md)，包括撤回、戳一戳、进退群和表态 |
 | [Telegram Bot API](docs/telegram.md) | 7 项读取、4 项写入。含聊天和成员查询、话题回复、表态、编辑和删除 | [4 类更新](docs/telegram-events.md)，覆盖消息、频道帖和各自的编辑 |
 
 ## 使用边界
@@ -81,6 +81,7 @@ pnpm run catalog -c examples/chatgpt.json
 - 一份配置属于一位所有者，可同时接入一个 QQ 账号和一个 Telegram 机器人。工具按配置注册，写入可按动作和目标收窄。没有通用动作透传、聊天镜像或替 Dot 决策的逻辑。平台内容始终视为不可信外部数据。
 - [所有者邮件](docs/delivery.md)、[Dot 自主通知](docs/notifications.md)和[签名事件回调](docs/webhooks.md)独立排队和重试。待发内容只保留在内存，长期离线、队满或强制中断时可能丢失。没有本地事件回放。Telegram 只消费平台仍保留的更新。
 - 写入时为同一意图提供相同的 `idempotency_key`。15 分钟内，跨前端复用回执，常驻进程重启后拒绝同键重发。结果未知时先在原平台核实。
+- `pnpm run catalog --snowluma` 离线查看全部可选 QQ 工具和未接入项，不读取配置。`pnpm run catalog` 查看自己的授权目录。可参考[限定对象的申请处理示例](examples/qq-requests.json)。
 - SnowLuma 按 [SDK 2.4.2 发布包](https://registry.npmjs.org/@snowluma%2fsdk/2.4.2) 核对，运行时直接使用正向 WebSocket。SDK 已停止支持，扩展动作受上游版本和账号权限影响。请自行核验第三方软件来源与使用许可。
 
 [验证手册](docs/verification.md) · [协议与事件](docs/reference.md) · [部署与排查](docs/deployment.md) · [空服务](examples/empty.json) · [只读 QQ](examples/readonly.json) · [只读 Telegram](examples/telegram.json) · [双平台示例](examples/chatgpt.json)

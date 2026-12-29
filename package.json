@@ -1,6 +1,6 @@
 {
   "name": "imdot",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "A platform-native IM integration layer for ChatGPT Dots",
   "type": "module",
@@ -22,6 +22,7 @@
     "examples/chatgpt.json",
     "examples/telegram.json",
     "examples/qq-event.json",
+    "examples/qq-requests.json",
     "examples/telegram-event.json",
     "examples/compose.yaml",
     "examples/systemd/*.service",
