@@ -1,4 +1,4 @@
-import { notificationEmail, type Context } from "../config.js";
+import { digestIncludesText, notificationEmail, type Context } from "../config.js";
 import { mailQueue, outgoingMail, type MandatoryEmail } from "../email.js";
 import type { IncomingEvent } from "../events/routing.js";
 import type { MailQueue } from "../mail-queue.js";
@@ -24,7 +24,7 @@ export class Notifications {
   ) {
     this.settings = new NotificationPreferences(ctx);
     const email = notificationEmail(ctx.config)!;
-    this.includeText = email.includeText;
+    this.includeText = digestIncludesText(ctx.config);
     this.delivery = mandatory?.notificationQueue() ?? mailQueue(ctx, email, "notifications");
     this.digest = new NotificationDigest((content) => this.delivery.enqueue(outgoingMail(email, content)));
   }
@@ -34,7 +34,12 @@ export class Notifications {
   }
 
   get status() {
-    return { muted: this.muted, digest: this.digest.status, delivery: this.delivery.status };
+    return {
+      includeText: this.includeText,
+      muted: this.muted,
+      digest: this.digest.status,
+      delivery: this.delivery.status,
+    };
   }
 
   call(params: unknown) {

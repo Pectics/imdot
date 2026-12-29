@@ -267,3 +267,24 @@ test("换号仅取消对应自主通知，同一机器人的凭据更新保留�
   assert.equal(bot.notifications, undefined);
   assert.deepEqual(bot.mandatory, mandatory);
 });
+
+test("自主通知可覆盖或继承邮箱预览，不改变强制规则、发件副本或账号授权", async (t) => {
+  const original = { ...mandatory, email: { ...email, includeText: false } };
+  const { save, output } = session(t, { mandatory: original, notifications: { platforms: both } });
+  const enabled = await save("digestPreview", "on");
+  assert.deepEqual(enabled.mandatory, original);
+  assert.deepEqual(enabled.notifications, { platforms: both, includeText: true });
+  assert.match(output.join("\n"), /自主通知正文预览.*已开启.*50 字.*单独设置/);
+  const edited = await save("notifications", ["snowluma"]);
+  assert.deepEqual(edited.notifications, { platforms: ["snowluma"], includeText: true });
+  const alone = await save("disable");
+  assert.deepEqual(alone.notifications, {
+    platforms: ["snowluma"],
+    includeText: true,
+    email: original.email,
+  });
+  const disabled = await save("digestPreview", "off");
+  assert.equal(disabled.notifications.includeText, false);
+  const reset = await save("digestPreview", "inherit");
+  assert.deepEqual(reset.notifications, { platforms: ["snowluma"], email: original.email });
+});

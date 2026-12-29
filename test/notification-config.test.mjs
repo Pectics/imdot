@@ -72,6 +72,9 @@ test("a tools-only grant cannot change notification settings after enabling the 
   const updated = next.grants.exchange(next.grants.approve(next.grants.pair(), challenge, true), verifier);
   const reordered = context({ ...c, notifications: { platforms: platforms.toReversed() } });
   assert.ok(reordered.grants.authenticate("Bearer " + updated.access_token));
+  const preview = context({ ...c, notifications: { platforms, includeText: true } });
+  assert.ok(preview.grants.authenticate("Bearer " + updated.access_token));
+  assert.equal(preview.ctx.fingerprint, next.ctx.fingerprint);
   const changed = context({
     ...c,
     notifications: { platforms },

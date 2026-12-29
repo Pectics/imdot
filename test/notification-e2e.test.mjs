@@ -1,8 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { commit } from "../dist/credentials.js";
+import { authorizeMicrosoft, cacheKeyName, encryptedCache } from "../dist/microsoft.js";
+import { MandatoryEmail } from "../dist/email.js";
+import { decodeEvent } from "../dist/snowluma/messages.js";
+import { clientId, dot, fixture as microsoft, owner } from "./microsoft-fixture.mjs";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { Notifications } from "../dist/notifications/service.js";
 import { decodeUpdate } from "../dist/telegram/events.js";
@@ -12,7 +17,7 @@ import { rpc } from "../dist/ipc.js";
 import { Grants } from "../dist/oauth/store.js";
 import { getSettings, setSettings } from "../dist/notifications/tools.js";
 import { configFile, child, connect, post, headers, freePort, until } from "./support.mjs";
-import { snowFixture, env, group, peer, incoming } from "./snowluma.mjs";
+import { snowFixture, env, group, peer, self, incoming } from "./snowluma.mjs";
 import { localSmtp, mailText, password, webhook, key, verifySigned } from "./notifications.mjs";
 import { localTls } from "./tls.mjs";
 import { botId, chatId, env as tgEnv } from "./telegram-fixture.mjs";
@@ -23,7 +28,7 @@ const ordinary = (id, text) => ({ ...incoming(id, text), message: [{ type: "text
 
 async function fixture(
   t,
-  { owner = false, events = false, bot = false, oauth = false, includeText = true } = {},
+  { owner = false, events = false, bot = false, oauth = false, includeText = true, digestPreview } = {},
 ) {
   const cert = localTls(t);
   const mail = await localSmtp(t, cert.tls);
@@ -46,7 +51,11 @@ async function fixture(
           },
         }
       : {}),
-    notifications: { platforms: bot ? ["snowluma", "telegram"] : ["snowluma"], ...(!owner ? { email } : {}) },
+    notifications: {
+      includeText: digestPreview,
+      platforms: bot ? ["snowluma", "telegram"] : ["snowluma"],
+      ...(!owner ? { email } : {}),
+    },
   };
   const file = configFile(t, config);
   const ctx = loadConfig(file);
@@ -322,4 +331,94 @@ test("Telegram parent mute rechecks pending topics; a direct mention in an overr
   assert.match(sent[0].text, /话题 52/);
   assert.doesNotMatch(sent[0].text, /private-item|话题 51/);
   assert.equal(service.status.muted, 1);
+});
+
+for (const digestPreview of [true, false]) {
+  test("notification previews can differ from Mandatory mail · digest " + digestPreview, async (t) => {
+    const f = await fixture(t, { owner: true, includeText: !digestPreview, digestPreview });
+    const service = await f.start();
+    const prefix = "测试".repeat(24) + "🌙好";
+    const end = "余下内容留在原消息";
+    f.snow.send(incoming(-636, prefix + end));
+    await until(async () => {
+      const s = await f.status();
+      return s.mandatory.accepted === 1 && s.notifications.delivery.accepted === 1;
+    }, "both preview decisions");
+    assert.equal((await f.status()).notifications.includeText, digestPreview);
+    const bodies = f.mail.mails.map(mailText);
+    const digest = bodies.find((body) => body.includes("【SnowLuma · QQ】"));
+    const owner = bodies.find((body) => !body.includes("【SnowLuma · QQ】"));
+    assert.ok(digest && owner);
+    assert.match(digest, /-636/);
+    assert.equal(digest.includes(prefix + "…"), digestPreview);
+    assert.equal(digest.includes(end), false);
+    assert.equal(owner.includes(prefix + end), !digestPreview);
+    assert.doesNotMatch(JSON.stringify([service.capture, await f.status()]), /测试测试|余下内容/);
+  });
+}
+
+test("status distinguishes pending preview changes without losing the daemon or reopening OAuth", async (t) => {
+  const f = await fixture(t, { owner: true, includeText: false });
+  const service = await f.start();
+  const saved = { ...f.config, notifications: { ...f.config.notifications, includeText: true } };
+  writeFileSync(f.file, JSON.stringify(saved));
+  assert.equal(loadConfig(f.file).fingerprint, f.ctx.fingerprint);
+  const pending = await child(t, "status", f.file, ["--check"]).done;
+  assert.equal(pending.code, 0);
+  assert.equal(JSON.parse(pending.stdout).notifications.includeText, false);
+  assert.match(pending.stderr, /正文预览尚未应用.*关闭/);
+  await service.stop();
+  await f.start();
+  const active = await child(t, "status", f.file, ["--check"]).done;
+  assert.equal(active.code, 0);
+  assert.equal(JSON.parse(active.stdout).notifications.includeText, true);
+  assert.doesNotMatch(active.stderr, /尚未应用/);
+  const changed = {
+    ...saved,
+    mandatory: { ...saved.mandatory, email: { ...saved.mandatory.email, dot: "other@example.invalid" } },
+  };
+  writeFileSync(f.file, JSON.stringify(changed));
+  assert.notEqual(loadConfig(f.file).fingerprint, f.ctx.fingerprint);
+});
+
+test("Microsoft Graph receives a 50-character notification preview while owner mail stays metadata-only", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const graph = microsoft(t);
+  graph.expired = false;
+  const login = await authorizeMicrosoft(clientId, "device");
+  const file = configFile(t, {
+    version: 1,
+    snowluma: { url: "ws://127.0.0.1:1", selfId: self, events: false },
+    mandatory: {
+      email: { provider: "microsoft", accountId: login.accountId, clientId, owner, dot, includeText: false },
+      rules: [{ message_type: "private" }],
+    },
+    notifications: { platforms: ["snowluma"], includeText: true },
+  });
+  const ctx = loadConfig(file);
+  const key = randomBytes(32).toString("base64url");
+  writeFileSync(join(dirname(file), ".env"), cacheKeyName + "=" + key);
+  commit([encryptedCache(ctx, login, login.cache, key)]);
+  const mandatory = new MandatoryEmail(ctx, ctx.config.mandatory);
+  const notifications = new Notifications(ctx, mandatory);
+  t.after(() => {
+    notifications.close();
+    mandatory.close();
+  });
+  const prefix = "只在通知中心中显示".padEnd(50, "文");
+  const event = decodeEvent(incoming(78, prefix + "不发送的尾部", true), self);
+  mandatory.dispatch(event);
+  notifications.dispatch(event);
+  await until(() => graph.sent.length === 2, "two synthetic Graph sends");
+  const requests = graph.sent.map((options) => JSON.parse(options.body));
+  const digest = requests.find((r) => r.message.subject.includes("通知中心"));
+  const other = requests.find((r) => r !== digest);
+  assert.equal(digest.message.body.contentType, "Text");
+  assert.ok(digest.message.body.content.includes(prefix + "…"));
+  assert.doesNotMatch(digest.message.body.content, /不发送的尾部/);
+  assert.doesNotMatch(other.message.body.content, /只在通知中心/);
+  for (const r of requests) {
+    assert.equal(r.saveToSentItems, true);
+    assert.equal(r.message.toRecipients[0].emailAddress.address, dot);
+  }
 });

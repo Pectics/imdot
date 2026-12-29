@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
-import { configSchema, loadConfig } from "./config.js";
+import { configSchema, digestIncludesText, loadConfig, notificationEmail } from "./config.js";
 import { log, PublicError, safeError } from "./errors.js";
 import { version } from "./version.js";
 import { rpc } from "./ipc.js";
@@ -135,6 +135,15 @@ async function main() {
       break;
     case "status": {
       const report = await rpc(ctx, "status");
+      const live = report.notifications;
+      if (ctx.config.notifications && live && typeof live === "object" && "digest" in live) {
+        // Older daemons only know the mailbox default.
+        const preview = "includeText" in live ? live.includeText : notificationEmail(ctx.config)?.includeText;
+        if (preview !== digestIncludesText(ctx.config))
+          console.error(
+            "自主通知正文预览尚未应用，当前" + (preview ? "开启" : "关闭") + "。请重启常驻进程。",
+          );
+      }
       console.log(JSON.stringify(report, null, 2));
       if (values.check && report.ready !== true) process.exitCode = 1;
       break;

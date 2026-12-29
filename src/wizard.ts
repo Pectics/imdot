@@ -6,6 +6,7 @@ import { styleText } from "node:util";
 import { z } from "zod";
 import {
   bearerPattern,
+  digestIncludesText,
   hostName,
   loadConfig,
   notificationEmail,
@@ -274,7 +275,7 @@ const notificationScope = "  仅管理 imdot 邮件通知，不更改 QQ、Teleg
 function mailPrivacy(email: EmailConfig) {
   const preview = email.includeText ? "已开启 · 邮件含聊天内容片段" : "关闭 · 邮件仍含来源、时间等信息";
   const copy = email.sentCopy === "bcc-owner" ? "额外密送给自己" : "由服务商管理";
-  return "正文预览  " + preview + " · 发件副本" + copy;
+  return "邮箱默认正文预览  " + preview + " · 发件副本" + copy;
 }
 
 async function setupNotifications(q: Questions, draft: Draft) {
@@ -359,7 +360,12 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
           ? "已开启 · " + platforms.join("、") + " · 默认通知所有会话的全部入站消息"
           : "关闭 · " + (unavailable ?? "可在菜单末项选择平台")),
     );
-    if (platforms) console.log(notificationScope);
+    if (config.notifications) {
+      const mode = digestIncludesText(config) ? "已开启 · 每条最多 50 字" : "关闭 · 仍显示消息类型和来源";
+      const inherited = config.notifications.includeText === undefined;
+      console.log("  自主通知正文预览  " + mode + (inherited ? "（沿用邮箱设置）" : "（单独设置）"));
+      console.log(notificationScope);
+    }
     const action = await q.choose(
       "下一步",
       [
@@ -377,7 +383,7 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
               {
                 value: "email" as const,
                 name: email ? "配置邮件或重新授权" : "配置邮件和强制通知规则",
-                description: "强制通知和自主通知共用邮箱、正文预览及发件副本设置。",
+                description: "设置共用发件邮箱、默认正文预览和发件副本。自主通知可以单独设置预览。",
                 disabled: unavailable,
               },
             ]
@@ -401,6 +407,15 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
           : []),
         ...(config.mandatory ? [{ value: "disable" as const, name: "关闭强制通知并移除规则" }] : []),
         { value: "cancel", name: "放弃修改并退出" },
+        ...(config.notifications
+          ? [
+              {
+                value: "digestPreview" as const,
+                name: "单独设置自主通知正文预览",
+                description: "不更改强制邮件或发件副本。",
+              },
+            ]
+          : []),
         {
           value: "notifications",
           name: "开启或关闭 Dot 自主通知（多选平台）",
@@ -474,6 +489,25 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
       case "notifications":
         await setupNotifications(q, draft);
         break;
+      case "digestPreview": {
+        const settings = config.notifications!;
+        const value = await q.choose(
+          "自主通知正文预览",
+          [
+            { value: "inherit", name: "沿用邮箱设置" },
+            {
+              value: "on",
+              name: "开启 · 每条最多 50 字",
+              description: "新通知会带聊天片段，服务商留存的副本也会包含这些片段。",
+            },
+            { value: "off", name: "关闭 · 只保留消息类型和来源等信息" },
+          ],
+          settings.includeText === undefined ? "inherit" : settings.includeText ? "on" : "off",
+        );
+        if (value === "inherit") delete settings.includeText;
+        else settings.includeText = value === "on";
+        break;
+      }
       case "cancel":
         throw new PublicError("已取消，当前修改未保存。");
     }

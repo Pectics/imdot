@@ -127,6 +127,7 @@ export const configSchema = z
       .strictObject({
         platforms: notificationPlatforms.describe("所选平台的所有入站会话默认通知，允许 Dot 调整免打扰"),
         email: emailSchema.optional().describe("与 Mandatory 同时启用时省略，复用 mandatory.email"),
+        includeText: z.boolean().optional().describe("仅覆盖自主通知的 50 字正文预览，省略时沿用邮箱设置"),
       })
       .optional(),
     mandatory: z
@@ -218,6 +219,10 @@ export function notificationEmail(config: Config): EmailConfig | undefined {
   return config.mandatory?.email ?? config.notifications?.email;
 }
 
+export function digestIncludesText(config: Config): boolean {
+  return config.notifications?.includeText ?? notificationEmail(config)?.includeText ?? false;
+}
+
 // Pick the matching native branch for diagnostics without echoing input values,
 // arbitrary unknown keys or platform error text.
 const issueHints: Partial<Record<z.core.$ZodIssue["code"], string>> = {
@@ -287,7 +292,9 @@ export function loadConfig(filename: string) {
         snowluma,
         telegram,
         mandatory,
-        notifications,
+        // Only the daemon renders previews. Keep the v0.4 IPC binding while
+        // its local display preference changes, including during a restart.
+        notifications: notifications && { platforms: notifications.platforms, email: notifications.email },
         publicOrigin: mcp.publicOrigin,
       }),
     )
