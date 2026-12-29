@@ -1,0 +1,248 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import test from "node:test";
+import { loadConfig } from "../dist/config.js";
+import { McpEvents } from "../dist/events/service.js";
+import { clientId } from "../dist/oauth/server.js";
+import { Grants } from "../dist/oauth/store.js";
+import { openPrivateDb } from "../dist/private-db.js";
+import { decodeMessage } from "../dist/snowluma/messages.js";
+import { key } from "./notifications.mjs";
+import { daemonReady, incoming, self, snowFixture } from "./snowluma.mjs";
+import { child, configFile, freePort, headers, httpFrontend, post } from "./support.mjs";
+
+const publicOrigin = "https://dot.example.invalid";
+const verifier = "v".repeat(43);
+const challenge = createHash("sha256").update(verifier).digest("base64url");
+
+function openGrants(t, file) {
+  const grants = new Grants(loadConfig(file));
+  t.after(() => grants.close());
+  return grants;
+}
+
+function issue(grants, offline = true) {
+  const code = grants.approve(grants.pair(), challenge, offline);
+  const tokens = grants.exchange(code, verifier);
+  const id = grants.authenticate("Bearer " + tokens.access_token);
+  assert.ok(id);
+  return { tokens, id };
+}
+
+test("授权统计区分访问令牌与长期授权，按权限和有效期隔离续期计数", (t) => {
+  const config = { version: 1, mcp: { transport: "http", publicOrigin } };
+  const file = configFile(t, config);
+  const store = openGrants(t, file);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expires = new Date(now + 3600_000).toISOString();
+  const { tokens, id } = issue(store);
+  const binding = "private-client-binding";
+  const custom = store.exchange(store.approve(store.pair(), challenge, true, binding), verifier, binding);
+  const short = issue(store, false);
+  assert.deepEqual(store.status, {
+    sessions: 3,
+    renewable: 2,
+    firstExpiry: expires,
+    clients: { cimd: 2, provided: 1 },
+    activeAccess: 3,
+    nextAccessExpiry: expires,
+    refreshes: 0,
+  });
+  now += 3600_000;
+  assert.equal(store.active(short.id), false);
+  assert.equal(store.status.sessions, 2);
+  assert.equal(store.status.activeAccess, 0);
+  assert.equal(store.status.nextAccessExpiry, undefined);
+  const rotated = store.refresh(tokens.refresh_token);
+  assert.ok(rotated);
+  assert.deepEqual(store.status.clients, { cimd: 1, provided: 1 });
+  assert.equal(store.status.activeAccess, 1);
+  assert.equal(store.status.nextAccessExpiry, new Date(now + 3600_000).toISOString());
+  assert.equal(store.status.refreshes, 1);
+  for (const secret of [binding, id, tokens.refresh_token, rotated.access_token, custom.access_token])
+    assert.ok(!JSON.stringify(store.status).includes(secret));
+  writeFileSync(file, JSON.stringify({ ...config, snowluma: { url: "ws://127.0.0.1", selfId: self } }));
+  const other = openGrants(t, file);
+  assert.equal(other.status.sessions, 0);
+  assert.equal(other.status.refreshes, 0);
+  store.revoke(rotated.access_token);
+  assert.deepEqual(store.status.clients, { cimd: 0, provided: 1 });
+  assert.equal(store.status.refreshes, 0);
+  now += 90 * 86400_000;
+  assert.equal(store.status.sessions, 0);
+  assert.equal(store.status.firstExpiry, undefined);
+});
+
+test("打开缺少 issuer 列的旧授权库后，仍可配对、轮换和撤销", (t) => {
+  const file = configFile(t, { version: 1, mcp: { transport: "http", publicOrigin } });
+  const ctx = loadConfig(file);
+  const initial = new Grants(ctx);
+  const old = issue(initial);
+  initial.close();
+  // 只在本用例的临时库中还原旧版七列结构，保留一条尚未到期的授权。
+  openPrivateDb(ctx, "authorization.sqlite", "ALTER TABLE grants DROP COLUMN issuer").close();
+
+  const grants = openGrants(t, file);
+  const fresh = issue(grants);
+  const rotated = grants.refresh(fresh.tokens.refresh_token);
+  assert.ok(rotated);
+  // 允许迁移时安全作废旧授权。若保留了它，必须仍可通过同一颁发者撤销。
+  grants.revoke(old.tokens.refresh_token);
+  assert.equal(grants.active(old.id), false);
+  assert.equal(grants.active(fresh.id), true);
+  grants.revoke(rotated.refresh_token);
+  assert.equal(grants.active(fresh.id), false);
+});
+
+test("切回本机模式后，所有者仍能撤销本目录的授权、待交换授权码和配对码", async (t) => {
+  const file = configFile(t, { version: 1, mcp: { transport: "http", publicOrigin } });
+  const grants = openGrants(t, file);
+  const { id } = issue(grants);
+  const code = grants.approve(grants.pair(), challenge);
+  const pair = grants.pair();
+
+  writeFileSync(file, JSON.stringify({ version: 1 }));
+  const result = await child(t, "revoke", file).done;
+  assert.deepEqual(
+    {
+      exit: result.code,
+      active: grants.active(id),
+      canExchange: !!grants.exchange(code, verifier),
+      canApprove: !!grants.approve(pair, challenge),
+    },
+    { exit: 0, active: false, canExchange: false, canApprove: false },
+    result.stderr.trim() || undefined,
+  );
+});
+
+for (const replay of [false, true]) {
+  const action = replay ? "重用轮换前的刷新令牌" : "客户端撤销刷新令牌";
+  test("同一域名收窄读取权限后，" + action + "应停用原会话和事件，保留新会话", async (t) => {
+    const port = await freePort();
+    const mcp = { transport: "http", publicOrigin, port };
+    const snowluma = { url: "ws://127.0.0.1", selfId: self, reads: ["get_status"], events: true };
+    const file = configFile(t, { version: 1, mcp, snowluma });
+    const ctx = loadConfig(file);
+    const original = openGrants(t, file);
+    const { tokens, id } = issue(original);
+    const events = new McpEvents(
+      ctx.dir,
+      ctx.config.snowluma,
+      () => true,
+      async (_row, _id, body) => ({ status: 200, body }),
+      (grant) => original.active(grant),
+    );
+    t.after(() => events.close());
+    const delivery = { mode: "webhook", url: "https://hook.example.invalid/", secret: key(1) };
+    await events.change({ name: "snowluma.group_message", delivery }, false, id);
+    const latest = replay ? original.refresh(tokens.refresh_token) : tokens;
+    const authorization = "Bearer " + latest.access_token;
+    assert.equal(original.authenticate(authorization), id);
+    assert.equal(events.status.subscriptions, 1);
+
+    // 保留原授权视图，模拟独立 daemon。新前端与它共用同一目录和 OAuth 颁发者。
+    writeFileSync(file, JSON.stringify({ version: 1, mcp, snowluma: { ...snowluma, reads: [] } }));
+    await httpFrontend(t, file);
+    const current = openGrants(t, file);
+    assert.equal(current.authenticate(authorization), undefined);
+    const other = issue(current);
+    const params = replay
+      ? { grant_type: "refresh_token", refresh_token: tokens.refresh_token, resource: publicOrigin + "/mcp" }
+      : { token: tokens.refresh_token };
+    const endpoint = replay ? "token" : "revoke";
+    const response = await fetch("http://127.0.0.1:" + port + "/oauth/" + endpoint, {
+      method: "POST",
+      body: new URLSearchParams({ client_id: clientId, ...params }),
+      redirect: "manual",
+    });
+    assert.equal(response.status, replay ? 400 : 200);
+    if (replay) assert.equal((await response.json()).error, "invalid_grant");
+    assert.ok(current.active(other.id));
+    events.dispatch(decodeMessage(incoming(-1, "撤销后"), self));
+    await events.drain(1000);
+    const { suspended, attempts } = events.status;
+    assert.deepEqual(
+      {
+        active: original.active(id),
+        suspended,
+        attempts,
+        canRefresh: !!original.refresh(latest.refresh_token),
+      },
+      { active: false, suspended: 1, attempts: 0, canRefresh: false },
+    );
+  });
+}
+
+test("只授予 imdot 即可调用的只读工具，发现时也应允许不申请 offline_access", async (t) => {
+  const snow = await snowFixture(t);
+  const port = await freePort();
+  const file = configFile(t, {
+    version: 1,
+    mcp: { transport: "http", publicOrigin, port },
+    snowluma: { ...snow.config, reads: ["get_status"], events: false },
+  });
+  const { tokens } = issue(openGrants(t, file), false);
+  assert.equal(tokens.scope, "imdot");
+  assert.equal(tokens.refresh_token, undefined);
+  await daemonReady(t, file);
+  await httpFrontend(t, file);
+  const options = {
+    headers: { ...headers, Authorization: "Bearer " + tokens.access_token },
+    redirect: "manual",
+  };
+  const { tools } = (await post(port, "tools/list", {}, options)).body.result;
+  assert.deepEqual(
+    tools.map((tool) => tool.name),
+    ["snowluma_get_status"],
+  );
+  const call = await post(port, "tools/call", { name: tools[0].name, arguments: {} }, options);
+  assert.equal(call.body.result.structuredContent.data.online, true);
+  const scopes = tools[0]._meta.securitySchemes.filter((s) => s.type === "oauth2").map((s) => s.scopes);
+  assert.ok(
+    scopes.some((s) => s.length === 1 && s[0] === tokens.scope),
+    "工具声明的作用域 " + JSON.stringify(scopes),
+  );
+});
+
+test("授权库损坏时独立 daemon 继续投递所有者邮件，本机客户端可用而 OAuth 拒绝服务", async (t) => {
+  const { mkdirSync, readFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { until } = await import("./support.mjs");
+  const { localTls } = await import("./tls.mjs");
+  const { localSmtp, password } = await import("./notifications.mjs");
+  const { rpc } = await import("../dist/ipc.js");
+  const snow = await snowFixture(t);
+  const tls = localTls(t);
+  const smtp = await localSmtp(t, tls.tls);
+  const file = configFile(t, {
+    version: 1,
+    mcp: { transport: "http", publicOrigin, port: await freePort() },
+    snowluma: snow.config,
+    mandatory: { email: smtp.config, rules: [{ message_type: "private" }] },
+  });
+  const ctx = loadConfig(file);
+  mkdirSync(ctx.dir, { mode: 0o700 });
+  const database = join(ctx.dir, "authorization.sqlite");
+  writeFileSync(database, "UNREADABLE_TEST", { mode: 0o600 });
+  await daemonReady(t, file, { NODE_OPTIONS: tls.client, IMDOT_SMTP_PASSWORD: password });
+  const status = await rpc(ctx, "status");
+  assert.equal(status.ready, false);
+  assert.match(status.oauth.problem, /OAuth/);
+  assert.equal(
+    (await rpc(ctx, "tools/call", { name: "snowluma_get_status", arguments: {} })).data.online,
+    true,
+  );
+  await assert.rejects(
+    rpc(ctx, "tools/call", { name: "snowluma_get_status", arguments: {} }, "a".repeat(43)),
+    /OAuth/,
+  );
+  const frontend = await child(t, "mcp", file).done;
+  assert.equal(frontend.code, 1);
+  assert.match(frontend.stderr, /OAuth/);
+  assert.doesNotMatch(frontend.stderr, /UNREADABLE_TEST/);
+  snow.send(incoming(-444, "synthetic-only", true));
+  await until(() => smtp.mails.length === 1, "owner delivery");
+  assert.equal(readFileSync(database, "utf8"), "UNREADABLE_TEST");
+});

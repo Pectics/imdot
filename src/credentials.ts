@@ -25,7 +25,7 @@ export type Update = { path: string; before?: string; after: string };
 function replace({ path, before, after }: Update) {
   const temp = path + "." + randomUUID() + ".tmp";
   try {
-    writeFileSync(temp, after, { flag: "wx", mode: 0o600 });
+    writeFileSync(temp, after, { flag: "wx", mode: 0o600, flush: true });
     if (before === undefined) linkSync(temp, path);
     else {
       if (readLocal(path) !== before) throw new Error();

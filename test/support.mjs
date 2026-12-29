@@ -25,13 +25,25 @@ export function configFile(t, config) {
   return file;
 }
 
+// CLI fixtures need a concrete port in their config before spawning. Avoid
+// common OS ephemeral ranges, where an unrelated outgoing socket or listen(0)
+// could take it during startup. Give parallel test workers distinct sequences.
+let portIndex = process.pid;
 export async function freePort() {
-  const net = createServer().listen(0, "127.0.0.1");
-  await once(net, "listening");
-  const { port } = net.address();
-  net.close();
-  await once(net, "close");
-  return port;
+  for (let i = 0; i < 32; i++) {
+    portIndex = (portIndex + 4099) % 16384;
+    const port = 14000 + portIndex;
+    const net = createServer().listen(port, "127.0.0.1");
+    try {
+      await once(net, "listening");
+    } catch (error) {
+      if (error.code === "EADDRINUSE" || error.code === "EACCES") continue;
+      throw error;
+    }
+    await new Promise((resolve) => net.close(resolve));
+    return port;
+  }
+  throw new Error("No available local fixture port");
 }
 
 export async function until(check, context, ms = 5000) {

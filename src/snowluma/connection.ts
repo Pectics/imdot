@@ -4,8 +4,9 @@ import WebSocket from "ws";
 import { z } from "zod";
 import { snowToken, writes, type SnowLumaConfig } from "../config.js";
 import { PublicError, log, safeError } from "../errors.js";
-import { decodeMessage } from "./messages.js";
-import { messageId, type Message } from "./filters.js";
+import { checkWriteTarget } from "./targets.js";
+import { decodeEvent } from "./messages.js";
+import { messageId, type SnowEvent } from "./filters.js";
 
 type Response = { status: "ok"; retcode: 0; data: unknown };
 type Pending = {
@@ -21,6 +22,7 @@ const packet = z.looseObject({
 });
 const disconnected = () => new PublicError("SnowLuma 连接中断，写操作结果可能未知。请先核实，勿盲目重发。");
 class AccountError extends PublicError {}
+class CapacityError extends PublicError {}
 
 export class SnowLumaConnection {
   private socket?: WebSocket;
@@ -31,12 +33,15 @@ export class SnowLumaConnection {
   private retry?: NodeJS.Timeout;
   private health?: NodeJS.Timeout;
   private failures = 0;
+  private connections = 0;
+  private lastReadyAt?: string;
+  private nextAttemptAt?: string;
   private state: "connecting" | "ready" | "offline" = "offline";
   private problem?: string;
 
   constructor(
     private readonly config: SnowLumaConfig,
-    private readonly onMessage: (event: Message) => void,
+    private readonly onMessage: (event: SnowEvent) => void,
     file: string,
   ) {
     this.token = snowToken(file, config);
@@ -47,7 +52,14 @@ export class SnowLumaConnection {
     return this.state === "ready" && this.socket?.readyState === WebSocket.OPEN;
   }
   get status() {
-    return { state: this.state, problem: this.problem, pending: this.pending.size };
+    return {
+      state: this.state,
+      problem: this.problem,
+      pending: this.pending.size,
+      connections: this.connections,
+      lastReadyAt: this.lastReadyAt,
+      nextAttemptAt: this.nextAttemptAt,
+    };
   }
 
   private onPacket(ws: WebSocket, raw: WebSocket.RawData) {
@@ -90,15 +102,15 @@ export class SnowLumaConnection {
       ws.terminate();
       return;
     }
-    if (msg.post_type !== "message" || !this.config.selfId) return;
-    const event = decodeMessage(value, this.config.selfId);
+    if (!this.config.selfId) return;
+    const event = decodeEvent(value, this.config.selfId);
     if (event) this.onMessage(event);
   }
 
   private request(action: string, params: Record<string, unknown>, deadline?: number): Promise<Response> {
     const ws = this.socket;
     if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(disconnected());
-    if (this.pending.size >= 64) return Promise.reject(new PublicError("上游请求繁忙，请稍后重试。"));
+    if (this.pending.size >= 64) return Promise.reject(new CapacityError("上游请求繁忙，请稍后重试。"));
     const remaining = deadline === undefined ? this.config.timeoutMs : deadline - Date.now();
     if (remaining <= 0) return Promise.reject(new PublicError("等待账号核验超时，操作未提交。"));
     const echo = randomUUID();
@@ -127,15 +139,32 @@ export class SnowLumaConnection {
     const deadline = Date.now() + this.config.timeoutMs;
     // The QQ login may change without the WebSocket closing. Do not wait until
     // the next periodic check to discover that a write would use another account.
+    if (!writing && action !== "get_login_info" && action !== "get_status") {
+      // A user can switch QQ accounts while leaving the WebSocket open.
+      // Never serve private reads for a newly observed login before a heartbeat.
+      try {
+        this.checkLogin(await this.request("get_login_info", {}, deadline));
+        if (this.socket !== ws || !this.online) throw disconnected();
+      } catch (error) {
+        if (error instanceof AccountError) this.invalidate(ws, error);
+        throw new PublicError("查询前账号核验失败。" + safeError(error).message);
+      }
+    }
+    if (writing && !this.config.writes.some((w) => w === action))
+      throw new PublicError("写操作未授权，未提交。");
     if (writing) {
       try {
         await this.checkAccount(deadline);
+        await checkWriteTarget(this.config, params, async (message_id) => {
+          if (this.socket !== ws || !this.online) throw disconnected();
+          return (await this.request("get_msg", { message_id }, deadline)).data;
+        });
         if (this.socket !== ws || !this.online) throw new PublicError("连接已变更。");
       } catch (error) {
         // A transient read failure also stops this write, but must not abort
         // other in-flight operations on an otherwise healthy connection.
         if (error instanceof AccountError) this.invalidate(ws, error);
-        throw new PublicError("写入前账号核验失败，操作未提交。" + safeError(error).message);
+        throw new PublicError("写入前账号或目标核验失败，操作未提交。" + safeError(error).message);
       }
     }
     const result = await this.request(action, params, deadline);
@@ -184,16 +213,19 @@ export class SnowLumaConnection {
     }
   }
 
-  private monitor(ws: WebSocket) {
+  private monitor(ws: WebSocket, interval = 30_000) {
     this.health = setTimeout(async () => {
       if (this.socket !== ws || !this.online) return;
       try {
         await this.checkAccount();
         if (this.socket === ws && this.online) this.monitor(ws);
       } catch (error) {
-        this.invalidate(ws, error);
+        // Local congestion says nothing about the account. Keep the socket
+        // and its in-flight acknowledgements alive, then probe again soon.
+        if (error instanceof CapacityError && this.socket === ws && this.online) this.monitor(ws, 1000);
+        else this.invalidate(ws, error);
       }
-    }, 30_000);
+    }, interval);
   }
 
   private async open(): Promise<void> {
@@ -230,6 +262,8 @@ export class SnowLumaConnection {
       if (this.socket !== ws || ws.readyState !== WebSocket.OPEN) throw disconnected();
       this.failures = 0;
       this.state = "ready";
+      this.connections++;
+      this.lastReadyAt = new Date().toISOString();
       this.problem = undefined;
       this.monitor(ws);
     } catch (error) {
@@ -242,8 +276,10 @@ export class SnowLumaConnection {
   private schedule() {
     if (this.retry || this.stopped) return;
     const delay = Math.min(30_000, 1000 * 2 ** Math.min(this.failures++, 5));
+    this.nextAttemptAt = new Date(Date.now() + delay).toISOString();
     this.retry = setTimeout(() => {
       this.retry = undefined;
+      this.nextAttemptAt = undefined;
       this.start();
     }, delay);
   }

@@ -1,5 +1,6 @@
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
-import { createServer, request, type IncomingMessage, type Server } from "node:http";
+import { createServer, request, type Server } from "node:http";
+import type { Readable } from "node:stream";
 import { createConnection } from "node:net";
 import { once } from "node:events";
 import { z } from "zod";
@@ -8,11 +9,18 @@ import { PublicError, safeError } from "./errors.js";
 
 export const MAX_REQUEST = 512 * 1024;
 const method = z.enum(["status", "tools/call", "events/subscribe", "events/unsubscribe"]);
-const call = z.strictObject({ method, params: z.unknown() });
+const call = z.strictObject({
+  method,
+  params: z.unknown(),
+  grant: z
+    .string()
+    .regex(/^[\w-]{43}$/)
+    .optional(),
+});
 type RemoteCall = z.infer<typeof call>;
 type Result = Record<string, unknown>;
 
-export async function readJson(req: IncomingMessage, limit: number): Promise<unknown> {
+export async function readText(req: Readable, limit: number): Promise<string> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
@@ -23,8 +31,13 @@ export async function readJson(req: IncomingMessage, limit: number): Promise<unk
     }
     chunks.push(chunk);
   }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+export async function readJson(req: Readable, limit: number): Promise<unknown> {
+  const text = await readText(req, limit);
   try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return JSON.parse(text);
   } catch {
     throw new PublicError("JSON 解析失败。", -32700);
   }
@@ -103,7 +116,12 @@ const envelope = z.union([
   z.object({ error: z.object({ code: z.int(), message: z.string(), reason: z.string().optional() }) }),
 ]);
 
-export async function rpc(ctx: Context, method: RemoteCall["method"], params: unknown = {}): Promise<Result> {
+export async function rpc(
+  ctx: Context,
+  method: RemoteCall["method"],
+  params: unknown = {},
+  grant?: string,
+): Promise<Result> {
   try {
     assertPrivateDirectory(ctx.dir);
     const socket = lstatSync(ctx.socket);
@@ -122,7 +140,7 @@ export async function rpc(ctx: Context, method: RemoteCall["method"], params: un
     // A deadline can fire after the response headers were received.
     req.on("error", () => {});
     const response = once(req, "response");
-    req.end(JSON.stringify({ method, params }));
+    req.end(JSON.stringify({ method, params, grant }));
     const [res] = await response;
     const data = envelope.parse(await readJson(res, 8 * 1024 * 1024));
     if ("result" in data) return data.result;

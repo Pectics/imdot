@@ -17,6 +17,21 @@ function newPath(t) {
   return join(dir, "settings.json");
 }
 
+test("远程接入向导按启动、CIMD 发现、授权的顺序给出可执行命令", async (t) => {
+  const file = newPath(t);
+  const origin = "https://dot.example.invalid";
+  const answers = ["2", "3", origin, "8787", "n", ""];
+  const out = await child(t, "init", file, [], {}, answers.join("\n")).done;
+  assert.equal(out.code, 0, out.stderr);
+  const start = out.stdout.indexOf("pnpm start -c '" + file + "'");
+  const check = out.stdout.indexOf("pnpm run doctor -c '" + file + "' --remote --client-mode cimd");
+  const pair = out.stdout.indexOf("pnpm run pair -c '" + file + "'");
+  assert.ok(start >= 0 && start < check && check < pair);
+  assert.ok(out.stdout.includes(origin + "/mcp"));
+  assert.match(out.stdout, /imdot 和 offline_access/);
+  assert.ok(!existsSync(join(dirname(file), ".imdot", "chatgpt-client.json")));
+});
+
 test("wizard creates an HTTP + SnowLuma + SMTP config, validates using only read actions and never overwrites", async (t) => {
   const file = newPath(t);
   const snow = await snowFixture(t);
@@ -40,6 +55,7 @@ test("wizard creates an HTTP + SnowLuma + SMTP config, validates using only read
     "callback.imdot.test",
     "y",
     "gmail",
+    "/nonexistent-google-client.json",
     "smtp",
     mail.config.host,
     "1",
@@ -90,7 +106,7 @@ test("wizard creates an HTTP + SnowLuma + SMTP config, validates using only read
   ]);
   assert.equal(parsed.mcp.port, port);
   assert.equal(parsed.mandatory.email.provider, "smtp");
-  assert.match(result.stdout, /暂未开放/);
+  assert.match(result.stderr, /Google.*桌面应用客户端 JSON/);
   const envFile = join(dirname(file), ".env");
   const stored = parseEnv(readFileSync(envFile, "utf8"));
   assert.equal(statSync(envFile).mode & 0o777, 0o600);

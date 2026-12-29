@@ -1,0 +1,19 @@
+{
+  "event": {
+    "post_type": "message",
+    "message_type": "group",
+    "time": 1770000000,
+    "self_id": 10001,
+    "group_id": 20001,
+    "user_id": 30001,
+    "message_id": -42,
+    "message": [
+      { "type": "at", "data": { "qq": "10001" } },
+      { "type": "text", "data": { "text": "时间改到周三了。" } }
+    ]
+  },
+  "subscription": {
+    "name": "snowluma.group_message",
+    "arguments": { "group_id": 20001, "contains": "紧急" }
+  }
+}

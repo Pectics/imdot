@@ -12,8 +12,21 @@ coverage/
 *.crt
 !.env.example
 imdot.json
+imdot.json.*.tmp
 *.local.json
+*.local.json.*.tmp
+/imdot.schema.json
 *.log
 *.sock
 *.tsbuildinfo
 .test-*/
+client_secret*.json
+*.sqlite*
+*.enc
+imdot-plugin*.zip
+imdot-*.tgz
+imdot-*-source.tar.gz
+release/
+chatgpt-client.json
+# Local tunnel launch arguments can contain a credential.
+/compose.frpc.yml
