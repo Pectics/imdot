@@ -170,6 +170,7 @@ test("OAuth discovery, browser consent, single-use code, SDK connection, durable
   const next = await start();
   assert.equal((await call(tokens.access_token)).status, 200);
   const rotated = await (await refresh(tokens.refresh_token)).json();
+  assert.ok((await rpc(context, "status")).oauth.recent.refreshedDefault);
   assert.notEqual(rotated.refresh_token, tokens.refresh_token);
   const stale = await call(tokens.access_token);
   assert.equal(stale.status, 401);
@@ -178,6 +179,10 @@ test("OAuth discovery, browser consent, single-use code, SDK connection, durable
   assert.equal((await refresh(tokens.refresh_token)).status, 400);
   assert.equal((await call(rotated.access_token)).status, 401);
   assert.equal((await refresh(rotated.refresh_token)).status, 400);
+  const ended = (await rpc(context, "status")).oauth;
+  assert.equal(ended.sessions, 0);
+  assert.ok(ended.recent.revokedOnReuse);
+  assert.equal(ended.recent.revokedByClient, undefined);
   const again = await (await exchange((await approve()).code)).json();
   assert.equal((await form("revoke", { token: again.access_token, client_id: client })).status, 200);
   assert.equal((await refresh(again.refresh_token)).status, 400);
@@ -537,7 +542,11 @@ test("official MCP SDK discovers both metadata documents and completes PKCE and 
   const renewed = await refreshAuthorization(issuer, { ...options, refreshToken: tokens.refresh_token });
   assert.equal(renewed.scope, "imdot offline_access");
   assert.equal((await call(renewed.access_token)).status, 200);
-  const single = await flow(await authorize({ scope: "imdot" }));
+  const temporary = await authorize({ scope: "imdot" });
+  const warning = await temporary.clone().text();
+  assert.match(warning, /本次仅授权 1 小时.*基础授权范围.*offline_access/);
+  assert.doesNotMatch(warning, /name="duration"/);
+  const single = await flow(temporary);
   const one = await single(await pair());
   const short = await exchangeAuthorization(issuer, {
     ...options,

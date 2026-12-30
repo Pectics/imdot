@@ -155,7 +155,7 @@ export async function startMcp(
         const grant = auth?.grants.authenticate(req.headers.authorization);
         if (!(expected ? authorized(req.headers.authorization, expected) : grant)) {
           const challenge = auth?.challenge ?? 'Bearer realm="imdot"';
-          const invalid = auth && req.headers.authorization !== undefined;
+          const invalid = auth && /^Bearer /i.test(req.headers.authorization ?? "");
           res.setHeader("WWW-Authenticate", invalid ? challenge + ', error="invalid_token"' : challenge);
           return reject(res, 401, -32600, auth ? "需要 ChatGPT OAuth 授权。" : "需要 Bearer 凭据。");
         }

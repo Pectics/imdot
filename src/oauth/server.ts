@@ -215,6 +215,8 @@ export class ChatGptAuth {
       binding(flow.client, flow.callback),
     );
     if (!code) return this.page(res, flow, true, short);
+    if (!flow.offline) log("OAuth 临时配对 · 客户端未请求 offline_access，授权 1 小时后到期。");
+    else if (short) log("OAuth 临时配对 · 所有者选择仅授权 1 小时。");
     res.setHeader("Set-Cookie", cookieName + "=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
     this.result(res, flow.callback, flow.state, { code });
   }

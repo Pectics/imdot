@@ -49,6 +49,7 @@ test("授权统计区分访问令牌与长期授权，按权限和有效期隔�
     activeAccess: 3,
     nextAccessExpiry: expires,
     refreshes: 0,
+    recent: { issuedTemporary: new Date(now).toISOString(), issuedRenewable: new Date(now).toISOString() },
   });
   now += 3600_000;
   assert.equal(store.active(short.id), false);
@@ -67,12 +68,17 @@ test("授权统计区分访问令牌与长期授权，按权限和有效期隔�
   const other = openGrants(t, file);
   assert.equal(other.status.sessions, 0);
   assert.equal(other.status.refreshes, 0);
+  assert.equal(other.status.otherConfigSessions, 2);
+  assert.equal(other.status.recent, undefined);
+  assert.equal(store.status.recent.expiredTemporary, expires);
   store.revoke(rotated.access_token);
+  assert.equal(store.status.recent.revokedByClient, new Date(now).toISOString());
   assert.deepEqual(store.status.clients, { cimd: 0, provided: 1 });
   assert.equal(store.status.refreshes, 0);
   now += 90 * 86400_000;
   assert.equal(store.status.sessions, 0);
   assert.equal(store.status.firstExpiry, undefined);
+  assert.equal(store.status.recent, undefined);
 });
 
 test("空闲后按工具范围刷新，跨进程轮换不延长 90 天上限", (t) => {
@@ -91,15 +97,20 @@ test("空闲后按工具范围刷新，跨进程轮换不延长 90 天上限", (
   assert.equal(scoped.expires_in, 3600);
   assert.equal(first.authenticate("Bearer " + scoped.access_token), id);
   assert.equal(first.expiresAt(id), deadline);
+  assert.equal(first.status.recent.refreshedImdotOnly, new Date(now).toISOString());
   now = deadline - 30_000;
   const final = first.refresh(scoped.refresh_token, "imdot offline_access");
   assert.equal(final.scope, "imdot offline_access");
   assert.equal(final.expires_in, 30);
+  assert.equal(next.status.recent.refreshedWithOffline, new Date(now).toISOString());
   assert.equal(next.status.nextAccessExpiry, new Date(deadline).toISOString());
   now = deadline;
   assert.equal(next.authenticate("Bearer " + final.access_token), undefined);
   assert.equal(next.refresh(final.refresh_token), undefined);
   assert.equal(first.status.sessions, 0);
+  const reopened = openGrants(t, file);
+  assert.equal(reopened.status.recent.expiredRenewable, new Date(deadline).toISOString());
+  assert.equal(reopened.status.recent.refreshedImdotOnly, undefined);
 });
 
 test("打开缺少 issuer 列的旧授权库后，仍可配对、轮换和撤销", (t) => {
@@ -132,6 +143,7 @@ test("切回本机模式后，所有者仍能撤销本目录的授权、待交�
 
   writeFileSync(file, JSON.stringify({ version: 1 }));
   const result = await child(t, "revoke", file).done;
+  assert.equal(grants.status.recent, undefined);
   assert.deepEqual(
     {
       exit: result.code,
@@ -186,6 +198,8 @@ for (const replay of [false, true]) {
     });
     assert.equal(response.status, replay ? 400 : 200);
     if (replay) assert.equal((await response.json()).error, "invalid_grant");
+    assert.ok(original.status.recent[replay ? "revokedOnReuse" : "revokedByClient"]);
+    assert.deepEqual(Object.keys(current.status.recent), ["issuedRenewable"]);
     assert.ok(current.active(other.id));
     events.dispatch(decodeMessage(incoming(-1, "撤销后"), self));
     await events.drain(1000);

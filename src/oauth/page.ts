@@ -51,7 +51,8 @@ export function consent(
     imdot
   </header>
   <h1>允许 ChatGPT 连接？</h1>
-  <p>ChatGPT 可使用你在终端核准的读取、写入和事件订阅权限。${notifications ? "可查询并修改 Dot 自主通知的免打扰设置，无法更改所有者强制规则。" : ""}${offline ? "授权可续期，最长 90 天。" : "授权有效期 1 小时。"}仅批准自己发起的连接。</p>
+  <p>ChatGPT 可使用你在终端核准的读取、写入和事件订阅权限。${notifications ? "可查询并修改 Dot 自主通知的免打扰设置，无法更改所有者强制规则。" : ""}${offline ? "授权可续期，最长 90 天。" : ""}仅批准自己发起的连接。</p>
+  ${offline ? "" : '<p role="alert">本次仅授权 1 小时，到期后需重新配对。若要自动续期，请先在 ChatGPT 的基础授权范围中同时填写 <code>imdot</code> 和 <code>offline_access</code>，再重新发起连接。</p>'}
   <form action="/oauth/consent" method="post">
     <input type="hidden" name="nonce" value="${nonce}">
     <label for="pair">一次性配对码</label>

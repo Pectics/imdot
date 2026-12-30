@@ -9,6 +9,17 @@ const minute = 60_000;
 const day = 24 * 60 * minute;
 const accessSeconds = 3600;
 type AccessScope = "imdot" | "imdot offline_access";
+type GrantEvent =
+  | "issuedTemporary"
+  | "issuedRenewable"
+  | "refreshedDefault"
+  | "refreshedImdotOnly"
+  | "refreshedWithOffline"
+  | "expiredTemporary"
+  | "expiredRenewable"
+  | "revokedOnReuse"
+  | "revokedByClient";
+const historyWindow = 7 * day;
 
 export const randomId = () => randomBytes(32).toString("base64url");
 const digest = (s: string) => createHash("sha256").update(s).digest("base64url");
@@ -63,6 +74,10 @@ export class Grants {
           secret TEXT PRIMARY KEY, grant_id TEXT NOT NULL REFERENCES grants(id) ON DELETE CASCADE
         ) STRICT;
         CREATE INDEX IF NOT EXISTS used_grant ON used(grant_id);
+        CREATE TABLE IF NOT EXISTS grant_activity (
+          binding TEXT NOT NULL, event TEXT NOT NULL, at INTEGER NOT NULL,
+          PRIMARY KEY(binding,event)
+        ) STRICT;
       `,
       );
       // A pre-release database can lack the issuer column. Bind only rows
@@ -107,9 +122,33 @@ export class Grants {
     }
   }
 
+  // One timestamp per event and permission set. No tokens, grant IDs, request
+  // fields or user identifiers. Invalid requests cannot populate the history.
+  private record(event: GrantEvent, binding = this.binding, at = Date.now()) {
+    this.db
+      .prepare(
+        `INSERT INTO grant_activity (binding,event,at) VALUES (?,?,?)
+         ON CONFLICT(binding,event) DO UPDATE SET at=MAX(at,excluded.at)`,
+      )
+      .run(binding, event, at);
+  }
+
   private prune() {
-    for (const table of ["pairing", "codes", "grants"])
-      this.db.prepare("DELETE FROM " + table + " WHERE expires <= ?").run(Date.now());
+    const now = Date.now();
+    this.transaction(() => {
+      for (const table of ["pairing", "codes"])
+        this.db.prepare("DELETE FROM " + table + " WHERE expires <= ?").run(now);
+      const expired = this.db
+        .prepare("DELETE FROM grants WHERE expires <= ? RETURNING binding,expires,offline")
+        .all(now);
+      for (const row of expired)
+        this.record(
+          row.offline ? "expiredRenewable" : "expiredTemporary",
+          String(row.binding),
+          Number(row.expires),
+        );
+      this.db.prepare("DELETE FROM grant_activity WHERE at <= ?").run(now - historyWindow);
+    });
   }
 
   pair() {
@@ -145,6 +184,7 @@ export class Grants {
         )
         .get(this.binding, digest(code), now, client);
       if (!row || row.challenge !== digest(verifier)) return;
+      this.record(row.offline ? "issuedRenewable" : "issuedTemporary");
       return this.issue(
         randomId(),
         now + (row.offline ? 90 * day : accessSeconds * 1000),
@@ -196,18 +236,24 @@ export class Grants {
       if (!row) {
         // RFC 9700 §4.14. An old refresh token has resurfaced. Revoke the
         // corresponding session, including the other party's newest tokens.
-        this.db
+        const replay = this.db
           .prepare(
-            "DELETE FROM grants WHERE issuer=? AND client=? AND id IN (SELECT grant_id FROM used WHERE secret=?)",
+            "DELETE FROM grants WHERE issuer=? AND client=? AND id IN (SELECT grant_id FROM used WHERE secret=?) RETURNING binding",
           )
-          .run(this.issuer, client, hash);
+          .get(this.issuer, client, hash);
+        if (replay) this.record("revokedOnReuse", String(replay.binding));
         return;
       }
       const id = String(row.id);
       this.db.prepare("INSERT INTO used VALUES (?, ?)").run(hash, id);
       // RFC 6749 §6: scope narrows this access token only. Rotation keeps
       // the owner's original consent, subscription binding and hard deadline.
-      return this.issue(id, Number(row.expires), 1, client, scope);
+      const tokens = this.issue(id, Number(row.expires), 1, client, scope);
+      if (tokens)
+        this.record(
+          !scope ? "refreshedDefault" : scope === "imdot" ? "refreshedImdotOnly" : "refreshedWithOffline",
+        );
+      return tokens;
     });
   }
 
@@ -249,6 +295,12 @@ export class Grants {
       .get(now, now, this.binding, this.issuer, now)!;
     const sessions = Number(row.sessions);
     const cimd = Number(row.cimd);
+    const other = this.db
+      .prepare("SELECT COUNT(*) AS n FROM grants WHERE issuer=? AND binding<>? AND expires>?")
+      .get(this.issuer, this.binding, now)!;
+    const recent = this.db
+      .prepare("SELECT event,at FROM grant_activity WHERE binding=? AND at>? ORDER BY at DESC")
+      .all(this.binding, now - historyWindow);
     return {
       sessions,
       renewable: Number(row.renewable),
@@ -259,17 +311,28 @@ export class Grants {
         ? new Date(Number(row.nextAccessExpiry)).toISOString()
         : undefined,
       refreshes: Number(row.refreshes),
+      ...(other.n ? { otherConfigSessions: Number(other.n) } : {}),
+      ...(recent.length
+        ? {
+            recent: Object.fromEntries(
+              recent.map(({ event, at }) => [String(event), new Date(Number(at)).toISOString()]),
+            ),
+          }
+        : {}),
     };
   }
 
   revoke(token: string, client = "") {
     const hash = digest(token);
     // The issuer can still revoke a credential after the owner changes permissions.
-    this.db
-      .prepare(
-        "DELETE FROM grants WHERE issuer=? AND client=? AND (access=? OR refresh=? OR id IN (SELECT grant_id FROM used WHERE secret=?))",
-      )
-      .run(this.issuer, client, hash, hash, hash);
+    this.transaction(() => {
+      const revoked = this.db
+        .prepare(
+          "DELETE FROM grants WHERE issuer=? AND client=? AND (access=? OR refresh=? OR id IN (SELECT grant_id FROM used WHERE secret=?)) RETURNING binding",
+        )
+        .get(this.issuer, client, hash, hash, hash);
+      if (revoked) this.record("revokedByClient", String(revoked.binding));
+    });
   }
 
   static revokeDirectory(ctx: Context) {
@@ -277,7 +340,10 @@ export class Grants {
     try {
       db = openPrivateDb(ctx, "authorization.sqlite", "");
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grants'").get()) return;
-      db.exec("BEGIN IMMEDIATE; DELETE FROM pairing; DELETE FROM codes; DELETE FROM grants; COMMIT;");
+      db.exec("BEGIN IMMEDIATE; DELETE FROM pairing; DELETE FROM codes; DELETE FROM grants;");
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grant_activity'").get())
+        db.exec("DELETE FROM grant_activity");
+      db.exec("COMMIT;");
     } catch {
       throw new PublicError("撤销 OAuth 授权失败，请检查 .imdot/authorization.sqlite 的权限和磁盘状态。");
     } finally {
