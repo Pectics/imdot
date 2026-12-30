@@ -75,6 +75,33 @@ test("授权统计区分访问令牌与长期授权，按权限和有效期隔�
   assert.equal(store.status.firstExpiry, undefined);
 });
 
+test("空闲后按工具范围刷新，跨进程轮换不延长 90 天上限", (t) => {
+  const file = configFile(t, { version: 1, mcp: { transport: "http", publicOrigin } });
+  const first = openGrants(t, file);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const { id, tokens } = issue(first);
+  const deadline = now + 90 * 86400_000;
+  now += 12 * 3600_000;
+  assert.equal(first.status.activeAccess, 0);
+  assert.equal(first.status.renewable, 1);
+  const next = openGrants(t, file);
+  const scoped = next.refresh(tokens.refresh_token, "imdot");
+  assert.equal(scoped.scope, "imdot");
+  assert.equal(scoped.expires_in, 3600);
+  assert.equal(first.authenticate("Bearer " + scoped.access_token), id);
+  assert.equal(first.expiresAt(id), deadline);
+  now = deadline - 30_000;
+  const final = first.refresh(scoped.refresh_token, "imdot offline_access");
+  assert.equal(final.scope, "imdot offline_access");
+  assert.equal(final.expires_in, 30);
+  assert.equal(next.status.nextAccessExpiry, new Date(deadline).toISOString());
+  now = deadline;
+  assert.equal(next.authenticate("Bearer " + final.access_token), undefined);
+  assert.equal(next.refresh(final.refresh_token), undefined);
+  assert.equal(first.status.sessions, 0);
+});
+
 test("打开缺少 issuer 列的旧授权库后，仍可配对、轮换和撤销", (t) => {
   const file = configFile(t, { version: 1, mcp: { transport: "http", publicOrigin } });
   const ctx = loadConfig(file);

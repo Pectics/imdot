@@ -236,7 +236,12 @@ export class ChatGptAuth {
     } else if (p.grant_type === "refresh_token") {
       if (!p.refresh_token || !codeFormat.test(p.refresh_token))
         return json(res, 400, { error: "invalid_grant" });
-      tokens = this.grants.refresh(p.refresh_token, p.scope === "imdot", client);
+      const scope = !p.scope
+        ? undefined
+        : p.scope.includes("offline_access")
+          ? "imdot offline_access"
+          : "imdot";
+      tokens = this.grants.refresh(p.refresh_token, scope, client);
     } else return json(res, 400, { error: "unsupported_grant_type" });
     return tokens ? json(res, 200, tokens) : json(res, 400, { error: "invalid_grant" });
   }

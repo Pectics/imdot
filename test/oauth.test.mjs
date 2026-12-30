@@ -121,6 +121,10 @@ test("OAuth discovery, browser consent, single-use code, SDK connection, durable
   await daemonReady(t, file);
   const unauth = await fetch(url + "/mcp", { headers });
   assert.equal(unauth.status, 401);
+  assert.match(unauth.headers.get("www-authenticate"), /error="invalid_token"/);
+  const initial = await fetch(url + "/mcp");
+  assert.equal(initial.status, 401);
+  assert.doesNotMatch(initial.headers.get("www-authenticate"), /error=/);
   assert.ok(
     unauth.headers.get("www-authenticate").includes(origin + "/.well-known/oauth-protected-resource/mcp"),
   );
@@ -167,7 +171,9 @@ test("OAuth discovery, browser consent, single-use code, SDK connection, durable
   assert.equal((await call(tokens.access_token)).status, 200);
   const rotated = await (await refresh(tokens.refresh_token)).json();
   assert.notEqual(rotated.refresh_token, tokens.refresh_token);
-  assert.equal((await call(tokens.access_token)).status, 401);
+  const stale = await call(tokens.access_token);
+  assert.equal(stale.status, 401);
+  assert.match(stale.headers.get("www-authenticate"), /error="invalid_token"/);
   assert.equal((await call(rotated.access_token)).status, 200);
   assert.equal((await refresh(tokens.refresh_token)).status, 400);
   assert.equal((await call(rotated.access_token)).status, 401);

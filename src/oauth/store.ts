@@ -8,6 +8,7 @@ import { openPrivateDb } from "../private-db.js";
 const minute = 60_000;
 const day = 24 * 60 * minute;
 const accessSeconds = 3600;
+type AccessScope = "imdot" | "imdot offline_access";
 
 export const randomId = () => randomBytes(32).toString("base64url");
 const digest = (s: string) => createHash("sha256").update(s).digest("base64url");
@@ -153,23 +154,23 @@ export class Grants {
     });
   }
 
-  private issue(id: string, expires: number, offline: number, client: string) {
+  private issue(id: string, expires: number, offline: number, client: string, scope?: AccessScope) {
     const access = randomId(),
       refresh = randomId();
-    const seconds = Math.min(accessSeconds, Math.ceil((expires - Date.now()) / 1000));
+    const now = Date.now();
+    const seconds = Math.min(accessSeconds, Math.ceil((expires - now) / 1000));
     if (seconds < 1) return;
     this.db
       .prepare(
         `INSERT INTO grants (id,binding,expires,access,access_expiry,refresh,offline,issuer,client) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET access=excluded.access, access_expiry=excluded.access_expiry, refresh=excluded.refresh,
-        expires=excluded.expires, offline=excluded.offline`,
+      ON CONFLICT(id) DO UPDATE SET access=excluded.access, access_expiry=excluded.access_expiry, refresh=excluded.refresh`,
       )
       .run(
         id,
         this.binding,
         expires,
         digest(access),
-        Date.now() + seconds * 1000,
+        Math.min(expires, now + seconds * 1000),
         digest(refresh),
         offline,
         this.issuer,
@@ -180,16 +181,16 @@ export class Grants {
       token_type: "Bearer",
       expires_in: seconds,
       ...(offline ? { refresh_token: refresh } : {}),
-      scope: offline ? "imdot offline_access" : "imdot",
+      scope: offline ? (scope ?? "imdot offline_access") : "imdot",
     };
   }
 
-  refresh(token: string, short = false, client = "") {
+  refresh(token: string, scope?: AccessScope, client = "") {
     const hash = digest(token);
     return this.transaction(() => {
       const row = this.db
         .prepare(
-          "SELECT id,expires,offline FROM grants WHERE binding=? AND refresh=? AND expires>? AND issuer=? AND client=?",
+          "SELECT id,expires FROM grants WHERE binding=? AND refresh=? AND expires>? AND issuer=? AND client=? AND offline=1",
         )
         .get(this.binding, hash, Date.now(), this.issuer, client);
       if (!row) {
@@ -204,10 +205,9 @@ export class Grants {
       }
       const id = String(row.id);
       this.db.prepare("INSERT INTO used VALUES (?, ?)").run(hash, id);
-      // An explicit refresh requesting only imdot ends offline access.
-      if (short)
-        return this.issue(id, Math.min(Number(row.expires), Date.now() + accessSeconds * 1000), 0, client);
-      return this.issue(id, Number(row.expires), Number(row.offline), client);
+      // RFC 6749 §6: scope narrows this access token only. Rotation keeps
+      // the owner's original consent, subscription binding and hard deadline.
+      return this.issue(id, Number(row.expires), 1, client, scope);
     });
   }
 
