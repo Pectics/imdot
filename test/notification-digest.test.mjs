@@ -493,3 +493,12 @@ test("midnight is marked in the selected time zone; a DST fold retains distinct 
   dst.clock.tick(1000);
   assert.match(dst.mails[0].text, /01:30:00 UTC-04:00.*ID 4.*01:30:00 UTC-05:00.*ID 5/s);
 });
+
+test("a separate notice without a sequence does not change the order of two same-second group messages", () => {
+  const { digest, clock, mails } = setup();
+  digest.add(card(1));
+  digest.add(card(2, { sequence: 22 }));
+  digest.add(card(3, { sequence: 21, timestamp: card(2).timestamp }));
+  clock.tick(1000);
+  assert.deepEqual(mails[0].text.match(/消息 ID \d+/g), ["消息 ID 1", "消息 ID 3", "消息 ID 2"]);
+});

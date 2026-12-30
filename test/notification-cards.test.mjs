@@ -124,3 +124,19 @@ test("unknown, quoted and nested content cannot trigger a secondary read or expo
   ]);
   assert.doesNotMatch(JSON.stringify(cards), /secret|55/);
 });
+
+test("a partial native forward keeps its title and count even without permission to fetch the nodes", () => {
+  const { mail } = digestOf([
+    {
+      type: "forward",
+      data: { id: "not-for-email", source: "同学群的聊天记录", summary: "查看19条转发消息" },
+    },
+  ]);
+  assert.match(mail.text, /同学群的聊天记录.*查看 19 条转发消息/s);
+  assert.match(mail.rich.html, /同学群的聊天记录.*查看 19 条转发消息/s);
+  assert.doesNotMatch(JSON.stringify(mail), /not-for-email/);
+  const { mail: fallback } = digestOf([{ type: "forward", data: { id: "only-id" } }]);
+  assert.equal(fallback.rich, undefined);
+  assert.match(fallback.text, /消息 ID -10.*\[合并转发\]/);
+  assert.doesNotMatch(fallback.text, /only-id|查看/);
+});

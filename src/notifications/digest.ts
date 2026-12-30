@@ -178,10 +178,12 @@ class Batch {
 
 // Mixing sequence and arrival comparisons in a single sort can create a cycle.
 function timeline(items: Item[]) {
-  const sequenced = items.every((item) => item.sequence !== undefined);
+  const unordered = new Set(
+    items.filter((item) => item.sequence === undefined).map((item) => item.timestamp),
+  );
   return (a: Item, b: Item) =>
     Date.parse(a.timestamp) - Date.parse(b.timestamp) ||
-    (sequenced ? a.sequence! - b.sequence! : 0) ||
+    (a.timestamp === b.timestamp && !unordered.has(a.timestamp) ? a.sequence! - b.sequence! : 0) ||
     a.arrival - b.arrival;
 }
 

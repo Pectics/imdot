@@ -146,7 +146,8 @@ export function forwardPreview(message: unknown): ForwardPreview | undefined {
     // Never originate a lookup from an arbitrary JSON card.
     if (type === "forward") {
       const id = resourceId.safeParse(detail.id ?? detail.res_id ?? detail.forward_id).data;
-      if (id || title) return { title, count, lines, id: id && Buffer.from(id).toString() };
+      if (id) return { title, count, lines, id: Buffer.from(id).toString() };
     }
+    if (title || count) return { title, count, lines };
   }
 }

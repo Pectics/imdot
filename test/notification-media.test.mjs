@@ -1,3 +1,4 @@
+import { decodeUpdate } from "../dist/telegram/events.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ffmpeg, png } from "./preview-fixture.mjs";
@@ -290,3 +291,85 @@ test("no available decoder means no download, no lookup of the cached file and a
   assert.equal(calls.length, 0);
   assert.match(sent[0].text, /消息 ID -700.*\[图片\]/);
 });
+
+test(
+  "Telegram fetches only the selected cover and keeps protected photos, file IDs and disabled text out of mail",
+  ffmpeg,
+  async (t) => {
+    const botId = 858381;
+    const ctx = loadConfig(
+      configFile(t, {
+        version: 1,
+        telegram: { botId, polling: true, reads: [] },
+        notifications: {
+          platforms: ["telegram"],
+          includeText: false,
+          includeMedia: true,
+          email: {
+            owner: "owner@example.invalid",
+            dot: "dot@example.invalid",
+            host: "mail.example.invalid",
+            tls: "implicit",
+            port: 465,
+          },
+        },
+      }),
+    );
+    const sent = [],
+      calls = [];
+    const service = new Notifications(
+      ctx,
+      {
+        notificationQueue: () =>
+          new MailQueue(
+            {
+              async send(mail, submit) {
+                submit();
+                sent.push(mail);
+                return { copyFailed: false };
+              },
+              close() {},
+            },
+            undefined,
+            "notifications",
+          ),
+      },
+      {
+        telegram: {
+          async readPreview(id) {
+            calls.push(id);
+            return png;
+          },
+        },
+      },
+    );
+    t.after(() => service.close());
+    const small = { width: 320, height: 180, file_id: "only_cover" };
+    const emit = (id, media) => {
+      const update = {
+        update_id: id,
+        message: {
+          message_id: id,
+          date: 1770000000,
+          from: { id: 1, first_name: "secret-name" },
+          chat: { type: "supergroup", id: -20001, title: "secret-chat" },
+          caption: "secret-caption",
+          ...media,
+        },
+      };
+      service.dispatch(decodeUpdate(update, botId), update);
+    };
+    emit(201, { video: { file_id: "video_source", thumbnail: small } });
+    emit(202, { photo: [{ ...small, file_id: "protected" }], has_protected_content: true });
+    emit(203, { photo: [{ ...small, file_id: "spoiler" }], has_media_spoiler: true });
+    await service.drain(3000);
+    assert.deepEqual(calls, ["only_cover"]);
+    assert.equal(sent[0].rich.images.length, 1);
+    assert.match(sent[0].rich.html, /视频封面 · 消息 ID 201/);
+    assert.match(sent[0].text, /ID 202.*受保护.*ID 203/s);
+    assert.doesNotMatch(
+      JSON.stringify([service.status, sent]),
+      /only_cover|secret-|protected|spoiler|video_source/,
+    );
+  },
+);

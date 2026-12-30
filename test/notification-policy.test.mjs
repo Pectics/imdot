@@ -169,7 +169,7 @@ test("Telegram previews select photo sizes or video covers without reading prote
     date: 1770000000,
     chat: { id: -77, title: "hidden", type: "supergroup" },
   };
-  const photos = [photo("large", 1280), photo("small", 90), photo("medium", 320)];
+  const photos = [{ ...photo("large", 1280), file_size: 9000000 }, photo("small", 90), photo("medium", 320)];
   function build(value, includeMedia = true) {
     const raw = { update_id: 15, message: { ...fields, ...value } };
     return telegramNotification(decodeUpdate(raw, botId), ordinary, false, false, raw, includeMedia);

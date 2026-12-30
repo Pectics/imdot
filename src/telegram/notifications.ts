@@ -136,8 +136,14 @@ const photo = z.object({
     .max(4 * 1024 * 1024)
     .optional(),
 });
-const photos = z.array(photo).max(16);
-const video = z.object({ thumbnail: photo.optional(), cover: photos.optional() });
+const photos = z
+  .array(photo.optional().catch(undefined))
+  .max(16)
+  .transform((sizes) => sizes.filter((size) => size !== undefined));
+const video = z.object({
+  thumbnail: photo.optional().catch(undefined),
+  cover: photos.optional().catch(undefined),
+});
 const source = z.object({
   has_media_spoiler: z.unknown().optional(),
   is_paid_post: z.unknown().optional(),

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { ForwardPreview } from "../snowluma/preview.js";
 import type { MailContent } from "../mail-transport.js";
 import type { DigestView } from "./digest.js";
 import { named } from "./display.js";
@@ -10,6 +11,10 @@ function escape(value: string) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+function visibleForward(forward?: ForwardPreview) {
+  return forward && (forward.lines.length || forward.title || forward.count) ? forward : undefined;
 }
 
 const names = { snowluma: "SnowLuma · QQ", telegram: "Telegram" };
@@ -35,7 +40,9 @@ export function render(view: DigestView): MailContent {
   const dates = new Set(items.map((item) => item.date));
   const zones = new Set(items.map((item) => item.zone));
   const lines: string[] = [];
-  const rich: MailContent["rich"] = items.some((item) => item.forward?.lines.length || item.thumbnails.length)
+  const rich: MailContent["rich"] = items.some(
+    (item) => visibleForward(item.forward) || item.thumbnails.length,
+  )
     ? { html: "", images: [] }
     : undefined;
   const html: string[] = [];
@@ -104,8 +111,8 @@ export function render(view: DigestView): MailContent {
             );
           }
         }
-        const forward = item.forward;
-        if (forward?.lines.length) {
+        const forward = visibleForward(item.forward);
+        if (forward) {
           const title = forward.title ?? "聊天记录";
           const footer = forward.count ? `查看 ${forward.count} 条转发消息` : "查看转发消息";
           lines.push("    ┌ " + JSON.stringify(title));
@@ -117,7 +124,7 @@ export function render(view: DigestView): MailContent {
             html.push(`<div style="font-size:14px;color:#575757">${escape(line)}</div>`);
           }
           lines.push("    └ " + footer);
-          html.push(`<div style="${divider};${muted}">${footer}</div></div>`);
+          html.push(`<div style="${divider};${muted}">${escape(footer)}</div></div>`);
         }
       }
     }
