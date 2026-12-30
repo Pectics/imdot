@@ -12,7 +12,7 @@ import { setSettings } from "../dist/notifications/tools.js";
 import { safeLookup } from "../dist/events/webhook.js";
 import { decodeEvent } from "../dist/snowluma/messages.js";
 import { downloadQQ, qqMedia, qqMediaUrl } from "../dist/snowluma/media.js";
-import { imageLimit, videoLimit } from "../dist/notifications/thumbnail.js";
+import { imageLimit } from "../dist/notifications/thumbnail.js";
 import { group, self, incoming } from "./snowluma.mjs";
 import { configFile } from "./support.mjs";
 import { channel } from "./gmail-fixture.mjs";
@@ -157,7 +157,7 @@ test("downloads bind verified public DNS, reject redirects, compression and both
       [],
     );
   }
-  assert.equal(records.at(-1).options.headers.Range, "bytes=0-" + (videoLimit - 1));
+  assert.equal(records.at(-1).options.headers.Range, "bytes=0-1048575");
 });
 
 test(

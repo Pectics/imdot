@@ -1,3 +1,7 @@
+import https from "node:https";
+import { Readable } from "node:stream";
+import { EventEmitter } from "node:events";
+import { downloadQQ, qqThumbnail } from "../dist/snowluma/media.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -104,3 +108,62 @@ test("truncated or oversized MP4 boxes cannot cause out-of-bounds reads or unbou
       assert.doesNotThrow(() => streamableMp4(oversized.subarray(0, i)));
   }
 });
+
+test(
+  "a long QQ video uses just the head and trailing index on one approved origin and drops inconsistent ranges",
+  { skip: !available && "Requires FFmpeg" },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "imdot-range-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const target = join(dir, "video.mp4");
+    const synthetic = spawnSync("ffmpeg", [
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=size=1280x720:rate=15",
+      "-threads",
+      "1",
+      "-frames:v",
+      "65",
+      "-c:v",
+      "mpeg4",
+      "-q:v",
+      "3",
+      target,
+    ]);
+    assert.equal(synthetic.status, 0, synthetic.stderr?.toString());
+    const file = readFileSync(target);
+    const index = file.indexOf("moov") - 4;
+    assert.ok(index > 1024 * 1024);
+    const url = "https://multimedia.nt.qq.com.cn/download?fileid=sample";
+    const ranges = [];
+    let bad;
+    t.mock.method(https, "get", (address, opts, reply) => {
+      assert.equal(address, url);
+      const range = opts.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
+      const first = Number(range[1]),
+        last = Number(range[2]);
+      ranges.push([first, last]);
+      const body = file.subarray(first, last + 1);
+      const length = file.length + (bad === "total" && first ? 1 : 0);
+      const headers = {
+        "content-range": "bytes " + first + "-" + last + "/" + length,
+        etag: bad === "etag" && first ? "other" : "video",
+      };
+      const bytes = bad === "short" && first ? body.subarray(2) : body;
+      const part = Object.assign(Readable.from([bytes]), { complete: true, statusCode: 206, headers });
+      reply(part);
+      return new EventEmitter();
+    });
+    const frame = await qqThumbnail({ type: "video", videoUrl: url }, undefined, signal);
+    const ordinary = await thumbnail(file, true, signal);
+    assert.ok(frame && ordinary && frame.equals(ordinary));
+    assert.deepEqual(ranges, [
+      [0, 1024 * 1024 - 1],
+      [index, file.length - 1],
+    ]);
+    for (bad of ["total", "etag", "short"]) assert.equal(await downloadQQ(url, true, signal), undefined);
+  },
+);

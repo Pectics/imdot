@@ -2,6 +2,7 @@ import https from "node:https";
 import type { IncomingMessage } from "node:http";
 import { z } from "zod";
 import { safeLookup } from "../events/webhook.js";
+import { missingIndex } from "../notifications/mp4.js";
 import { imageLimit, thumbnail, videoLimit } from "../notifications/thumbnail.js";
 import type { SnowLumaConnection } from "./connection.js";
 import { cachedMediaId } from "./extended/streams.js";
@@ -63,50 +64,76 @@ export function qqMedia(message: unknown): QQMedia[] {
   return refs;
 }
 
-async function readMedia(res: IncomingMessage, video: boolean) {
-  const limit = video ? videoLimit : imageLimit;
+const videoHead = 1024 * 1024;
+type Range = { start: number; end: number };
+type Part = { bytes: Buffer; total: number; etag?: string };
+
+async function readMedia(res: IncomingMessage, range?: Range): Promise<Part | undefined> {
+  const length = Number(res.headers["content-length"]);
+  const limit = range ? (res.statusCode === 206 ? range.end - range.start + 1 : videoLimit) : imageLimit;
   try {
-    if (
-      res.statusCode !== 200 &&
-      !(video && res.statusCode === 206 && /^bytes 0-\d+\/\d+$/.test(res.headers["content-range"] ?? ""))
-    )
-      return;
-    if (
-      Number(res.headers["content-length"]) > limit ||
-      (res.headers["content-encoding"] ?? "identity") !== "identity"
-    )
-      return;
+    if (length > limit || (res.headers["content-encoding"] ?? "identity") !== "identity") return;
+    let total: number | undefined;
+    let expected: number | undefined;
+    if (res.statusCode === 206 && range) {
+      const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers["content-range"] ?? "");
+      if (!match) return;
+      const start = Number(match[1]),
+        end = Number(match[2]);
+      total = Number(match[3]);
+      if (
+        !Number.isSafeInteger(total) ||
+        start !== range.start ||
+        end < start ||
+        end !== Math.min(total - 1, range.end)
+      )
+        return;
+      expected = end - start + 1;
+    } else if (res.statusCode !== 200 || range?.start) return;
     const parts: Buffer[] = [];
     let size = 0;
     for await (const part of res) {
       size += part.length;
-      if (size > limit) return;
+      if (size > limit || parts.length >= 4096) return;
       parts.push(part);
     }
-    if (size && res.complete) return Buffer.concat(parts, size);
+    if (!size || !res.complete || (expected !== undefined && size !== expected)) return;
+    return { bytes: Buffer.concat(parts, size), total: total ?? size, etag: res.headers.etag };
   } finally {
     res.destroy();
   }
 }
 
-export async function downloadQQ(url: string, video: boolean, signal: AbortSignal) {
-  const trusted = qqMediaUrl(url);
-  if (!trusted || signal.aborted) return;
-  return new Promise<Buffer | undefined>((resolve) => {
+function request(url: string, signal: AbortSignal, range?: Range) {
+  return new Promise<Part | undefined>((resolve) => {
     const req = https.get(
-      trusted,
+      url,
       {
         lookup: safeLookup,
         agent: false,
         rejectUnauthorized: true,
         minVersion: "TLSv1.2",
         signal,
-        headers: video ? { Range: "bytes=0-" + (videoLimit - 1) } : {},
+        headers: range ? { Range: "bytes=" + range.start + "-" + range.end } : {},
       },
-      (res) => void readMedia(res, video).then(resolve, () => resolve(undefined)),
+      (res) => void readMedia(res, range).then(resolve, () => resolve(undefined)),
     );
     req.on("error", () => resolve(undefined));
   });
+}
+
+export async function downloadQQ(url: string, video: boolean, signal: AbortSignal) {
+  const trusted = qqMediaUrl(url);
+  if (!trusted || signal.aborted) return;
+  const first = await request(trusted, signal, video ? { start: 0, end: videoHead - 1 } : undefined);
+  if (!video || !first || signal.aborted) return first?.bytes;
+  const missing = missingIndex(first.bytes, first.total);
+  if (!missing) return first.bytes;
+  const tail = await request(trusted, signal, { start: missing.end, end: first.total - 1 });
+  if (!tail || first.total !== tail.total || first.etag !== tail.etag || signal.aborted) return;
+  const head = first.bytes.subarray(0, missing.end);
+  head.writeUInt32BE(head.length - missing.pos, missing.pos);
+  return Buffer.concat([head, tail.bytes]);
 }
 
 const streamed = z.object({ base64: z.string().max(3 * 1024 * 1024) });

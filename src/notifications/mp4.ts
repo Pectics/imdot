@@ -55,3 +55,21 @@ export function streamableMp4(bytes: Buffer) {
   }
   return bytes;
 }
+
+// When a CDN honours ranges, the first MiB usually contains enough samples.
+// Locate a small trailing index without downloading the rest of the media.
+export function missingIndex(head: Buffer, total: number) {
+  if (head.toString("latin1", 4, 8) !== "ftyp" || head.length >= total) return;
+  let pos = 0;
+  for (let n = 0; n < 64 && pos + 8 <= head.length; n++) {
+    const size = head.readUInt32BE(pos);
+    const type = head.toString("latin1", pos + 4, pos + 8);
+    if (size < 8 || type === "moov" || type === "moof") return;
+    const end = pos + size;
+    if (type === "mdat") {
+      if (end + 8 > total || total - end > 1024 * 1024) return;
+      return { pos, end };
+    }
+    pos = end;
+  }
+}
