@@ -141,7 +141,7 @@ node scripts/verify-readonly.mjs
 1. 按[接入指南](chatgpt.md)完成授权。执行 `pnpm run status --check` 记录 `startedAt`、`oauth.clients`、`oauth.refreshes` 和 `calls.oauth.succeeded`。确认常驻进程和平台都已就绪。
 2. 在 ChatGPT 的新会话中选择 imdot，要求只调用一次 `snowluma_get_status`。检查返回结果中的 `online`、`good` 和 `retcode`。再次查看状态，同一进程的 `calls.oauth.succeeded` 应增长。仅发现工具或直接运行本机测试不会增加此项。
 3. 如果是分进程部署，等没有待处理的请求后单独重启 MCP 前端，再从 ChatGPT 做一次查询。核对 `startedAt` 和 `snowluma.connections` 没有变化，查询成功且未要求重新配对。
-4. 需要验证真实续期时，记录 `oauth.nextAccessExpiry`。保留连接至到期后再次查询，检查成功次数和 `oauth.refreshes` 增长，下一次到期时间应后移。客户端可能提前刷新。不要修改系统时间、手工改授权库或导出令牌。多会话时上述数值是汇总值。
+4. 验证真实续期时，先确认 `oauth.renewable` 大于零，记录 `oauth.firstExpiry` 和 `oauth.nextAccessExpiry`。连续跨过两次访问令牌到期时间，每次都从 ChatGPT 做一次只读查询。成功次数与 `oauth.refreshes` 应增长，`nextAccessExpiry` 后移，首次授权的到期时间保持不变。客户端可能提前刷新。若出现重新配对提示，检查 [`oauth.recent` 和授权状态](chatgpt.md#排查反复要求重新配对)。不要修改系统时间、手工改授权库或导出令牌。多会话时上述数值是汇总值。
 
 ### 通知与写入
 

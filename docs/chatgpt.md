@@ -97,7 +97,7 @@ pnpm run doctor --remote --client-mode cimd
 
 ### 完成配对
 
-1. 在打开的授权页核对地址栏域名，确认是刚才自己从 ChatGPT 发起的连接。
+1. 在打开的授权页核对地址栏域名，确认是刚才自己从 ChatGPT 发起的连接。需要长期使用时，确认页面写着「授权可续期，最长 90 天」。若看到「本次仅授权 1 小时」，先返回插件设置，把 `imdot` 和 `offline_access` 分两行填入**基础授权范围**，再从 ChatGPT 发起连接。
 2. 在项目终端运行 `pnpm run pair`。自定义配置时加 `-c /绝对路径/imdot.json`。核对终端显示的权限，把一次性配对码粘到**自己域名下的授权页**，临时使用时可勾选「仅授权 1 小时，不自动续期」，再选择「允许连接」。不要把配对码贴进聊天或发给他人。
 3. 配置了平台时运行 `pnpm run status --check`，检查 `ready` 和 `oauth.clients`。回到 ChatGPT，在新会话中选中 imdot。QQ 可用这句做只读验收，**“只调用一次 imdot 的 snowluma_get_status，返回 online、good 和 retcode。”** 再看 `calls.oauth.succeeded` 是否增加。空服务没有平台工具，可参考[只读配置](../examples/chatgpt.json)。
 4. 检查工具及事件范围后，将插件提供给已有的 Dot。若需验证订阅，请使用专用测试会话，分别观察 `events.subscriptions` 和 `events.accepted`。
@@ -115,13 +115,33 @@ pnpm run doctor --remote --client-mode cimd
 ## 4　确认授权边界
 
 - 支持本机登记的自定义客户端和 ChatGPT 的稳定 [CIMD](https://chatgpt.com/oauth/client.json) 和回调 `https://chatgpt.com/connector_platform_oauth_redirect`。CIMD 模式会核对该文档。自定义模式独立验证客户端密钥，无需下载 CIMD。两种方式都校验登记的回调、S256 PKCE 和 `resource`，返回精确的 `iss`，并隔离授权码、刷新令牌与撤销操作。未实现 DCR。
-- `imdot` 授予本配置中可见的工具和订阅权限。访问令牌最长 1 小时。默认的 401 认证挑战和导出插件都会同时请求 `imdot offline_access`。允许续期时可使用轮换的刷新令牌持续授权，最长 90 天，此后需重新配对。旧刷新令牌被重用时撤销对应会话。单独使用 `imdot` 不签发刷新令牌。刷新时主动将作用域收窄到 `imdot` 也会结束自动续期，此后最多再访问 1 小时。
+- `imdot` 授予本配置中可见的工具和订阅权限。访问令牌最长 1 小时。首次配对只请求 `imdot` 或所有者勾选临时授权时，不签发刷新令牌。
+- 同时请求 `imdot offline_access` 并允许续期时，可使用轮换的刷新令牌，最长 90 天。在[刷新请求](https://www.rfc-editor.org/rfc/rfc6749#section-6)中只请求 `imdot`，只会收窄本次访问令牌的作用域。新刷新令牌仍受原授权限制，订阅不受影响，90 天上限也不会顺延。重用旧刷新令牌会[撤销对应会话](https://www.rfc-editor.org/rfc/rfc9700#section-4.14.2)。
 - 运行 `pnpm run status` 可查看 `oauth.sessions`（当前平台配置有效授权数）、`oauth.renewable`（可续期授权数）、`oauth.clients`（按 CIMD 和自定义客户端计数）与 `oauth.firstExpiry`（最早授权到期时间，UTC）。
 - `oauth.activeAccess` 为未过期的访问令牌数，`oauth.nextAccessExpiry` 为其中最早到期时间。空闲期间访问令牌过期时，可续期授权仍能保留。下次由 ChatGPT 发起调用后，检查 `oauth.refreshes` 是否增加。该值只统计当前有效授权的成功轮换，授权到期或撤销后对应计数也会移除。
 - 备用客户端文件格式错误或权限不符合要求时，HTTP 前端停用自定义客户端注册，保留独立的 CIMD 流程。修复本机文件后即可重新使用自定义客户端。
 - HTTP 前端重启后已发放的令牌仍可使用。正在填写的浏览器表单需要重开。变更公网域名、平台账号或平台权限后，需要重启并重新授权。只改本地端口或所有者邮件规则不会改变 OAuth 授权范围。
 - `pnpm run revoke` 撤销当前配置目录下的**所有** OAuth 连接、待用配对码和未交换的授权码。切换回本机模式后也可以执行。关联的事件停止后续投递，`events.suspended` 显示暂停的订阅数。已发往网络的请求无法撤回。所有者邮件、自主通知投递、其他本机授权和本机客户端订阅独立运行。撤销远端授权不会关闭邮件。
 - 仅向可信所有者开放。不要把自己的账号做成共享服务。命令行、代理和客户端都不应记录凭据、请求体或包含授权参数的查询串。
+
+### 排查反复要求重新配对
+
+先运行 `pnpm run status`。`ready` 表示服务和已配置的平台就绪，远程授权需单独看 `oauth`。升级不会恢复已到期、被撤销或此前已转为临时的授权，这些连接需要重新配对一次。
+
+| 观察结果 | 下一步 |
+| --- | --- |
+| `renewable > 0`、`activeAccess = 0` | 空闲时很常见。从 ChatGPT 调用一次只读工具，检查 `refreshes` 和 `calls.oauth.succeeded` 是否增加。 |
+| `sessions > 0`、`renewable = 0` | 只有临时授权。查看配对时的服务日志，区分客户端缺少 `offline_access` 和所有者选择临时使用。 |
+| `sessions = 0`、`otherConfigSessions > 0` | 同一域名还有其他配置的授权。核对账号、工具权限和通知设置，为当前配置重新配对。 |
+| `sessions = 0` | 查看下方的到期及撤销记录。若要恢复访问，在 ChatGPT 重新连接并核对授权期限。 |
+| 公网请求失败 | 用 `pnpm run doctor --remote --client-mode cimd` 或 `provided` 单独检查代理和 TLS。该检查不使用现有授权。 |
+
+`oauth.recent` 只显示当前配置近 7 天各类事件的最近时间（UTC）。多条连接共享统计，无法据此识别某个账号或请求。未发生的项目省略，旧版本没有历史记录。运行 `pnpm run revoke` 会同时清空这些时间。
+
+- `issuedRenewable` 和 `issuedTemporary` 分别表示已签发可续期和临时授权。
+- `refreshedDefault`、`refreshedImdotOnly` 和 `refreshedWithOffline` 分别表示刷新时省略范围、只请求 `imdot` 和同时请求 `offline_access`。三者均已轮换刷新令牌。
+- `expiredTemporary` 和 `expiredRenewable` 记录授权到期时间，在启动或每小时清理后可见。访问令牌单独过期不计入。
+- `revokedByClient` 表示客户端撤销，`revokedOnReuse` 表示旧刷新令牌被重用。后者可能来自并发刷新、网络重试或凭据泄露，仅凭记录无法区分。请核实客户端和代理，避免对令牌端点做自动重试。
 
 ## 导出私有插件
 
