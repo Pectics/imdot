@@ -602,7 +602,7 @@ test("public endpoint doctor exercises a TLS proxy without credentials or platfo
   assert.equal((await child(t, "doctor", file, ["--offline", "--remote"]).done).code, 1);
 });
 
-test("owner may shorten a renewable request and the client can drop offline access while refreshing", async (t) => {
+test("仅本次访问请求 imdot 时仍轮换刷新令牌，所有者指定的短期授权始终不可续期", async (t) => {
   const { file, flow, pair, approve, exchange, refresh, call } = await fixture(t);
   const store = new Grants(loadConfig(file));
   t.after(() => store.close());
@@ -618,14 +618,27 @@ test("owner may shorten a renewable request and the client can drop offline acce
   const tokens = await (await exchange((await approve()).code)).json();
   assert.ok(tokens.refresh_token);
   assert.equal(store.status.renewable, 1);
+  const grant = store.authenticate("Bearer " + tokens.access_token);
+  const deadline = store.expiresAt(grant);
+  const bad = await refresh(tokens.refresh_token, { scope: "imdot unknown" });
+  assert.equal((await bad.json()).error, "invalid_scope");
   const reduced = await (await refresh(tokens.refresh_token, { scope: "imdot" })).json();
   assert.equal(reduced.scope, "imdot");
-  assert.equal(reduced.refresh_token, undefined);
+  assert.ok(reduced.refresh_token);
+  assert.notEqual(reduced.refresh_token, tokens.refresh_token);
   assert.equal(store.status.sessions, 2);
-  assert.equal(store.status.renewable, 0);
+  assert.equal(store.status.renewable, 1);
   assert.equal((await call(reduced.access_token)).status, 200);
   assert.equal((await call(tokens.access_token)).status, 401);
+  const next = await (await refresh(reduced.refresh_token)).json();
+  assert.equal(next.scope, "imdot offline_access");
+  assert.ok(next.refresh_token);
+  assert.equal(store.authenticate("Bearer " + next.access_token), grant);
+  assert.equal(store.expiresAt(grant), deadline);
+  assert.equal(store.status.refreshes, 2);
   assert.equal((await refresh(tokens.refresh_token)).status, 400);
+  assert.equal((await call(next.access_token)).status, 401);
+  assert.equal((await refresh(next.refresh_token)).status, 400);
   assert.equal((await call(short.access_token)).status, 200);
 });
 
@@ -799,6 +812,14 @@ test("短期授权限制订阅的 refreshBefore，长期授权不会因一小时
   assert.equal(service.status.subscriptions, 1);
   assert.equal(service.status.suspended, 0);
   assert.equal(grants.authenticate("Bearer " + long.tokens.access_token), undefined);
-  assert.ok(grants.refresh(long.tokens.refresh_token, true));
-  assert.equal(await subscribe(long, "long"), now + 3600_000);
+  const next = grants.refresh(long.tokens.refresh_token, "imdot");
+  assert.ok(next.refresh_token);
+  assert.equal(await subscribe(long, "long"), now + 86400_000);
+  now += 3600_000;
+  assert.equal(service.status.subscriptions, 1);
+  assert.equal(grants.authenticate("Bearer " + next.access_token), undefined);
+  const again = grants.refresh(next.refresh_token, "imdot");
+  assert.equal(grants.authenticate("Bearer " + again.access_token), long.id);
+  assert.equal(again.scope, "imdot");
+  assert.ok(again.refresh_token);
 });
