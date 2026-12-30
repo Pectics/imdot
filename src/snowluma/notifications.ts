@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { excerpt } from "../notifications/display.js";
 import { channel, type OwnerRules, type Coverage, type Mode } from "../notifications/policy.js";
+import { forwardPreview } from "./preview.js";
 import { noticeSummary } from "./notices.js";
 import { qqId, type SnowEvent } from "./filters.js";
 
@@ -76,6 +77,7 @@ const source = z.object({
   group_id: qqId.optional(),
   message_id: z.number().optional(),
   group_name: z.unknown().optional(),
+  message: z.unknown().optional(),
   sender: z
     .object({
       user_id: z.unknown().optional(),
@@ -140,6 +142,10 @@ export function qqNotification(
     ...base,
     author: groupId === undefined ? undefined : { name, id: "QQ " + d.user_id },
     sequence: d.message_seq,
+    forward:
+      matches && (d.segment_types.includes("forward") || d.segment_types.includes("json"))
+        ? forwardPreview(raw.message)
+        : undefined,
     urgent: groupId === undefined || mentioned || !!reply,
     mentioned,
     reference: reference.join(" · "),

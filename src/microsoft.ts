@@ -13,7 +13,7 @@ import type { Context, MicrosoftConfig } from "./config.js";
 import { commit, readLocal, setting, type Update } from "./credentials.js";
 import { PublicError } from "./errors.js";
 import { prepareDir } from "./ipc.js";
-import { MailFailure, retryAfter, withMailTimeout } from "./mail-transport.js";
+import { MailFailure, retryAfter, withMailTimeout, type MailContent } from "./mail-transport.js";
 import { microsoftPage } from "./microsoft-page.js";
 
 // imdot's public Entra registration. Desktop and device flows use no client secret.
@@ -276,7 +276,7 @@ export function microsoftTransport(ctx: Context, config: MicrosoftConfig) {
     async verify() {
       await token();
     },
-    async send(message: { subject: string; text: string; to: string }, submitting?: () => void) {
+    async send(message: MailContent & { to: string }, submitting?: () => void) {
       const bearer = await token().catch((error) => {
         if (error instanceof MailFailure) throw error;
         throw new MailFailure("rejected", reauthorize().message);
@@ -294,7 +294,17 @@ export function microsoftTransport(ctx: Context, config: MicrosoftConfig) {
             body: JSON.stringify({
               message: {
                 subject: message.subject,
-                body: { contentType: "Text", content: message.text },
+                body: message.rich
+                  ? { contentType: "HTML", content: message.rich.html }
+                  : { contentType: "Text", content: message.text },
+                attachments: message.rich?.images.map(({ cid, filename, content }) => ({
+                  "@odata.type": "#microsoft.graph.fileAttachment",
+                  name: filename,
+                  contentType: "image/jpeg",
+                  isInline: true,
+                  contentId: cid,
+                  contentBytes: content.toString("base64"),
+                })),
                 toRecipients: [{ emailAddress: { address: message.to } }],
               },
               saveToSentItems: true,

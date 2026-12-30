@@ -27,7 +27,7 @@ export class Notifications {
     this.includeText = digestIncludesText(ctx.config);
     this.delivery = mandatory?.notificationQueue() ?? mailQueue(ctx, email, "notifications");
     this.digest = new NotificationDigest(
-      (content) => this.delivery.enqueue(outgoingMail(email, content)),
+      (content) => this.delivery.enqueue({ ...outgoingMail(email, content), rich: content.rich }),
       undefined,
       ctx.config.notifications?.timeZone,
     );

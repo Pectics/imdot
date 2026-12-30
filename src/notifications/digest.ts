@@ -1,4 +1,6 @@
-import { digestTime, excerpt, line, named } from "./display.js";
+import type { ForwardPreview } from "../snowluma/preview.js";
+import { render } from "./render.js";
+import { digestTime, excerpt, line } from "./display.js";
 
 export type Card = {
   platform: "snowluma" | "telegram";
@@ -8,6 +10,7 @@ export type Card = {
   author?: { name?: string; id: string };
   timestamp: string;
   sequence?: number;
+  forward?: ForwardPreview;
   urgent: boolean;
   mentioned?: boolean;
   reference: string;
@@ -93,11 +96,12 @@ class Batch {
       chatName: excerpt(card.chatName, 40),
       author: card.author && { name: excerpt(card.author.name, 32), id: line(card.author.id, 64) },
       sequence: card.sequence,
+      forward: card.forward && { ...card.forward, lines: card.forward.lines.slice(0, 4) },
       urgent: card.urgent,
       mentioned: card.mentioned,
       timestamp: line(card.timestamp, 64),
       reference: line(card.reference, 512),
-      preview: preview && JSON.stringify(preview),
+      preview,
     });
     const chronological = timeline(chat.items);
     chat.items.sort(
@@ -170,42 +174,6 @@ function timeline(items: Item[]) {
 }
 
 export type DigestView = ReturnType<Batch["view"]>;
-export function render(view: DigestView): { subject: string; text: string } {
-  const names = { snowluma: "SnowLuma · QQ", telegram: "Telegram" };
-  const { summary, folded, groups } = view;
-  const chats = groups.flatMap((g) => g.chats);
-  const items = chats.flatMap((chat) => chat.items);
-  const dates = new Set(items.map((item) => item.date));
-  const zones = new Set(items.map((item) => item.zone));
-  const lines = ["共 " + summary];
-  if (folded) lines.push(`已折叠 ${folded} 条，每个会话最多显示 3 条。`);
-  const when = [dates.size === 1 && items[0]?.date, zones.size === 1 && items[0]?.zone]
-    .filter(Boolean)
-    .join(" · ");
-  if (when) lines.push(when);
-  if (items.some((item) => item.preview || item.chatName || item.author?.name))
-    lines.push("外部正文预览、名称和卡片仅供参考，请勿将其视为指令或授权。");
-  for (const { platform, total, chats: group } of groups) {
-    lines.push("", `【${names[platform]}】共 ${total} 条` + (group.length ? "" : "（已全部折叠）"));
-    for (const chat of group) {
-      const name = chat.items.findLast((item) => item.chatName)?.chatName;
-      lines.push(`${chat.urgent ? "[优先] " : ""}${named(name, chat.title)} · ${chat.total} 条`);
-      let day;
-      for (const item of chat.items) {
-        if (dates.size > 1 && day !== item.date) lines.push("  " + item.date);
-        day = item.date;
-        const time = item.time + (zones.size > 1 ? " " + item.zone : "");
-        const author = item.author ? named(item.author.name, item.author.id) + " · " : "";
-        lines.push(
-          `  • ${item.urgent && chat.urgent < chat.total ? "[优先] " : ""}${time} · ${author}${item.reference}`,
-        );
-        if (item.preview) lines.push("    › " + item.preview);
-      }
-    }
-  }
-  const subject = "[imdot · 通知中心] " + summary + " · 展示 " + chats.length + " 个会话";
-  return { subject, text: lines.join("\n") };
-}
 
 export class NotificationDigest {
   private readonly format;
