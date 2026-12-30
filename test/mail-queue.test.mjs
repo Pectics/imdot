@@ -269,3 +269,44 @@ test("shared provider Retry-After is respected without sharing retry statistics"
   assert.equal(owner.status.exhausted, 1);
   assert.equal(autonomous.status.exhausted, 1);
 });
+
+test("deferred previews stay bounded to a worker, retain the envelope and are reused on retry", async () => {
+  const prepared = [];
+  const sent = [];
+  const gate = Promise.withResolvers();
+  const q = new MailQueue({
+    async send(msg, submit) {
+      submit();
+      sent.push(msg);
+      if (sent.length === 1) throw new MailFailure("temporary", "retry");
+      return { copyFailed: false };
+    },
+    close() {},
+  });
+  q.enqueue(mail("first"), async () => {
+    prepared.push("first");
+    await gate.promise;
+    return { text: "rendered", subject: "other", to: "other@example.invalid" };
+  });
+  q.enqueue(mail("second"), async () => {
+    prepared.push("second");
+    await gate.promise;
+    throw new Error("data unavailable");
+  });
+  q.enqueue(mail("third"), async () => {
+    prepared.push("third");
+    return { text: "next" };
+  });
+  assert.deepEqual(prepared, ["first", "second"]);
+  gate.resolve();
+  await q.drain(5000);
+  assert.equal(q.status.accepted, 3);
+  assert.equal(q.status.retries, 1);
+  assert.deepEqual(prepared, ["first", "second", "third"]);
+  assert.equal(sent[0].subject, mail("first").subject);
+  assert.equal(sent[0].to, mail("first").to);
+  assert.equal(sent[0].text, "rendered");
+  assert.equal(sent.at(-1), sent[0]);
+  assert.equal(sent[1].text, mail("second").text);
+  q.close();
+});
