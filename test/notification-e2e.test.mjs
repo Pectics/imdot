@@ -154,7 +154,7 @@ test("verified OAuth over HTTP can manage a single conversation without native w
   t.after(() => grants.close());
   const verifier = "x".repeat(43);
   const challenge = createHash("sha256").update(verifier).digest("base64url");
-  const tokens = grants.exchange(grants.approve(grants.pair(), challenge, true), verifier);
+  const tokens = grants.exchange(grants.approve(grants.pair(), challenge), verifier);
   const auth = { headers: { ...headers, Authorization: "Bearer " + tokens.access_token } };
   const service = await f.start();
   const tools = (await post(f.port, "tools/list", {}, auth)).body.result.tools;

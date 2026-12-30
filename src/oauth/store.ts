@@ -9,7 +9,9 @@ const minute = 60_000;
 const day = 24 * 60 * minute;
 const accessSeconds = 3600;
 type AccessScope = "imdot" | "imdot offline_access";
+export type GrantDuration = "permanent" | "short" | "rotate";
 type GrantEvent =
+  | "issuedPermanent"
   | "issuedTemporary"
   | "issuedRenewable"
   | "refreshedDefault"
@@ -86,6 +88,14 @@ export class Grants {
         for (const table of ["codes", "grants"]) {
           if (!this.db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name='client'").get(table))
             this.db.exec("ALTER TABLE " + table + " ADD COLUMN client TEXT NOT NULL DEFAULT ''");
+          // Existing grants and pending codes must keep the lifetime their
+          // owner approved. Only a fresh consent can select permanent access.
+          if (!this.db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name='permanent'").get(table))
+            this.db.exec(
+              "ALTER TABLE " +
+                table +
+                " ADD COLUMN permanent INTEGER NOT NULL DEFAULT 0 CHECK(permanent IN (0,1) AND (permanent=0 OR offline=0))",
+            );
         }
         if (!this.db.prepare("SELECT 1 FROM pragma_table_info('grants') WHERE name='issuer'").get()) {
           this.db.exec("ALTER TABLE grants ADD COLUMN issuer TEXT NOT NULL DEFAULT ''");
@@ -93,7 +103,7 @@ export class Grants {
         }
       });
       this.activeGrant = this.db.prepare(
-        "SELECT expires FROM grants WHERE id=? AND binding=? AND expires>? AND issuer=?",
+        "SELECT expires,permanent FROM grants WHERE id=? AND binding=? AND (permanent=1 OR expires>?) AND issuer=?",
       );
       this.prune();
       this.pruneTimer = setInterval(() => {
@@ -139,7 +149,7 @@ export class Grants {
       for (const table of ["pairing", "codes"])
         this.db.prepare("DELETE FROM " + table + " WHERE expires <= ?").run(now);
       const expired = this.db
-        .prepare("DELETE FROM grants WHERE expires <= ? RETURNING binding,expires,offline")
+        .prepare("DELETE FROM grants WHERE permanent=0 AND expires <= ? RETURNING binding,expires,offline")
         .all(now);
       for (const row of expired)
         this.record(
@@ -159,7 +169,7 @@ export class Grants {
     return secret;
   }
 
-  approve(secret: string, challenge: string, offline = false, client = "") {
+  approve(secret: string, challenge: string, duration: GrantDuration = "permanent", client = "") {
     return this.transaction(() => {
       const consumed = this.db
         .prepare("DELETE FROM pairing WHERE binding=? AND secret=? AND expires>?")
@@ -168,9 +178,17 @@ export class Grants {
       const code = randomId();
       this.db
         .prepare(
-          "INSERT INTO codes (secret,binding,challenge,expires,offline,client) VALUES (?, ?, ?, ?, ?, ?)",
+          "INSERT INTO codes (secret,binding,challenge,expires,offline,client,permanent) VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
-        .run(digest(code), this.binding, challenge, Date.now() + minute, Number(offline), client);
+        .run(
+          digest(code),
+          this.binding,
+          challenge,
+          Date.now() + minute,
+          Number(duration === "rotate"),
+          client,
+          Number(duration === "permanent"),
+        );
       return code;
     });
   }
@@ -180,10 +198,14 @@ export class Grants {
       const now = Date.now();
       const row = this.db
         .prepare(
-          "DELETE FROM codes WHERE binding=? AND secret=? AND expires>? AND client=? RETURNING challenge,offline",
+          "DELETE FROM codes WHERE binding=? AND secret=? AND expires>? AND client=? RETURNING challenge,offline,permanent",
         )
         .get(this.binding, digest(code), now, client);
       if (!row || row.challenge !== digest(verifier)) return;
+      if (row.permanent) {
+        this.record("issuedPermanent");
+        return this.issue(randomId(), null, 0, client);
+      }
       this.record(row.offline ? "issuedRenewable" : "issuedTemporary");
       return this.issue(
         randomId(),
@@ -194,33 +216,36 @@ export class Grants {
     });
   }
 
-  private issue(id: string, expires: number, offline: number, client: string, scope?: AccessScope) {
+  private issue(id: string, expires: number | null, offline: number, client: string, scope?: AccessScope) {
     const access = randomId(),
-      refresh = randomId();
+      refresh = offline ? randomId() : undefined;
     const now = Date.now();
-    const seconds = Math.min(accessSeconds, Math.ceil((expires - now) / 1000));
-    if (seconds < 1) return;
+    const seconds = expires === null ? undefined : Math.min(accessSeconds, Math.ceil((expires - now) / 1000));
+    if (seconds !== undefined && seconds < 1) return;
+    // Legacy columns are NOT NULL. Zero is ignored only with the explicit
+    // permanent flag. Non-rotating grants have no usable refresh digest.
     this.db
       .prepare(
-        `INSERT INTO grants (id,binding,expires,access,access_expiry,refresh,offline,issuer,client) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO grants (id,binding,expires,access,access_expiry,refresh,offline,issuer,client,permanent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET access=excluded.access, access_expiry=excluded.access_expiry, refresh=excluded.refresh`,
       )
       .run(
         id,
         this.binding,
-        expires,
+        expires ?? 0,
         digest(access),
-        Math.min(expires, now + seconds * 1000),
-        digest(refresh),
+        expires === null ? 0 : Math.min(expires, now + accessSeconds * 1000),
+        refresh ? digest(refresh) : "disabled:" + id,
         offline,
         this.issuer,
         client,
+        Number(expires === null),
       );
     return {
       access_token: access,
       token_type: "Bearer",
-      expires_in: seconds,
-      ...(offline ? { refresh_token: refresh } : {}),
+      ...(seconds === undefined ? {} : { expires_in: seconds }),
+      ...(refresh ? { refresh_token: refresh } : {}),
       scope: offline ? (scope ?? "imdot offline_access") : "imdot",
     };
   }
@@ -263,7 +288,7 @@ export class Grants {
     const now = Date.now();
     const row = this.db
       .prepare(
-        "SELECT id FROM grants WHERE binding=? AND access=? AND access_expiry>? AND expires>? AND issuer=?",
+        "SELECT id FROM grants WHERE binding=? AND access=? AND (permanent=1 OR (access_expiry>? AND expires>?)) AND issuer=?",
       )
       .get(this.binding, digest(match[1]!), now, now, this.issuer);
     if (row) return String(row.id);
@@ -273,9 +298,11 @@ export class Grants {
     return this.expiresAt(id) !== undefined;
   }
 
-  expiresAt(id: string): number | undefined {
+  // Event delivery accepts true for a live grant with no time limit.
+  expiresAt(id: string): number | true | undefined {
     const row = this.activeGrant.get(id, this.binding, Date.now(), this.issuer);
-    return row ? Number(row.expires) : undefined;
+    if (!row) return;
+    return row.permanent ? true : Number(row.expires);
   }
 
   get status() {
@@ -285,24 +312,28 @@ export class Grants {
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS sessions, COALESCE(SUM(offline),0) AS renewable,
+          COUNT(*) FILTER (WHERE permanent=1) AS permanent,
           COUNT(*) FILTER (WHERE client='') AS cimd,
-          COUNT(*) FILTER (WHERE access_expiry>?) AS activeAccess,
-          MIN(MIN(access_expiry,expires)) FILTER (WHERE access_expiry>?) AS nextAccessExpiry,
-          MIN(expires) AS firstExpiry,
+          COUNT(*) FILTER (WHERE permanent=1 OR access_expiry>?) AS activeAccess,
+          MIN(MIN(access_expiry,expires)) FILTER (WHERE permanent=0 AND access_expiry>?) AS nextAccessExpiry,
+          MIN(expires) FILTER (WHERE permanent=0) AS firstExpiry,
           COALESCE(SUM((SELECT COUNT(*) FROM used WHERE grant_id=grants.id)),0) AS refreshes
-        FROM grants WHERE binding=? AND issuer=? AND expires>?`,
+        FROM grants WHERE binding=? AND issuer=? AND (permanent=1 OR expires>?)`,
       )
       .get(now, now, this.binding, this.issuer, now)!;
     const sessions = Number(row.sessions);
     const cimd = Number(row.cimd);
     const other = this.db
-      .prepare("SELECT COUNT(*) AS n FROM grants WHERE issuer=? AND binding<>? AND expires>?")
+      .prepare(
+        "SELECT COUNT(*) AS n FROM grants WHERE issuer=? AND binding<>? AND (permanent=1 OR expires>?)",
+      )
       .get(this.issuer, this.binding, now)!;
     const recent = this.db
       .prepare("SELECT event,at FROM grant_activity WHERE binding=? AND at>? ORDER BY at DESC")
       .all(this.binding, now - historyWindow);
     return {
       sessions,
+      permanent: Number(row.permanent),
       renewable: Number(row.renewable),
       firstExpiry: row.firstExpiry ? new Date(Number(row.firstExpiry)).toISOString() : undefined,
       clients: { cimd, provided: sessions - cimd },
@@ -385,6 +416,7 @@ export function ownerCommand(ctx: Context, command: "pair" | "revoke") {
           ctx.config.notifications.platforms.join("、") +
           "。不能修改强制规则。",
       );
+    console.log("默认长期授权，直至主动撤销。请在授权页核对期限，必要时运行 pnpm run revoke 撤销所有连接。");
     console.log("一次性配对码（5 分钟内有效）  " + grants.pair());
     console.log("请勿转发或粘贴到聊天中。重新生成会使上一个配对码失效。");
   } finally {

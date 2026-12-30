@@ -35,7 +35,7 @@ test("private plugin archive is reproducible, includes only public OAuth metadat
     authorizationUrl: origin + "/oauth/authorize",
     tokenUrl: origin + "/oauth/token",
     resource: origin + "/mcp",
-    baseScopes: ["imdot", "offline_access"],
+    baseScopes: ["imdot"],
   });
   for (const hidden of [
     "PRIVATE_EXAMPLE",

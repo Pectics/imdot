@@ -45,7 +45,7 @@ export function plugin(config: Config, filename = "imdot-plugin.zip", clientId?:
                   tokenUrl: origin + "/oauth/token",
                   client,
                   resource,
-                  baseScopes: ["imdot", "offline_access"],
+                  baseScopes: ["imdot"],
                 },
               },
             },

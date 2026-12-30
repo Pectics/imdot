@@ -27,7 +27,11 @@ async function authorize(t, ctx, fetchFn) {
       token_endpoint_auth_method: "client_secret_basic",
     }),
     state: () => "roundtrip",
-    redirectToAuthorization: (url) => (authorizationUrl = url),
+    redirectToAuthorization: (url) => {
+      // This client explicitly opts in to the legacy rotating-token mode.
+      url.searchParams.set("scope", "imdot offline_access");
+      authorizationUrl = url;
+    },
     saveCodeVerifier: (value) => (verifier = value),
     codeVerifier: () => verifier,
     saveTokens: (value) => (tokens = value),
@@ -49,7 +53,7 @@ async function authorize(t, ctx, fetchFn) {
   const consent = await fetchFn(origin + "/oauth/consent", {
     method: "POST",
     headers: { Origin: origin, Cookie: page.headers.get("set-cookie").split(";")[0] },
-    body: new URLSearchParams({ nonce, pair, decision: "allow" }),
+    body: new URLSearchParams({ nonce, pair, decision: "allow", duration: "rotate" }),
   });
   assert.equal(consent.status, 303);
   const location = new URL(consent.headers.get("location"));

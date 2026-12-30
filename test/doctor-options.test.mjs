@@ -177,7 +177,7 @@ test("remote doctor uses the selected client and callback at both OAuth endpoint
     assert.equal(result.code, 0, result.stderr + result.stdout);
     assert.ok(!(result.stdout + result.stderr).includes(backup.client_secret));
     assert.equal(requests.length, 2);
-    assert.equal(requests[0].get("scope"), "imdot offline_access");
+    assert.equal(requests[0].get("scope"), "imdot");
     for (const fields of requests.splice(0)) {
       assert.equal(fields.get("client_id"), mode === "cimd" ? clientId : backup.client_id);
       assert.equal(fields.get("redirect_uri"), mode === "cimd" ? redirect : backup.redirect_uri);

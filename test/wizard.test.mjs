@@ -28,7 +28,7 @@ test("远程接入向导按启动、CIMD 发现、授权的顺序给出可执行
   const pair = out.stdout.indexOf("pnpm run pair -c '" + file + "'");
   assert.ok(start >= 0 && start < check && check < pair);
   assert.ok(out.stdout.includes(origin + "/mcp"));
-  assert.match(out.stdout, /imdot 和 offline_access/);
+  assert.match(out.stdout, /基础授权范围填 imdot，默认长期有效，直到撤销/);
   assert.ok(!existsSync(join(dirname(file), ".imdot", "chatgpt-client.json")));
 });
 

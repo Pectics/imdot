@@ -60,7 +60,7 @@ test("a tools-only grant cannot change notification settings after enabling the 
   const previous = context(c);
   const verifier = "a".repeat(43);
   const challenge = createHash("sha256").update(verifier).digest("base64url");
-  const code = previous.grants.approve(previous.grants.pair(), challenge, true);
+  const code = previous.grants.approve(previous.grants.pair(), challenge);
   const token = previous.grants.exchange(code, verifier);
   const header = "Bearer " + token.access_token;
   assert.ok(previous.grants.authenticate(header));
@@ -69,7 +69,7 @@ test("a tools-only grant cannot change notification settings after enabling the 
   assert.equal(next.grants.authenticate(header), undefined);
   const other = context({ ...c, mandatory: { email, rules: [{ message_type: "group" }] } });
   assert.ok(other.grants.authenticate(header));
-  const updated = next.grants.exchange(next.grants.approve(next.grants.pair(), challenge, true), verifier);
+  const updated = next.grants.exchange(next.grants.approve(next.grants.pair(), challenge), verifier);
   const reordered = context({ ...c, notifications: { platforms: platforms.toReversed() } });
   assert.ok(reordered.grants.authenticate("Bearer " + updated.access_token));
   const preview = context({ ...c, notifications: { platforms, includeText: true } });

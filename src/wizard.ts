@@ -585,7 +585,7 @@ export async function wizard(filename: string) {
             " --remote --client-mode cimd",
         );
         console.log(
-          "在 ChatGPT 添加上述 MCP 地址，等待自动发现，选择 OAuth 和 CIMD。基础权限范围分两行填 imdot 和 offline_access。",
+          "在 ChatGPT 添加上述 MCP 地址，等待自动发现，选择 OAuth 和 CIMD。基础授权范围填 imdot，默认长期有效，直到撤销。",
         );
         console.log("在自己的域名打开授权页后再生成配对码  " + command("pair") + configArg);
       } else if (mcp.transport === "http") {
