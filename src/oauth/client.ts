@@ -84,7 +84,7 @@ export function provision(ctx: Context, uri?: string, rotate = false) {
   console.log("客户端密钥请在本机打开 " + path + " 查看 client_secret。请勿粘贴到聊天中。");
   console.log("回调地址  " + client.redirect_uri);
   console.log("令牌认证  client_secret_basic 或 client_secret_post");
-  console.log("作用域  imdot offline_access");
+  console.log("基础授权范围  imdot（默认长期有效，直到撤销）");
   if (rotate) console.log("已更换客户端凭据。若需撤销已签发的授权，请运行 imdot revoke。");
 }
 

@@ -14,20 +14,26 @@ const origin = "https://dot.example.invalid";
 const callback = "https://chatgpt.com/connector/oauth/cb_roundtrip";
 const serverUrl = new URL(origin + "/mcp");
 
-async function authorize(t, ctx, fetchFn) {
+async function authorize(t, ctx, fetchFn, rotate = false) {
   const { client_id, client_secret, redirect_uri } = registered(ctx);
   assert.equal(redirect_uri, callback);
   let authorizationUrl, verifier, tokens;
   const authProvider = {
     redirectUrl: callback,
-    clientMetadata: { redirect_uris: [callback], scope: "imdot offline_access" },
+    clientMetadata: { redirect_uris: [callback], scope: rotate ? "imdot offline_access" : "imdot" },
     clientInformation: () => ({
       client_id,
       client_secret,
       token_endpoint_auth_method: "client_secret_basic",
     }),
     state: () => "roundtrip",
-    redirectToAuthorization: (url) => (authorizationUrl = url),
+    redirectToAuthorization: (url) => {
+      // The default SDK uses the resource challenge. Compatibility clients
+      // can additionally request offline_access as a base scope.
+      assert.equal(url.searchParams.get("scope"), "imdot");
+      if (rotate) url.searchParams.set("scope", "imdot offline_access");
+      authorizationUrl = url;
+    },
     saveCodeVerifier: (value) => (verifier = value),
     codeVerifier: () => verifier,
     saveTokens: (value) => (tokens = value),
@@ -49,7 +55,7 @@ async function authorize(t, ctx, fetchFn) {
   const consent = await fetchFn(origin + "/oauth/consent", {
     method: "POST",
     headers: { Origin: origin, Cookie: page.headers.get("set-cookie").split(";")[0] },
-    body: new URLSearchParams({ nonce, pair, decision: "allow" }),
+    body: new URLSearchParams({ nonce, pair, decision: "allow", duration: rotate ? "rotate" : "permanent" }),
   });
   assert.equal(consent.status, 303);
   const location = new URL(consent.headers.get("location"));
@@ -58,8 +64,53 @@ async function authorize(t, ctx, fetchFn) {
   assert.equal(location.searchParams.get("iss"), origin);
   await initial.finishAuth(location.searchParams.get("code"));
   await client.connect(transport());
-  return { client, authProvider };
+  return { client, authProvider, transport };
 }
+
+test("默认范围下 SDK 重连沿用长期令牌，无须再访问授权或令牌端点", async (t) => {
+  const snow = await snowFixture(t);
+  const port = await freePort();
+  const file = configFile(t, {
+    version: 1,
+    mcp: { transport: "http", port, publicOrigin: origin },
+    snowluma: { ...snow.config, reads: ["get_status"], writes: [], events: false },
+  });
+  const ctx = loadConfig(file);
+  assert.equal((await child(t, "oauth-client", file, ["--redirect-uri", callback]).done).code, 0);
+  await daemonReady(t, file);
+  const front = await httpFrontend(t, file);
+  const oauthRequests = [];
+  const fetchFn = (address, init) => {
+    const url = new URL(address);
+    assert.equal(url.origin, origin);
+    if (url.pathname.startsWith("/oauth/")) oauthRequests.push(url.pathname);
+    return fetch("http://127.0.0.1:" + port + url.pathname + url.search, { ...init, redirect: "manual" });
+  };
+  const { client, authProvider, transport } = await authorize(t, ctx, fetchFn);
+  const tokens = authProvider.tokens();
+  assert.equal(tokens.scope, "imdot");
+  assert.equal(tokens.expires_in, undefined);
+  assert.equal(tokens.refresh_token, undefined);
+  const check = async (sdk) => {
+    const result = await sdk.callTool({ name: "snowluma_get_status", arguments: {} });
+    assert.equal(result.structuredContent.data.online, true);
+  };
+  await check(client);
+  await client.close();
+  await front.stop();
+  await httpFrontend(t, file);
+  const later = Date.now() + 100 * 86400_000;
+  t.mock.method(Date, "now", () => later);
+  const reconnect = new Client({ name: "imdot-reconnect", version: "1" });
+  t.after(() => reconnect.close());
+  await reconnect.connect(transport());
+  await check(reconnect);
+  assert.deepEqual(oauthRequests, ["/oauth/authorize", "/oauth/consent", "/oauth/token"]);
+  const { oauth, calls } = await rpc(ctx, "status");
+  assert.equal(oauth.permanent, 1);
+  assert.equal(oauth.refreshes, 0);
+  assert.equal(calls.oauth.succeeded, 2);
+});
 
 test("OAuth SDK retry across refresh writes once through the daemon and enforces targets and revocation", async (t) => {
   const snow = await snowFixture(t);
@@ -87,7 +138,7 @@ test("OAuth SDK retry across refresh writes once through the daemon and enforces
     assert.equal(url.origin, origin);
     return fetch("http://127.0.0.1:" + port + url.pathname + url.search, { ...init, redirect: "manual" });
   };
-  const { client, authProvider } = await authorize(t, ctx, fetchFn);
+  const { client, authProvider } = await authorize(t, ctx, fetchFn, true);
   const grants = new Grants(ctx);
   t.after(() => grants.close());
   const original = authProvider.tokens();

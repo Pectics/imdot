@@ -81,10 +81,10 @@ async function fixture(t, snow, mandatory) {
     assert.equal(result.code, 0, result.stderr);
     return result.stdout.match(/ ([a-zA-Z0-9_-]{24})\n/)[1];
   };
-  const approve = async () => {
+  const approve = async (duration = "permanent") => {
     const submit = await flow();
     const value = await pair();
-    const response = await submit(value);
+    const response = await submit(value, "allow", {}, duration);
     assert.equal(response.status, 303);
     const location = new URL(response.headers.get("location"));
     assert.equal(location.origin + location.pathname, callback);
@@ -121,12 +121,18 @@ test("OAuth discovery, browser consent, single-use code, SDK connection, durable
   await daemonReady(t, file);
   const unauth = await fetch(url + "/mcp", { headers });
   assert.equal(unauth.status, 401);
+  assert.match(unauth.headers.get("www-authenticate"), /error="invalid_token"/);
+  const initial = await fetch(url + "/mcp");
+  assert.equal(initial.status, 401);
+  assert.doesNotMatch(initial.headers.get("www-authenticate"), /error=/);
+  assert.match(initial.headers.get("www-authenticate"), /scope="imdot"/);
   assert.ok(
     unauth.headers.get("www-authenticate").includes(origin + "/.well-known/oauth-protected-resource/mcp"),
   );
   for (const path of ["/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource"]) {
     const metadata = await (await fetch(url + path)).json();
     assert.equal(metadata.resource, resource);
+    assert.deepEqual(metadata.scopes_supported, ["imdot"]);
     assert.deepEqual(metadata.authorization_servers, [origin]);
   }
   const as = await (await fetch(url + "/.well-known/oauth-authorization-server")).json();
@@ -134,7 +140,7 @@ test("OAuth discovery, browser consent, single-use code, SDK connection, durable
   assert.equal(as.client_id_metadata_document_supported, true);
   assert.equal(as.authorization_response_iss_parameter_supported, true);
   assert.deepEqual(as.code_challenge_methods_supported, ["S256"]);
-  const { value, code } = await approve();
+  const { value, code } = await approve("rotate");
   const result = await exchange(code);
   assert.equal(result.status, 200);
   const tokens = await result.json();
@@ -166,13 +172,20 @@ test("OAuth discovery, browser consent, single-use code, SDK connection, durable
   const next = await start();
   assert.equal((await call(tokens.access_token)).status, 200);
   const rotated = await (await refresh(tokens.refresh_token)).json();
+  assert.ok((await rpc(context, "status")).oauth.recent.refreshedDefault);
   assert.notEqual(rotated.refresh_token, tokens.refresh_token);
-  assert.equal((await call(tokens.access_token)).status, 401);
+  const stale = await call(tokens.access_token);
+  assert.equal(stale.status, 401);
+  assert.match(stale.headers.get("www-authenticate"), /error="invalid_token"/);
   assert.equal((await call(rotated.access_token)).status, 200);
   assert.equal((await refresh(tokens.refresh_token)).status, 400);
   assert.equal((await call(rotated.access_token)).status, 401);
   assert.equal((await refresh(rotated.refresh_token)).status, 400);
-  const again = await (await exchange((await approve()).code)).json();
+  const ended = (await rpc(context, "status")).oauth;
+  assert.equal(ended.sessions, 0);
+  assert.ok(ended.recent.revokedOnReuse);
+  assert.equal(ended.recent.revokedByClient, undefined);
+  const again = await (await exchange((await approve("rotate")).code)).json();
   assert.equal((await form("revoke", { token: again.access_token, client_id: client })).status, 200);
   assert.equal((await refresh(again.refresh_token)).status, 400);
   const db = join(dirname(file), ".imdot", "authorization.sqlite");
@@ -196,6 +209,8 @@ test("MCP 2026 每个 HTTP 请求单独校验 OAuth、版本与工具名，直�
   await daemonReady(t, file);
   const context = loadConfig(file);
   const tokens = await (await exchange((await approve()).code)).json();
+  assert.equal(tokens.expires_in, undefined);
+  assert.equal(tokens.refresh_token, undefined);
   const name = "snowluma_get_status";
   const version = "2026-07-28";
   const send = async (method, params, extra = {}, revision = version) => {
@@ -250,7 +265,7 @@ test("MCP 2026 每个 HTTP 请求单独校验 OAuth、版本与工具名，直�
   assert.deepEqual(listed.tools.find((item) => item.name === name)._meta.securitySchemes, [
     { type: "oauth2", scopes: ["imdot"] },
   ]);
-  const revoked = await form("revoke", { client_id: client, token: tokens.refresh_token });
+  const revoked = await form("revoke", { client_id: client, token: tokens.access_token });
   assert.equal(revoked.status, 200);
   assert.equal((await call()).status, 401);
   assert.deepEqual((await rpc(context, "status")).calls.oauth, { succeeded: 1, failed: 0 });
@@ -317,6 +332,7 @@ test("revoking the owner's OAuth grant stops a live subscription across separate
     NODE_OPTIONS: cert.client + " --import=" + new URL("./loopback-hook.mjs", import.meta.url).href,
   });
   const tokens = await (await exchange((await approve()).code)).json();
+  assert.equal((await status(t, file)).oauth.permanent, 1);
   const subscribe = await call(tokens.access_token, "events/subscribe", {
     name: "snowluma.group_message",
     arguments: {},
@@ -364,7 +380,7 @@ test("CIMD 续期和重启保留戳一戳订阅，撤销后仅 Graph 继续投�
   };
   const daemon = await daemonReady(t, file, env);
   const state = () => rpc(ctx, "status");
-  const link = async () => (await exchange((await approve()).code)).json();
+  const link = async () => (await exchange((await approve("rotate")).code)).json();
   const subscribe = async (access, secret) => {
     const res = await call(access, "events/subscribe", {
       name: "snowluma.poke",
@@ -456,7 +472,7 @@ test("grant expiry, URL validation, account binding and unsafe authorization sto
   const code = db.approve(db.pair(), challenge);
   now += 61000;
   assert.equal(db.exchange(code, verifier), undefined);
-  const tokens = db.exchange(db.approve(db.pair(), challenge, true), verifier);
+  const tokens = db.exchange(db.approve(db.pair(), challenge, "rotate"), verifier);
   const header = "Bearer " + tokens.access_token;
   const grant = db.authenticate(header);
   assert.ok(grant);
@@ -520,7 +536,7 @@ test("official MCP SDK discovers both metadata documents and completes PKCE and 
     state: "verification",
   });
   const submit = await flow(await fetchFn(authorizationUrl));
-  const redirect = await submit(await pair());
+  const redirect = await submit(await pair(), "allow", {}, "rotate");
   const code = new URL(redirect.headers.get("location")).searchParams.get("code");
   const tokens = await exchangeAuthorization(issuer, {
     ...options,
@@ -531,16 +547,64 @@ test("official MCP SDK discovers both metadata documents and completes PKCE and 
   const renewed = await refreshAuthorization(issuer, { ...options, refreshToken: tokens.refresh_token });
   assert.equal(renewed.scope, "imdot offline_access");
   assert.equal((await call(renewed.access_token)).status, 200);
-  const single = await flow(await authorize({ scope: "imdot" }));
+  const regular = await authorize({ scope: "imdot" });
+  const page = await regular.clone().text();
+  assert.match(page, /value="permanent" selected>长期有效，直到撤销/);
+  assert.match(page, /pnpm run revoke/);
+  assert.doesNotMatch(page, /value="rotate"/);
+  const single = await flow(regular);
   const one = await single(await pair());
-  const short = await exchangeAuthorization(issuer, {
+  const persistent = await exchangeAuthorization(issuer, {
     ...options,
     authorizationCode: new URL(one.headers.get("location")).searchParams.get("code"),
     codeVerifier: verifier,
     redirectUri: callback,
   });
-  assert.equal(short.scope, "imdot");
-  assert.equal(short.refresh_token, undefined);
+  assert.equal(persistent.scope, "imdot");
+  assert.equal(persistent.refresh_token, undefined);
+  assert.equal(persistent.expires_in, undefined);
+  assert.equal((await call(persistent.access_token)).status, 200);
+});
+
+test("ChatGPT 默认永久配对，令牌响应不含到期时间和刷新凭据，重启后仍可撤销", async (t) => {
+  const { file, form, start, server, flow, pair, call, exchange, authorize, refresh } = await fixture(t);
+  const submit = async (duration) =>
+    (await flow(await authorize({ scope: "imdot" })))(await pair(), "allow", {}, duration);
+  for (const invalid of ["rotate", "unknown"]) assert.equal((await submit(invalid)).status, 400);
+  const retry = await (await flow(await authorize({ scope: "imdot" })))("bad", "allow", {}, "short");
+  assert.match(await retry.text(), /value="short" selected/);
+  const result = await submit("permanent");
+  assert.equal(result.status, 303);
+  const code = new URL(result.headers.get("location")).searchParams.get("code");
+  await server.stop();
+  const restarted = await start();
+  const tokens = await (await exchange(code)).json();
+  assert.deepEqual(Object.keys(tokens).sort(), ["access_token", "scope", "token_type"]);
+  assert.equal(tokens.scope, "imdot");
+  assert.equal((await exchange(code)).status, 400);
+  assert.equal((await refresh(tokens.access_token)).status, 400);
+  const store = new Grants(loadConfig(file));
+  t.after(() => store.close());
+  assert.equal(store.status.permanent, 1);
+  assert.equal(store.status.renewable, 0);
+  assert.equal(store.status.activeAccess, 1);
+  assert.equal(store.status.firstExpiry, undefined);
+  assert.equal(store.status.nextAccessExpiry, undefined);
+  assert.ok(store.status.recent.issuedPermanent);
+  assert.equal((await call(tokens.access_token)).status, 200);
+  await restarted.stop();
+  const last = await start();
+  assert.equal((await call(tokens.access_token)).status, 200);
+  const revoked = await form("revoke", { token: tokens.access_token, client_id: client });
+  assert.equal(revoked.status, 200);
+  assert.equal((await call(tokens.access_token)).status, 401);
+  assert.equal(store.status.sessions, 0);
+  assert.equal(store.status.permanent, 0);
+  assert.ok(store.status.recent.revokedByClient);
+  assert.ok(!JSON.stringify([last.capture, restarted.capture, store.status]).includes(tokens.access_token));
+  assert.ok(
+    !readFileSync(join(dirname(file), ".imdot", "authorization.sqlite")).includes(tokens.access_token),
+  );
 });
 
 test("public endpoint doctor exercises a TLS proxy without credentials or platform calls and refuses redirects", async (t) => {
@@ -602,7 +666,7 @@ test("public endpoint doctor exercises a TLS proxy without credentials or platfo
   assert.equal((await child(t, "doctor", file, ["--offline", "--remote"]).done).code, 1);
 });
 
-test("owner may shorten a renewable request and the client can drop offline access while refreshing", async (t) => {
+test("仅本次访问请求 imdot 时仍轮换刷新令牌，所有者指定的短期授权始终不可续期", async (t) => {
   const { file, flow, pair, approve, exchange, refresh, call } = await fixture(t);
   const store = new Grants(loadConfig(file));
   t.after(() => store.close());
@@ -613,19 +677,33 @@ test("owner may shorten a renewable request and the client can drop offline acce
   ).json();
   assert.equal(short.scope, "imdot");
   assert.equal(short.refresh_token, undefined);
+  assert.equal(short.expires_in, 3600);
   assert.equal(store.status.renewable, 0);
   assert.equal(store.status.sessions, 1);
-  const tokens = await (await exchange((await approve()).code)).json();
+  const tokens = await (await exchange((await approve("rotate")).code)).json();
   assert.ok(tokens.refresh_token);
   assert.equal(store.status.renewable, 1);
+  const grant = store.authenticate("Bearer " + tokens.access_token);
+  const deadline = store.expiresAt(grant);
+  const bad = await refresh(tokens.refresh_token, { scope: "imdot unknown" });
+  assert.equal((await bad.json()).error, "invalid_scope");
   const reduced = await (await refresh(tokens.refresh_token, { scope: "imdot" })).json();
   assert.equal(reduced.scope, "imdot");
-  assert.equal(reduced.refresh_token, undefined);
+  assert.ok(reduced.refresh_token);
+  assert.notEqual(reduced.refresh_token, tokens.refresh_token);
   assert.equal(store.status.sessions, 2);
-  assert.equal(store.status.renewable, 0);
+  assert.equal(store.status.renewable, 1);
   assert.equal((await call(reduced.access_token)).status, 200);
   assert.equal((await call(tokens.access_token)).status, 401);
+  const next = await (await refresh(reduced.refresh_token)).json();
+  assert.equal(next.scope, "imdot offline_access");
+  assert.ok(next.refresh_token);
+  assert.equal(store.authenticate("Bearer " + next.access_token), grant);
+  assert.equal(store.expiresAt(grant), deadline);
+  assert.equal(store.status.refreshes, 2);
   assert.equal((await refresh(tokens.refresh_token)).status, 400);
+  assert.equal((await call(next.access_token)).status, 401);
+  assert.equal((await refresh(next.refresh_token)).status, 400);
   assert.equal((await call(short.access_token)).status, 200);
 });
 
@@ -647,7 +725,7 @@ test("自定义客户端在运行中注册，Basic 与 POST 均需密钥，授�
     "none",
   ]);
   const submit = await flow(await authorize({ client_id }));
-  const result = await submit(await pair());
+  const result = await submit(await pair(), "allow", {}, "rotate");
   const code = new URL(result.headers.get("location")).searchParams.get("code");
   assert.equal((await exchange(code)).status, 400);
   for (const fields of [
@@ -735,7 +813,7 @@ test("备用客户端损坏时 CIMD 仍能发现、配对、续期和撤销，�
   const rejected = await pending(await pair());
   assert.equal(rejected.status, 400);
   assert.equal((await rejected.json()).error, "invalid_client");
-  const tokens = await (await exchange((await approve()).code)).json();
+  const tokens = await (await exchange((await approve("rotate")).code)).json();
   assert.ok(tokens.refresh_token);
   const invalid = await refresh(tokens.refresh_token, { client_id, client_secret });
   assert.equal(invalid.status, 400);
@@ -765,7 +843,7 @@ test("短期授权限制订阅的 refreshBefore，长期授权不会因一小时
   const verifier = "p".repeat(43);
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   function issue(offline) {
-    const code = grants.approve(grants.pair(), challenge, offline);
+    const code = grants.approve(grants.pair(), challenge, offline ? "rotate" : "short");
     const tokens = grants.exchange(code, verifier);
     return { id: grants.authenticate("Bearer " + tokens.access_token), tokens };
   }
@@ -799,6 +877,14 @@ test("短期授权限制订阅的 refreshBefore，长期授权不会因一小时
   assert.equal(service.status.subscriptions, 1);
   assert.equal(service.status.suspended, 0);
   assert.equal(grants.authenticate("Bearer " + long.tokens.access_token), undefined);
-  assert.ok(grants.refresh(long.tokens.refresh_token, true));
-  assert.equal(await subscribe(long, "long"), now + 3600_000);
+  const next = grants.refresh(long.tokens.refresh_token, "imdot");
+  assert.ok(next.refresh_token);
+  assert.equal(await subscribe(long, "long"), now + 86400_000);
+  now += 3600_000;
+  assert.equal(service.status.subscriptions, 1);
+  assert.equal(grants.authenticate("Bearer " + next.access_token), undefined);
+  const again = grants.refresh(next.refresh_token, "imdot");
+  assert.equal(grants.authenticate("Bearer " + again.access_token), long.id);
+  assert.equal(again.scope, "imdot");
+  assert.ok(again.refresh_token);
 });

@@ -8,7 +8,7 @@ import { z } from "zod";
 import type { Context } from "../config.js";
 import { readText } from "../ipc.js";
 import { log, PublicError } from "../errors.js";
-import { Grants, randomId } from "./store.js";
+import { Grants, randomId, type GrantDuration } from "./store.js";
 import { consent } from "./page.js";
 import { readDocument } from "./document.js";
 
@@ -93,7 +93,7 @@ export class ChatGptAuth {
     this.challenge =
       'Bearer resource_metadata="' +
       this.origin +
-      '/.well-known/oauth-protected-resource/mcp", scope="imdot offline_access"';
+      '/.well-known/oauth-protected-resource/mcp", scope="imdot"';
   }
 
   // Loading a backup registration must not be a dependency of the public
@@ -136,7 +136,7 @@ export class ChatGptAuth {
     res.end();
   }
 
-  private page(res: ServerResponse, flow: Flow, retry = false, short = false) {
+  private page(res: ServerResponse, flow: Flow, retry = false, duration: GrantDuration = "permanent") {
     const nonce = randomId();
     this.flows.set(nonce, flow);
     res.setHeader(
@@ -150,7 +150,7 @@ export class ChatGptAuth {
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "same-origin",
     });
-    res.end(consent(nonce, retry, flow.offline, short, !!this.ctx.config.notifications));
+    res.end(consent(nonce, retry, flow.offline, duration, !!this.ctx.config.notifications));
   }
 
   private async authorize(res: ServerResponse, query: string) {
@@ -207,14 +207,16 @@ export class ChatGptAuth {
       if (current?.client_id !== flow.client || current.redirect_uri !== flow.callback)
         return json(res, 400, { error: "invalid_client" });
     }
-    const short = p.duration === "short";
+    const duration = p.duration || "permanent";
+    if (duration !== "permanent" && duration !== "short" && !(flow.offline && duration === "rotate"))
+      return json(res, 400, { error: "invalid_request" });
     const code = this.grants.approve(
       p.pair?.trim() ?? "",
       flow.challenge,
-      flow.offline && !short,
+      duration,
       binding(flow.client, flow.callback),
     );
-    if (!code) return this.page(res, flow, true, short);
+    if (!code) return this.page(res, flow, true, duration);
     res.setHeader("Set-Cookie", cookieName + "=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
     this.result(res, flow.callback, flow.state, { code });
   }
@@ -236,7 +238,12 @@ export class ChatGptAuth {
     } else if (p.grant_type === "refresh_token") {
       if (!p.refresh_token || !codeFormat.test(p.refresh_token))
         return json(res, 400, { error: "invalid_grant" });
-      tokens = this.grants.refresh(p.refresh_token, p.scope === "imdot", client);
+      const scope = !p.scope
+        ? undefined
+        : p.scope.includes("offline_access")
+          ? "imdot offline_access"
+          : "imdot";
+      tokens = this.grants.refresh(p.refresh_token, scope, client);
     } else return json(res, 400, { error: "unsupported_grant_type" });
     return tokens ? json(res, 200, tokens) : json(res, 400, { error: "invalid_grant" });
   }
@@ -257,7 +264,7 @@ export class ChatGptAuth {
             resource: this.resource,
             resource_name: "imdot",
             authorization_servers: [this.origin],
-            scopes_supported: scopes,
+            scopes_supported: ["imdot"],
             bearer_methods_supported: ["header"],
           }),
         );

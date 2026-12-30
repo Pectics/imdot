@@ -23,7 +23,7 @@ function openGrants(t, file) {
 }
 
 function issue(grants, offline = true) {
-  const code = grants.approve(grants.pair(), challenge, offline);
+  const code = grants.approve(grants.pair(), challenge, offline ? "rotate" : "short");
   const tokens = grants.exchange(code, verifier);
   const id = grants.authenticate("Bearer " + tokens.access_token);
   assert.ok(id);
@@ -39,16 +39,18 @@ test("授权统计区分访问令牌与长期授权，按权限和有效期隔�
   const expires = new Date(now + 3600_000).toISOString();
   const { tokens, id } = issue(store);
   const binding = "private-client-binding";
-  const custom = store.exchange(store.approve(store.pair(), challenge, true, binding), verifier, binding);
+  const custom = store.exchange(store.approve(store.pair(), challenge, "rotate", binding), verifier, binding);
   const short = issue(store, false);
   assert.deepEqual(store.status, {
     sessions: 3,
+    permanent: 0,
     renewable: 2,
     firstExpiry: expires,
     clients: { cimd: 2, provided: 1 },
     activeAccess: 3,
     nextAccessExpiry: expires,
     refreshes: 0,
+    recent: { issuedTemporary: new Date(now).toISOString(), issuedRenewable: new Date(now).toISOString() },
   });
   now += 3600_000;
   assert.equal(store.active(short.id), false);
@@ -67,12 +69,113 @@ test("授权统计区分访问令牌与长期授权，按权限和有效期隔�
   const other = openGrants(t, file);
   assert.equal(other.status.sessions, 0);
   assert.equal(other.status.refreshes, 0);
+  assert.equal(other.status.otherConfigSessions, 2);
+  assert.equal(other.status.recent, undefined);
+  assert.equal(store.status.recent.expiredTemporary, expires);
   store.revoke(rotated.access_token);
+  assert.equal(store.status.recent.revokedByClient, new Date(now).toISOString());
   assert.deepEqual(store.status.clients, { cimd: 0, provided: 1 });
   assert.equal(store.status.refreshes, 0);
   now += 90 * 86400_000;
   assert.equal(store.status.sessions, 0);
   assert.equal(store.status.firstExpiry, undefined);
+  assert.equal(store.status.recent, undefined);
+});
+
+test("默认授权跨过一小时、90 天和十年仍有效，权限隔离和本机撤销仍生效", (t) => {
+  const config = { version: 1, mcp: { transport: "http", publicOrigin } };
+  const file = configFile(t, config);
+  const original = openGrants(t, file);
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const tokens = original.exchange(original.approve(original.pair(), challenge), verifier);
+  const auth = "Bearer " + tokens.access_token;
+  const id = original.authenticate(auth);
+  assert.ok(id);
+  assert.equal(original.expiresAt(id), true);
+  const short = issue(original, false);
+  const rotating = issue(original);
+  assert.equal(original.status.firstExpiry, new Date(start + 3600_000).toISOString());
+  for (const elapsed of [3600_000, 90 * 86400_000, 3653 * 86400_000]) {
+    now = start + elapsed;
+    const fresh = openGrants(t, file);
+    assert.equal(fresh.authenticate(auth), id);
+    assert.equal(fresh.status.permanent, 1);
+    assert.equal(fresh.status.activeAccess, 1);
+    assert.equal(fresh.status.nextAccessExpiry, undefined);
+    assert.equal(fresh.active(short.id), false);
+    assert.equal(fresh.active(rotating.id), elapsed < 90 * 86400_000);
+  }
+  assert.equal(original.status.firstExpiry, undefined);
+  assert.equal(original.status.sessions, 1);
+  writeFileSync(file, JSON.stringify({ ...config, snowluma: { url: "ws://127.0.0.1", selfId: self } }));
+  const other = openGrants(t, file);
+  assert.equal(other.authenticate(auth), undefined);
+  assert.equal(other.status.otherConfigSessions, 1);
+  assert.equal(other.active(id), false);
+  Grants.revokeDirectory(loadConfig(file));
+  assert.equal(original.authenticate(auth), undefined);
+  assert.equal(original.active(id), false);
+  assert.equal(other.status.otherConfigSessions, undefined);
+});
+
+test("升级时保留旧授权和待交换授权码的原期限", (t) => {
+  const file = configFile(t, { version: 1, mcp: { transport: "http", publicOrigin } });
+  const ctx = loadConfig(file);
+  const old = new Grants(ctx);
+  const temporary = issue(old, false);
+  const rotating = issue(old);
+  const code = old.approve(old.pair(), challenge, "short");
+  old.close();
+  openPrivateDb(
+    ctx,
+    "authorization.sqlite",
+    `
+    ALTER TABLE codes DROP COLUMN permanent;
+    ALTER TABLE grants DROP COLUMN permanent;
+    DROP TABLE grant_activity;`,
+  ).close();
+  const next = openGrants(t, file);
+  assert.equal(next.status.permanent, 0);
+  assert.equal(next.status.renewable, 1);
+  assert.equal(next.authenticate("Bearer " + temporary.tokens.access_token), temporary.id);
+  assert.equal(next.exchange(code, verifier).expires_in, 3600);
+  assert.ok(next.refresh(rotating.tokens.refresh_token).refresh_token);
+  assert.equal(next.status.permanent, 0);
+  assert.equal(next.status.sessions, 3);
+});
+
+test("空闲后按工具范围刷新，跨进程轮换不延长 90 天上限", (t) => {
+  const file = configFile(t, { version: 1, mcp: { transport: "http", publicOrigin } });
+  const first = openGrants(t, file);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const { id, tokens } = issue(first);
+  const deadline = now + 90 * 86400_000;
+  now += 12 * 3600_000;
+  assert.equal(first.status.activeAccess, 0);
+  assert.equal(first.status.renewable, 1);
+  const next = openGrants(t, file);
+  const scoped = next.refresh(tokens.refresh_token, "imdot");
+  assert.equal(scoped.scope, "imdot");
+  assert.equal(scoped.expires_in, 3600);
+  assert.equal(first.authenticate("Bearer " + scoped.access_token), id);
+  assert.equal(first.expiresAt(id), deadline);
+  assert.equal(first.status.recent.refreshedImdotOnly, new Date(now).toISOString());
+  now = deadline - 30_000;
+  const final = first.refresh(scoped.refresh_token, "imdot offline_access");
+  assert.equal(final.scope, "imdot offline_access");
+  assert.equal(final.expires_in, 30);
+  assert.equal(next.status.recent.refreshedWithOffline, new Date(now).toISOString());
+  assert.equal(next.status.nextAccessExpiry, new Date(deadline).toISOString());
+  now = deadline;
+  assert.equal(next.authenticate("Bearer " + final.access_token), undefined);
+  assert.equal(next.refresh(final.refresh_token), undefined);
+  assert.equal(first.status.sessions, 0);
+  const reopened = openGrants(t, file);
+  assert.equal(reopened.status.recent.expiredRenewable, new Date(deadline).toISOString());
+  assert.equal(reopened.status.recent.refreshedImdotOnly, undefined);
 });
 
 test("打开缺少 issuer 列的旧授权库后，仍可配对、轮换和撤销", (t) => {
@@ -105,6 +208,7 @@ test("切回本机模式后，所有者仍能撤销本目录的授权、待交�
 
   writeFileSync(file, JSON.stringify({ version: 1 }));
   const result = await child(t, "revoke", file).done;
+  assert.equal(grants.status.recent, undefined);
   assert.deepEqual(
     {
       exit: result.code,
@@ -159,6 +263,8 @@ for (const replay of [false, true]) {
     });
     assert.equal(response.status, replay ? 400 : 200);
     if (replay) assert.equal((await response.json()).error, "invalid_grant");
+    assert.ok(original.status.recent[replay ? "revokedOnReuse" : "revokedByClient"]);
+    assert.deepEqual(Object.keys(current.status.recent), ["issuedRenewable"]);
     assert.ok(current.active(other.id));
     events.dispatch(decodeMessage(incoming(-1, "撤销后"), self));
     await events.drain(1000);

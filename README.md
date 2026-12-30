@@ -29,6 +29,8 @@ stdio 和 Streamable HTTP 都支持 MCP `2026-07-28` 的 `server/discover` 和�
 
 **从旧版升级**　原有 v1 配置、订阅 ID、Microsoft 授权和 SMTP 设置继续可用。HTTP 默认校验 Bearer。ChatGPT 远程模式需单独选择，不能直接将本机 Bearer 填入 ChatGPT。省略 `snowluma.reads` 时保留原有 53 项基础读取权限。QQ 扩展读取需在向导核对页选择。Telegram 的读取默认值不变。新写操作默认关闭。[升级说明](docs/deployment.md#升级与回退)
 
+**ChatGPT 经常要求重新连接？** 新配对默认[长期有效，直到撤销](docs/chatgpt.md#完成配对)，基础授权范围只需 `imdot`。旧授权保留原期限。若之前只有一小时授权，升级后从原插件重新配对一次即可。长期令牌不会自动过期，怀疑泄露时请运行 `pnpm run revoke` 撤销所有远程连接。
+
 **ChatGPT 里 CIMD 显示不可用？** 先保持服务运行，在另一终端执行 `pnpm run doctor --remote --client-mode cimd`。确认公网发现成功后重新打开高级 OAuth 设置。imdot 支持 CIMD，DCR 显示不可用是正常的。只有客户端确实要求固定凭据时才需要[自定义客户端](docs/chatgpt.md#仅用户自定义-oauth-客户端可选)。
 
 ## 首次使用

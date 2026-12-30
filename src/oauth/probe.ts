@@ -31,7 +31,6 @@ export async function probePublic(ctx: Context, mode: ClientMode = "auto") {
   const { randomId } = await import("./store.js");
   const resource = origin + "/mcp";
   const metadata = origin + "/.well-known/oauth-protected-resource/mcp";
-  const scopes = ["imdot", "offline_access"];
   let stage = "公网 HTTPS 与 /mcp";
   const request = async (url: string, options: RequestInit = {}) => {
     const response = await fetch(url, {
@@ -86,9 +85,9 @@ export async function probePublic(ctx: Context, mode: ClientMode = "auto") {
       await readDocument(await request(origin + "/.well-known/oauth-authorization-server")),
     );
     if (
-      !scopes.every(
-        (scope) => info.scopes_supported?.includes(scope) && doc.scopes_supported?.includes(scope),
-      ) ||
+      !info.scopes_supported?.includes("imdot") ||
+      !doc.scopes_supported?.includes("imdot") ||
+      !doc.scopes_supported?.includes("offline_access") ||
       !doc.grant_types_supported?.includes("refresh_token")
     )
       throw new PublicError(
@@ -123,7 +122,7 @@ export async function probePublic(ctx: Context, mode: ClientMode = "auto") {
       redirect_uri,
       response_type: "code",
       resource,
-      scope: scopes.join(" "),
+      scope: "imdot",
       code_challenge_method: "S256",
       code_challenge: randomId(),
       state: randomId(),

@@ -63,6 +63,8 @@
 
 ## 升级与回退
 
+启用[长期 OAuth 授权](chatgpt.md#完成配对)时，请同时升级常驻进程、HTTP 前端和用于配对的 CLI。新版本读取旧授权时保留原有效期。旧版不识别长期授权，混用旧版进程或回退时可能将它清理，之后需重新配对。
+
 1. 在独立的源码目录运行 `pnpm install --frozen-lockfile --ignore-scripts`、`pnpm run check`、`pnpm test`。保留上一版源码、锁文件和原始私有配置。不要将真实凭据复制到测试目录。
 2. 用新 CLI 对原始配置运行 `doctor --offline` 和 `catalog`。v1 旧配置可直接加载。从 0.4 升级到 0.5 时，省略 `snowluma.reads` 仍提供 53 项基础读取。需要[扩展读取](snowluma-actions.md)时在向导核对页添加，显式列表保持不变。所有写操作仍逐项授权。先确认 `events.pendingRemovals` 为零，再停止旧服务。
 3. 停机后将 `imdot.json`、`.env`、`.imdot/` 作为同一私有备份加密保管，跳过临时 socket。订阅文件含筛选条件、回调地址和密钥。授权缓存与密钥都须保护。保持旧服务停止，先启动新 daemon，再启动对应版本的 MCP 前端，或仅用 `start` 合并启动。

@@ -154,7 +154,9 @@ export async function startMcp(
         if (req.headers.origin !== undefined) return reject(res, 403, -32600, "仅允许非浏览器 MCP 客户端。");
         const grant = auth?.grants.authenticate(req.headers.authorization);
         if (!(expected ? authorized(req.headers.authorization, expected) : grant)) {
-          res.setHeader("WWW-Authenticate", auth?.challenge ?? 'Bearer realm="imdot"');
+          const challenge = auth?.challenge ?? 'Bearer realm="imdot"';
+          const invalid = auth && /^Bearer /i.test(req.headers.authorization ?? "");
+          res.setHeader("WWW-Authenticate", invalid ? challenge + ', error="invalid_token"' : challenge);
           return reject(res, 401, -32600, auth ? "需要 ChatGPT OAuth 授权。" : "需要 Bearer 凭据。");
         }
         if (req.method !== "POST") {
