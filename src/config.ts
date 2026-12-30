@@ -140,6 +140,7 @@ export const configSchema = z
         platforms: notificationPlatforms.describe("所选平台的所有入站会话默认通知，允许 Dot 调整免打扰"),
         email: emailSchema.optional().describe("与 Mandatory 同时启用时省略，复用 mandatory.email"),
         includeText: z.boolean().optional().describe("仅覆盖自主通知的正文和名称预览，省略时沿用邮箱设置"),
+        includeMedia: z.boolean().optional().describe("在自主通知中内嵌图片缩略图和视频封面，默认关闭"),
         timeZone: timeZone.optional().describe("通知中心的显示时区，默认 Asia/Shanghai"),
       })
       .optional(),

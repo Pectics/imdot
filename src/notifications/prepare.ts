@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { Config } from "../config.js";
 import { granted } from "../snowluma/extended/index.js";
 import type { PreviewQuery, SnowLumaConnection } from "../snowluma/connection.js";
+import { qqThumbnail } from "../snowluma/media.js";
 import { forwardNodes } from "../snowluma/preview.js";
 import { excerpt } from "./display.js";
 import type { DigestView } from "./digest.js";
@@ -47,9 +48,15 @@ async function run(jobs: Job[], parent: AbortSignal) {
   }
 }
 
-export function prepareDigest(view: DigestView, config: Config, sources: PreviewSources) {
+export function prepareDigest(
+  view: DigestView,
+  config: Config,
+  sources: PreviewSources,
+  stats: { rendered: number; unavailable: number },
+) {
   const forwards: Job[] = [];
   const names: Job[] = [];
+  const media: Job[] = [];
   const qq = sources.qq;
   function lookup(jobs: Job[], query: PreviewQuery, apply: (result: unknown) => void) {
     if (!qq || !config.snowluma || !granted(config.snowluma, query.action) || jobs.length >= 4) return;
@@ -59,6 +66,24 @@ export function prepareDigest(view: DigestView, config: Config, sources: Preview
     });
   }
 
+  for (const group of view.groups) {
+    for (const chat of group.chats)
+      for (const item of chat.items) {
+        const refs = item.media;
+        // Unselected signed references have no place in the waiting mail queue.
+        delete item.media;
+        if (!config.notifications?.includeMedia || !refs) continue;
+        for (const [index, ref] of refs.entries()) {
+          if (media.length >= 4) break;
+          if (ref.fileId && (!config.snowluma || !granted(config.snowluma, "download_file_image_stream")))
+            delete ref.fileId;
+          media.push(async (signal) => {
+            const content = await qqThumbnail(ref, qq, signal);
+            if (!signal.aborted && content) item.thumbnails[index] = { type: ref.type, content };
+          });
+        }
+      }
+  }
   for (const group of view.groups) {
     if (group.platform !== "snowluma") continue;
     for (const chat of group.chats) {
@@ -108,10 +133,14 @@ export function prepareDigest(view: DigestView, config: Config, sources: Preview
     }
   }
 
-  const jobs = [...forwards, ...names];
+  const jobs = [...forwards, ...media, ...names];
   if (jobs.length)
     return async (signal: AbortSignal) => {
       await run(jobs, signal);
-      return render(view);
+      const content = render(view);
+      const rendered = content.rich?.images.length ?? 0;
+      stats.rendered += rendered;
+      stats.unavailable += media.length - rendered;
+      return content;
     };
 }

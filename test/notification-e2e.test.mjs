@@ -1,3 +1,4 @@
+import { ffmpeg, png } from "./preview-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
@@ -35,6 +36,7 @@ async function fixture(
     oauth = false,
     includeText = true,
     digestPreview,
+    includeMedia,
     reads = [],
   } = {},
 ) {
@@ -61,6 +63,7 @@ async function fixture(
       : {}),
     notifications: {
       includeText: digestPreview,
+      includeMedia,
       platforms: bot ? ["snowluma", "telegram"] : ["snowluma"],
       ...(!owner ? { email } : {}),
     },
@@ -402,30 +405,41 @@ test("status distinguishes pending preview changes without losing the daemon or 
   assert.notEqual(loadConfig(f.file).fingerprint, f.ctx.fingerprint);
 });
 
-test("Microsoft Graph receives a 50-character notification preview while owner mail stays metadata-only", async (t) => {
+async function graphNotifications(t, media = false) {
   t.mock.method(console, "log", () => {});
   const graph = microsoft(t);
   graph.expired = false;
   const login = await authorizeMicrosoft(clientId, "device");
   const file = configFile(t, {
     version: 1,
-    snowluma: { url: "ws://127.0.0.1:1", selfId: self, events: false },
+    snowluma: { url: "ws://127.0.0.1:1", selfId: self, events: false, reads: ["download_file_image_stream"] },
     mandatory: {
       email: { provider: "microsoft", accountId: login.accountId, clientId, owner, dot, includeText: false },
       rules: [{ message_type: "private" }],
     },
-    notifications: { platforms: ["snowluma"], includeText: true },
+    notifications: { platforms: ["snowluma"], includeText: true, includeMedia: media },
   });
   const ctx = loadConfig(file);
   const key = randomBytes(32).toString("base64url");
   writeFileSync(join(dirname(file), ".env"), cacheKeyName + "=" + key);
   commit([encryptedCache(ctx, login, login.cache, key)]);
   const mandatory = new MandatoryEmail(ctx, ctx.config.mandatory);
-  const notifications = new Notifications(ctx, mandatory);
+  const notifications = new Notifications(ctx, mandatory, {
+    qq: {
+      async readPreview() {
+        return { base64: png.toString("base64") };
+      },
+    },
+  });
   t.after(() => {
     notifications.close();
     mandatory.close();
   });
+  return { notifications, mandatory, graph };
+}
+
+test("Microsoft Graph receives a 50-character notification preview while owner mail stays metadata-only", async (t) => {
+  const { notifications, mandatory, graph } = await graphNotifications(t);
   const prefix = "只在通知中心中显示".padEnd(50, "文");
   const event = decodeEvent(incoming(78, prefix + "不发送的尾部", true), self);
   mandatory.dispatch(event);
@@ -520,3 +534,109 @@ test("oversized forward lookup falls back without dropping the QQ session or ret
   assert.match(mailText(f.mail.mails[0]), /消息 ID -712.*\[合并转发\]/);
   assert.doesNotMatch(mailText(f.mail.mails[0]) + JSON.stringify(service.capture), /too-large|zzzzz/);
 });
+
+test(
+  "SMTP accepts a CID thumbnail from isolated SnowLuma cache frames without exposing the cache ID",
+  ffmpeg,
+  async (t) => {
+    const f = await fixture(t, {
+      includeText: false,
+      includeMedia: true,
+      owner: true,
+      reads: ["download_file_image_stream"],
+    });
+    const service = await f.start();
+    f.snow.respond = ({ action, params, echo }, _, ws) => {
+      assert.equal(action, "download_file_image_stream");
+      assert.deepEqual(params, { file_id: "only-cached.png" });
+      const send = (data) =>
+        ws.send(JSON.stringify({ stream: "stream-action", status: "ok", retcode: 0, echo, data }));
+      const file_name = "sensitive-name.png";
+      const data = png.toString("base64");
+      send({ type: "stream", data_type: "file_info", file_size: png.length, file_name, chunk_size: 65536 });
+      send({
+        type: "stream",
+        data_type: "file_chunk",
+        index: 0,
+        data,
+        base64_size: data.length,
+        size: png.length,
+        progress: 100,
+      });
+      send({
+        type: "response",
+        data_type: "file_complete",
+        file_name,
+        total_chunks: 1,
+        total_bytes: png.length,
+        message: "complete",
+      });
+    };
+    const p = incoming(-741, "text-is-off");
+    f.snow.send({
+      ...p,
+      group_name: "name-is-off",
+      message: [...p.message, { type: "image", data: { file: "only-cached.png" } }],
+    });
+    await until(
+      async () => (await f.status()).notifications.delivery.accepted === 1 && f.mail.mails.length === 2,
+      "SMTP media digest",
+    );
+    const state = await f.status();
+    assert.equal(state.notifications.includeMedia, true);
+    assert.equal(state.notifications.includeText, false);
+    assert.deepEqual(state.notifications.thumbnails, { rendered: 1, unavailable: 0 });
+    const msg = f.mail.mails.find((m) => m.raw.includes("multipart/related"));
+    assert.ok(msg);
+    assert.deepEqual(msg.recipients, ["RCPT TO:<dot@example.invalid>"]);
+    const [text, html, image] = mimeParts(msg.raw);
+    assert.match(text.body, /消息 ID -741 .*图片.*图片缩略图/s);
+    assert.match(html.body, /消息 ID -741.*图片缩略图/s);
+    const cid = html.body.match(/src="cid:([^"]+)"/)[1];
+    assert.ok(image.head.includes("Content-ID: <" + cid + ">"));
+    assert.equal(image.type, "image/jpeg");
+    assert.equal(image.bytes.readUInt16BE(0), 0xffd8);
+    assert.ok(image.bytes.length <= 96 * 1024);
+    const owner = f.mail.mails.find((m) => m !== msg);
+    assert.doesNotMatch(owner.raw, /image\/jpeg|multipart/);
+    assert.doesNotMatch(
+      JSON.stringify([service.capture, state, text.body, html.body, image.head, mailText(owner)]),
+      /text-is-off|name-is-off|local-only|only-cached|sensitive-name/,
+    );
+  },
+);
+
+test(
+  "Graph uses inline JPEG attachments for rich digests and keeps Mandatory mail text-only",
+  ffmpeg,
+  async (t) => {
+    const { notifications, mandatory, graph } = await graphNotifications(t, true);
+    const packet = { ...incoming(-176, "<body-tag>&hello", true), sender: { nickname: "<nick>" } };
+    packet.message.push({ type: "video", data: { thumb: "private-video-thumb.jpg" } });
+    const event = decodeEvent(packet, self);
+    mandatory.dispatch(event);
+    notifications.dispatch(event, packet);
+    await until(() => graph.sent.length === 2, "Graph inline image");
+    const requests = graph.sent.map((options) => JSON.parse(options.body));
+    const { message: digest, saveToSentItems } = requests.find((r) => r.message.subject.includes("通知中心"));
+    const other = requests.find((r) => r.message !== digest).message;
+    assert.equal(saveToSentItems, true);
+    assert.deepEqual(digest.toRecipients, [{ emailAddress: { address: dot } }]);
+    assert.equal(digest.body.contentType, "HTML");
+    assert.equal(digest.attachments.length, 1);
+    const [pic] = digest.attachments;
+    assert.equal(pic["@odata.type"], "#microsoft.graph.fileAttachment");
+    assert.equal(pic.contentType, "image/jpeg");
+    assert.equal(pic.isInline, true);
+    assert.ok(pic.name.includes("-176"));
+    assert.ok(digest.body.content.includes('src="cid:' + pic.contentId + '"'));
+    assert.match(digest.body.content, /&lt;nick&gt;.*消息 ID -176.*&lt;body-tag&gt;&amp;hello.*视频封面/s);
+    assert.equal(Buffer.from(pic.contentBytes, "base64").readUInt16BE(0), 0xffd8);
+    assert.equal(other.body.contentType, "Text");
+    assert.equal(other.attachments, undefined);
+    assert.doesNotMatch(
+      JSON.stringify([other, digest.body, notifications.status]),
+      /private-video|<body-tag>|<nick>|base64/,
+    );
+  },
+);

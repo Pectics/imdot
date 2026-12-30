@@ -4,6 +4,7 @@ import type { IncomingEvent } from "../events/routing.js";
 import type { MailQueue } from "../mail-queue.js";
 import { OwnGroupMessages, qqNotification } from "../snowluma/notifications.js";
 import { mentionsBot, telegramNotification } from "../telegram/notifications.js";
+import { defaultTimeZone } from "./display.js";
 import { NotificationDigest } from "./digest.js";
 import { prepareDigest, type PreviewSources } from "./prepare.js";
 import { NotificationPreferences } from "./preferences.js";
@@ -18,6 +19,7 @@ export class Notifications {
   private readonly sent = new OwnGroupMessages();
   private readonly includeText: boolean;
   private muted = 0;
+  private readonly thumbnails = { rendered: 0, unavailable: 0 };
 
   constructor(
     private readonly ctx: Context,
@@ -32,7 +34,7 @@ export class Notifications {
       (content, view) =>
         this.delivery.enqueue(
           { ...outgoingMail(email, content), rich: content.rich },
-          prepareDigest(view, ctx.config, sources),
+          prepareDigest(view, ctx.config, sources, this.thumbnails),
         ),
       undefined,
       ctx.config.notifications?.timeZone,
@@ -46,6 +48,9 @@ export class Notifications {
   get status() {
     return {
       includeText: this.includeText,
+      includeMedia: this.ctx.config.notifications?.includeMedia === true,
+      timeZone: this.ctx.config.notifications?.timeZone ?? defaultTimeZone,
+      thumbnails: { ...this.thumbnails },
       muted: this.muted,
       digest: this.digest.status,
       delivery: this.delivery.status,
@@ -87,6 +92,7 @@ export class Notifications {
             this.includeText,
             this.sent,
             update,
+            notifications.includeMedia,
           );
     if (!card) {
       this.muted++;

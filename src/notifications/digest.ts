@@ -1,3 +1,4 @@
+import type { QQMedia } from "../snowluma/media.js";
 import type { ForwardPreview } from "../snowluma/preview.js";
 import { render } from "./render.js";
 import { digestTime, excerpt, line } from "./display.js";
@@ -10,6 +11,8 @@ export type Card = {
   author?: { name?: string; id: string };
   timestamp: string;
   sequence?: number;
+  messageId?: number;
+  media?: QQMedia[];
   forward?: ForwardPreview;
   qq?: { group_id?: number; user_id?: number };
   urgent: boolean;
@@ -97,6 +100,8 @@ class Batch {
       chatName: excerpt(card.chatName, 40),
       author: card.author && { name: excerpt(card.author.name, 32), id: line(card.author.id, 64) },
       sequence: card.sequence,
+      messageId: card.messageId,
+      media: card.media?.slice(0, 4).map((ref) => ({ ...ref })),
       qq: card.qq && { ...card.qq },
       forward: card.forward && { ...card.forward, lines: card.forward.lines.slice(0, 4) },
       urgent: card.urgent,
@@ -159,7 +164,11 @@ class Batch {
           title,
           total,
           urgent,
-          items: items.sort(timeline(items)).map((item) => ({ ...item, ...format(item.timestamp) })),
+          items: items.sort(timeline(items)).map((item) => ({
+            ...item,
+            ...format(item.timestamp),
+            thumbnails: new Array<{ type: "image" | "video"; content: Buffer }>(),
+          })),
         })),
       })),
     };
