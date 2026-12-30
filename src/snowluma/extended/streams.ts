@@ -130,16 +130,15 @@ export const cleanReceipt = z.object({
 });
 
 // Upstream applies the same path and URL resolution to both file and file_id.
+export const cachedMediaId = z
+  .string()
+  .min(1)
+  .max(1024)
+  .regex(/^(?!\.)(?!.*\.\.)[A-Za-z0-9_+={}.~-]+$/);
 const download = z
   .strictObject({
     file: uploaded.optional().describe("本次上传完成返回的 upload:// 引用，与 file_id 二选一"),
-    file_id: z
-      .string()
-      .min(1)
-      .max(1024)
-      .regex(/^(?!\.)(?!.*\.\.)[A-Za-z0-9_+={}.~-]+$/)
-      .optional()
-      .describe("当前账号消息段中的缓存媒体 ID，不能带目录或协议"),
+    file_id: cachedMediaId.optional().describe("当前账号消息段中的缓存媒体 ID，不能带目录或协议"),
     chunk_size: z
       .int()
       .min(1024)

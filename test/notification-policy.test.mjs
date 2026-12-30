@@ -113,3 +113,79 @@ test("Telegram preserves native topics and checks entities, captions and replies
   assert.equal(telegram({ text, has_protected_content: true }).preview, undefined);
   assert.equal(telegram({ text }, ordinary, false).preview, undefined);
 });
+
+test("QQ group cards override nicknames, preserve IDs and stay outside native payloads", () => {
+  const packet = {
+    ...incoming(-75, "打招呼"),
+    group_name: "摸鱼协会",
+    sender: { user_id: peer, nickname: "小林", card: "该群已被封禁" },
+  };
+  const build = (raw, include = true) =>
+    qqNotification(decodeEvent(raw, self), ordinary, include, undefined, raw);
+  const card = build(packet);
+  assert.equal(card.chatName, "摸鱼协会");
+  assert.deepEqual(card.author, { name: "该群已被封禁", id: "QQ " + peer });
+  assert.match(card.title, new RegExp(String(group)));
+  assert.match(card.reference, /消息 ID -75/);
+  assert.equal(card.sequence, 22);
+  assert.equal(build({ ...packet, sender: { nickname: "小林", card: " \r\n  " } }).author.name, "小林");
+  assert.equal(build({ ...packet, sender: { ...packet.sender, user_id: peer + 1 } }).author.name, undefined);
+  const dm = build({ ...incoming(-77, "私聊", true), sender: packet.sender });
+  assert.equal(dm.chatName, "小林");
+  assert.match(dm.title, new RegExp(String(peer)));
+  for (const value of [build(packet, false), decodeEvent(packet, self)])
+    assert.doesNotMatch(JSON.stringify(value), /摸鱼协会|该群已被封禁|小林/);
+});
+
+test("Telegram uses native sender identities, suppressing protected and metadata-only names", () => {
+  const update = {
+    update_id: 1,
+    message: {
+      message_id: 75,
+      chat: { id: -100, type: "supergroup", title: "群名" },
+      date: 1770000000,
+      from: { id: 55, first_name: "Alex", last_name: "Lee" },
+      text: "Hi",
+    },
+  };
+  function build(extra, include = true) {
+    const raw = { ...update, message: { ...update.message, ...extra } };
+    return telegramNotification(decodeUpdate(raw, botId), ordinary, include, false, raw);
+  }
+  assert.equal(build({}).chatName, "群名");
+  assert.deepEqual(build({}).author, { name: "Alex Lee", id: "发送者 55" });
+  const post = build({ sender_chat: { id: -101, title: "频道名" } });
+  assert.deepEqual(post.author, { name: "频道名", id: "代发 -101" });
+  assert.doesNotMatch(JSON.stringify(post), /Alex|55/);
+  for (const value of [build({}, false), build({ has_protected_content: true }), decodeUpdate(update, botId)])
+    assert.doesNotMatch(JSON.stringify(value), /群名|Alex|Lee/);
+});
+
+test("Telegram previews select photo sizes or video covers without reading protected, paid or spoiler media", () => {
+  const photo = (file_id, size) => ({ file_id, width: size, height: size });
+  const fields = {
+    message_id: 15,
+    from: { id: 5, first_name: "hidden" },
+    date: 1770000000,
+    chat: { id: -77, title: "hidden", type: "supergroup" },
+  };
+  const photos = [{ ...photo("large", 1280), file_size: 9000000 }, photo("small", 90), photo("medium", 320)];
+  function build(value, includeMedia = true) {
+    const raw = { update_id: 15, message: { ...fields, ...value } };
+    return telegramNotification(decodeUpdate(raw, botId), ordinary, false, false, raw, includeMedia);
+  }
+  const card = build({ photo: photos });
+  assert.deepEqual(card.media, [{ platform: "telegram", type: "image", fileId: "medium" }]);
+  assert.doesNotMatch(JSON.stringify(card), /large|small|hidden/);
+  assert.equal(build({ photo: photos }, false).media, undefined);
+  const video = { file_id: "original", thumbnail: photo("cover", 320) };
+  assert.deepEqual(build({ video }).media, [{ platform: "telegram", type: "video", fileId: "cover" }]);
+  assert.equal(build({ video: { file_id: "original" } }).media, undefined);
+  for (const options of [
+    { has_protected_content: true },
+    { has_media_spoiler: true },
+    { paid_media: {} },
+    { is_paid_post: true },
+  ])
+    assert.equal(build({ photo: photos, ...options }).media, undefined);
+});

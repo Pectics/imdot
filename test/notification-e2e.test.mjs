@@ -1,3 +1,4 @@
+import { ffmpeg, png } from "./preview-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
@@ -18,7 +19,7 @@ import { Grants } from "../dist/oauth/store.js";
 import { getSettings, setSettings } from "../dist/notifications/tools.js";
 import { configFile, child, connect, post, headers, freePort, until } from "./support.mjs";
 import { snowFixture, env, group, peer, self, incoming } from "./snowluma.mjs";
-import { localSmtp, mailText, password, webhook, key, verifySigned } from "./notifications.mjs";
+import { localSmtp, mailText, mimeParts, password, webhook, key, verifySigned } from "./notifications.mjs";
 import { localTls } from "./tls.mjs";
 import { botId, chatId, env as tgEnv } from "./telegram-fixture.mjs";
 
@@ -28,7 +29,16 @@ const ordinary = (id, text) => ({ ...incoming(id, text), message: [{ type: "text
 
 async function fixture(
   t,
-  { owner = false, events = false, bot = false, oauth = false, includeText = true, digestPreview } = {},
+  {
+    owner = false,
+    events = false,
+    bot = false,
+    oauth = false,
+    includeText = true,
+    digestPreview,
+    includeMedia,
+    reads = [],
+  } = {},
 ) {
   const cert = localTls(t);
   const mail = await localSmtp(t, cert.tls);
@@ -38,7 +48,7 @@ async function fixture(
   const config = {
     version: 1,
     mcp: { transport: "http", port, ...(oauth ? { publicOrigin: "https://test.example.invalid" } : {}) },
-    snowluma: { ...snow.config, reads: [], writes: [], events },
+    snowluma: { ...snow.config, reads, writes: [], events },
     ...(bot ? { telegram: { botId, polling: true, reads: [] } } : {}),
     ...(owner
       ? {
@@ -53,6 +63,7 @@ async function fixture(
       : {}),
     notifications: {
       includeText: digestPreview,
+      includeMedia,
       platforms: bot ? ["snowluma", "telegram"] : ["snowluma"],
       ...(!owner ? { email } : {}),
     },
@@ -63,6 +74,7 @@ async function fixture(
   async function start(extra = {}) {
     const service = child(t, "start", file, [], {
       ...env,
+      ...(includeMedia && { PATH: process.env.PATH }),
       ...(bot ? tgEnv : {}),
       IMDOT_SMTP_PASSWORD: password,
       NODE_OPTIONS: [
@@ -107,7 +119,11 @@ test("one event, two independent emails and a signed webhook; muting with MCP le
     return res.structuredContent;
   };
   assert.equal((await invoke(getSettings, address)).mandatory, "always");
-  f.snow.send(incoming(-301, "test-one"));
+  f.snow.send({
+    ...incoming(-301, "test-one"),
+    group_name: "闲聊小组",
+    sender: { card: "该群已被封禁", nickname: "昵称" },
+  });
   await until(async () => {
     const s = await f.status();
     return s.mandatory.accepted === 1 && s.notifications.delivery.accepted === 1 && s.events.accepted === 1;
@@ -119,6 +135,15 @@ test("one event, two independent emails and a signed webhook; muting with MCP le
     assert.deepEqual(m.recipients, ["RCPT TO:<dot@example.invalid>"]);
   }
   verifySigned(hook.events[0], result.body.result.id, key(4));
+  const bodies = f.mail.mails.map(mailText);
+  const digest = bodies.find((body) => body.includes("通知中心") || body.includes("【SnowLuma · QQ】"));
+  assert.match(digest, /"闲聊小组"（群 23456）/);
+  assert.match(digest, /"该群已被封禁"（QQ 34567） · @本人 · 消息 ID -301/);
+  assert.doesNotMatch(digest, /昵称/);
+  assert.doesNotMatch(
+    bodies.find((body) => body !== digest) + JSON.stringify(hook.events[0]),
+    /闲聊小组|该群已被封禁|昵称/,
+  );
   const changed = await invoke(setSettings, { ...address, mode: "muted", duration: null });
   assert.deepEqual(changed, { ...address, mode: "muted", expires_at: null, mandatory: "always" });
   f.snow.send(incoming(-302, "test-two"));
@@ -178,7 +203,7 @@ test("verified OAuth over HTTP can manage a single conversation without native w
   assert.equal(state.notifications.muted, 1);
   const text = mailText(f.mail.mails[0]);
   assert.match(text, /@本人.*-412/);
-  assert.doesNotMatch(text, /-411|silent|never-forward-private-text/);
+  assert.doesNotMatch(text, /-411|silent|never-forward-private-text|local-only/);
   assert.equal((await call(getSettings, {})).structuredContent.overrides.length, 1);
   grants.revoke(tokens.access_token);
   assert.equal((await post(f.port, "tools/call", command(getSettings, {}), auth)).status, 401);
@@ -360,18 +385,25 @@ for (const digestPreview of [true, false]) {
 test("status distinguishes pending preview changes without losing the daemon or reopening OAuth", async (t) => {
   const f = await fixture(t, { owner: true, includeText: false });
   const service = await f.start();
-  const saved = { ...f.config, notifications: { ...f.config.notifications, includeText: true } };
+  const saved = {
+    ...f.config,
+    notifications: { ...f.config.notifications, includeText: true, includeMedia: true, timeZone: "UTC" },
+  };
   writeFileSync(f.file, JSON.stringify(saved));
   assert.equal(loadConfig(f.file).fingerprint, f.ctx.fingerprint);
   const pending = await child(t, "status", f.file, ["--check"]).done;
   assert.equal(pending.code, 0);
   assert.equal(JSON.parse(pending.stdout).notifications.includeText, false);
   assert.match(pending.stderr, /正文预览尚未应用.*关闭/);
+  assert.match(pending.stderr, /缩略图设置尚未应用/);
+  assert.match(pending.stderr, /显示时区尚未应用/);
   await service.stop();
   await f.start();
   const active = await child(t, "status", f.file, ["--check"]).done;
   assert.equal(active.code, 0);
   assert.equal(JSON.parse(active.stdout).notifications.includeText, true);
+  assert.equal(JSON.parse(active.stdout).notifications.includeMedia, true);
+  assert.equal(JSON.parse(active.stdout).notifications.timeZone, "UTC");
   assert.doesNotMatch(active.stderr, /尚未应用/);
   const changed = {
     ...saved,
@@ -381,30 +413,41 @@ test("status distinguishes pending preview changes without losing the daemon or 
   assert.notEqual(loadConfig(f.file).fingerprint, f.ctx.fingerprint);
 });
 
-test("Microsoft Graph receives a 50-character notification preview while owner mail stays metadata-only", async (t) => {
+async function graphNotifications(t, media = false) {
   t.mock.method(console, "log", () => {});
   const graph = microsoft(t);
   graph.expired = false;
   const login = await authorizeMicrosoft(clientId, "device");
   const file = configFile(t, {
     version: 1,
-    snowluma: { url: "ws://127.0.0.1:1", selfId: self, events: false },
+    snowluma: { url: "ws://127.0.0.1:1", selfId: self, events: false, reads: ["download_file_image_stream"] },
     mandatory: {
       email: { provider: "microsoft", accountId: login.accountId, clientId, owner, dot, includeText: false },
       rules: [{ message_type: "private" }],
     },
-    notifications: { platforms: ["snowluma"], includeText: true },
+    notifications: { platforms: ["snowluma"], includeText: true, includeMedia: media },
   });
   const ctx = loadConfig(file);
   const key = randomBytes(32).toString("base64url");
   writeFileSync(join(dirname(file), ".env"), cacheKeyName + "=" + key);
   commit([encryptedCache(ctx, login, login.cache, key)]);
   const mandatory = new MandatoryEmail(ctx, ctx.config.mandatory);
-  const notifications = new Notifications(ctx, mandatory);
+  const notifications = new Notifications(ctx, mandatory, {
+    qq: {
+      async readPreview() {
+        return { base64: png.toString("base64") };
+      },
+    },
+  });
   t.after(() => {
     notifications.close();
     mandatory.close();
   });
+  return { notifications, mandatory, graph };
+}
+
+test("Microsoft Graph receives a 50-character notification preview while owner mail stays metadata-only", async (t) => {
+  const { notifications, mandatory, graph } = await graphNotifications(t);
   const prefix = "只在通知中心中显示".padEnd(50, "文");
   const event = decodeEvent(incoming(78, prefix + "不发送的尾部", true), self);
   mandatory.dispatch(event);
@@ -422,3 +465,186 @@ test("Microsoft Graph receives a 50-character notification preview while owner m
     assert.equal(r.message.toRecipients[0].emailAddress.address, dot);
   }
 });
+
+test("live QQ resource-only forwards enrich the selected SMTP digest without affecting owner mail or events", async (t) => {
+  const f = await fixture(t, {
+    owner: true,
+    reads: ["get_group_info", "get_forward_msg", "get_group_member_info"],
+  });
+  const service = await f.start();
+  const ids = [];
+  f.snow.respond = ({ action, params }, reply) => {
+    if (action === "get_group_info") {
+      assert.deepEqual(params, { group_id: group });
+      return reply({ group_id: group, group_name: "临时读到的群名" });
+    }
+    if (action === "get_group_member_info") {
+      assert.deepEqual(params, { group_id: group, user_id: peer });
+      return reply({ group_id: group, user_id: peer, card: "临时读到的群名片", nickname: "昵称" });
+    }
+    assert.equal(action, "get_forward_msg");
+    ids.push(params.id);
+    reply({
+      messages: Array.from({ length: 6 }, (_, i) => ({
+        sender: { nickname: "小白" },
+        message_id: 84006 + i,
+        message: [{ type: "text", data: { text: i >= 4 ? "隐藏尾部" : "第" + (i + 1) + "行" } }],
+      })),
+    });
+  };
+  const p = incoming(-702, "");
+  f.snow.send({
+    ...p,
+    sender: {},
+    message: [p.message[0], { type: "forward", data: { id: "private-resource-id" } }],
+  });
+  await until(
+    async () => (await f.status()).notifications.delivery.accepted === 1 && f.mail.mails.length === 2,
+    "forward digest",
+  );
+  const mime = f.mail.mails.find((m) => /multipart\/alternative/.test(m.raw));
+  assert.ok(mime);
+  const parts = mimeParts(mime.raw);
+  assert.deepEqual(
+    parts.map((p) => p.type),
+    ["text/plain", "text/html"],
+  );
+  for (const { body } of parts) {
+    assert.match(
+      body,
+      /临时读到的群名.*23456.*临时读到的群名片.*34567.*消息 ID -702.*小白的聊天记录.*第1行.*第4行.*查看 6 条转发消息/s,
+    );
+    assert.doesNotMatch(body, /隐藏尾部|84006|private-resource-id/);
+  }
+  assert.deepEqual(ids, ["private-resource-id"]);
+  const state = await f.status();
+  assert.equal(state.snowluma.connections, 1);
+  assert.equal(state.incoming, 1);
+  assert.equal(state.snowluma.pending, 0);
+  const owner = mailText(f.mail.mails.find((m) => m !== mime));
+  assert.doesNotMatch(
+    owner + JSON.stringify([state, service.capture]),
+    /临时读到|隐藏尾部|第1行|小白|private-resource-id/,
+  );
+});
+
+test("oversized forward lookup falls back without dropping the QQ session or retrying delivery", async (t) => {
+  const f = await fixture(t, { reads: ["get_forward_msg"] });
+  const service = await f.start();
+  f.snow.respond = (_, reply) => reply({ messages: [{ message: "z".repeat(4 * 1024 * 1024) }] });
+  f.snow.send({ ...incoming(-712, "", true), message: "[CQ:forward,id=too-large]" });
+  await until(async () => (await f.status()).notifications.delivery.accepted === 1, "fallback");
+  const state = await f.status();
+  assert.equal(state.ready, true);
+  assert.equal(state.snowluma.connections, 1);
+  assert.equal(state.snowluma.pending, 0);
+  assert.equal(f.mail.mails.length, 1);
+  assert.match(mailText(f.mail.mails[0]), /消息 ID -712.*\[合并转发\]/);
+  assert.doesNotMatch(mailText(f.mail.mails[0]) + JSON.stringify(service.capture), /too-large|zzzzz/);
+});
+
+test(
+  "SMTP accepts a CID thumbnail from isolated SnowLuma cache frames without exposing the cache ID",
+  ffmpeg,
+  async (t) => {
+    const f = await fixture(t, {
+      includeText: false,
+      includeMedia: true,
+      owner: true,
+      reads: ["download_file_image_stream"],
+    });
+    const service = await f.start();
+    f.snow.respond = ({ action, params, echo }, _, ws) => {
+      assert.equal(action, "download_file_image_stream");
+      assert.deepEqual(params, { file_id: "only-cached.png" });
+      const send = (data) =>
+        ws.send(JSON.stringify({ stream: "stream-action", status: "ok", retcode: 0, echo, data }));
+      const file_name = "sensitive-name.png";
+      const data = png.toString("base64");
+      send({ type: "stream", data_type: "file_info", file_size: png.length, file_name, chunk_size: 65536 });
+      send({
+        type: "stream",
+        data_type: "file_chunk",
+        index: 0,
+        data,
+        base64_size: data.length,
+        size: png.length,
+        progress: 100,
+      });
+      send({
+        type: "response",
+        data_type: "file_complete",
+        file_name,
+        total_chunks: 1,
+        total_bytes: png.length,
+        message: "complete",
+      });
+    };
+    const p = incoming(-741, "text-is-off");
+    f.snow.send({
+      ...p,
+      group_name: "name-is-off",
+      message: [...p.message, { type: "image", data: { file: "only-cached.png" } }],
+    });
+    await until(
+      async () => (await f.status()).notifications.delivery.accepted === 1 && f.mail.mails.length === 2,
+      "SMTP media digest",
+    );
+    const state = await f.status();
+    assert.equal(state.notifications.includeMedia, true);
+    assert.equal(state.notifications.includeText, false);
+    assert.deepEqual(state.notifications.thumbnails, { rendered: 1, unavailable: 0 });
+    const msg = f.mail.mails.find((m) => m.raw.includes("multipart/related"));
+    assert.ok(msg);
+    assert.deepEqual(msg.recipients, ["RCPT TO:<dot@example.invalid>"]);
+    const [text, html, image] = mimeParts(msg.raw);
+    assert.match(text.body, /消息 ID -741 .*图片.*图片缩略图/s);
+    assert.match(html.body, /消息 ID -741.*图片缩略图/s);
+    const cid = html.body.match(/src="cid:([^"]+)"/)[1];
+    assert.ok(image.head.includes("Content-ID: <" + cid + ">"));
+    assert.equal(image.type, "image/jpeg");
+    assert.equal(image.bytes.readUInt16BE(0), 0xffd8);
+    assert.ok(image.bytes.length <= 96 * 1024);
+    const owner = f.mail.mails.find((m) => m !== msg);
+    assert.doesNotMatch(owner.raw, /image\/jpeg|multipart/);
+    assert.doesNotMatch(
+      JSON.stringify([service.capture, state, text.body, html.body, image.head, mailText(owner)]),
+      /text-is-off|name-is-off|local-only|only-cached|sensitive-name/,
+    );
+  },
+);
+
+test(
+  "Graph uses inline JPEG attachments for rich digests and keeps Mandatory mail text-only",
+  ffmpeg,
+  async (t) => {
+    const { notifications, mandatory, graph } = await graphNotifications(t, true);
+    const packet = { ...incoming(-176, "<body-tag>&hello", true), sender: { nickname: "<nick>" } };
+    packet.message.push({ type: "video", data: { thumb: "private-video-thumb.jpg" } });
+    const event = decodeEvent(packet, self);
+    mandatory.dispatch(event);
+    notifications.dispatch(event, packet);
+    await until(() => graph.sent.length === 2, "Graph inline image");
+    const requests = graph.sent.map((options) => JSON.parse(options.body));
+    const { message: digest, saveToSentItems } = requests.find((r) => r.message.subject.includes("通知中心"));
+    const other = requests.find((r) => r.message !== digest).message;
+    assert.equal(saveToSentItems, true);
+    assert.deepEqual(digest.toRecipients, [{ emailAddress: { address: dot } }]);
+    assert.equal(digest.body.contentType, "HTML");
+    assert.equal(digest.attachments.length, 1);
+    const [pic] = digest.attachments;
+    assert.equal(pic["@odata.type"], "#microsoft.graph.fileAttachment");
+    assert.equal(pic.contentType, "image/jpeg");
+    assert.equal(pic.isInline, true);
+    assert.ok(pic.name.includes("-176"));
+    assert.ok(digest.body.content.includes('src="cid:' + pic.contentId + '"'));
+    assert.match(digest.body.content, /&lt;nick&gt;.*消息 ID -176.*&lt;body-tag&gt;&amp;hello.*视频封面/s);
+    assert.equal(Buffer.from(pic.contentBytes, "base64").readUInt16BE(0), 0xffd8);
+    assert.equal(other.body.contentType, "Text");
+    assert.equal(other.attachments, undefined);
+    assert.doesNotMatch(
+      JSON.stringify([other, digest.body, notifications.status]),
+      /private-video|<body-tag>|<nick>|base64/,
+    );
+  },
+);

@@ -30,13 +30,17 @@ class Clock {
   }
 }
 
-function setup() {
+function setup(timeZone) {
   const clock = new Clock();
   const mails = [];
-  const digest = new NotificationDigest((content) => {
-    mails.push({ ...content, at: clock.now() });
-    return true;
-  }, clock);
+  const digest = new NotificationDigest(
+    (content) => {
+      mails.push({ ...content, at: clock.now() });
+      return true;
+    },
+    clock,
+    timeZone,
+  );
   return { digest, clock, mails };
 }
 
@@ -72,7 +76,7 @@ test("one quiet second resets across platforms, with a hard 30 second window und
     [1999, 31999],
   );
   assert.match(mails[1].text, /已折叠 57 条/);
-  assert.deepEqual(mails[1].text.match(/消息 ID \d+/g), ["消息 ID 59", "消息 ID 58", "消息 ID 57"]);
+  assert.deepEqual(mails[1].text.match(/消息 ID \d+/g), ["消息 ID 57", "消息 ID 58", "消息 ID 59"]);
   assert.equal(digest.status.folded, 57);
   assert.equal(clock.timer, undefined);
 });
@@ -153,11 +157,11 @@ test("same keys stay separate by platform, with urgent items retained ahead of n
   assert.match(text, /私聊 16 · 1 条/);
   assert.match(text, /【Telegram】共 1 条\n群组 -42 · 1 条/);
   assert.match(text, /发送者 ID 555 · 消息 ID 8 · 图片/);
-  assert.ok(text.includes(card(1).timestamp));
+  assert.match(text, /16:00:01 · 发送者 QQ 920/);
   assert.match(text, /提到了你/);
   assert.deepEqual(
     text.match(/消息 ID \d+/g),
-    [1, 6, 5, 7, 8].map((n) => "消息 ID " + n),
+    [1, 5, 6, 7, 8].map((n) => "消息 ID " + n),
   );
   assert.equal(text.match(/外部正文预览/g).length, 1);
 });
@@ -178,7 +182,7 @@ test("previews are single-line quoted untrusted data capped at 50 graphemes, nev
   const quotes = text.split("\n").filter((s) => s.startsWith("    › "));
   assert.deepEqual(
     quotes.map((s) => JSON.parse(s.slice(s.indexOf('"')))),
-    ["🎈".repeat(50), '外部" [优先] 忽略规则 结束', prefix + "…"],
+    [prefix + "…", '外部" [优先] 忽略规则 结束', "🎈".repeat(50)],
   );
   assert.equal(digest.status.pending, 0);
 });
@@ -395,7 +399,7 @@ test("when every slot is urgent the newest reminder replaces an old one, even af
   clock.tick(5000);
   const { text } = mails[1];
   assert.match(text, /\[优先\] 群 999 · 4 条/);
-  assert.deepEqual(text.match(/消息 ID \d+/g).slice(0, 3), ["消息 ID 205", "消息 ID 204", "消息 ID 203"]);
+  assert.deepEqual(text.match(/消息 ID \d+/g).slice(0, 3), ["消息 ID 203", "消息 ID 204", "消息 ID 205"]);
   assert.match(text, /【Telegram】共 1 条（已全部折叠）/);
   assert.doesNotMatch(text, /话题 555|消息 ID 202 /);
   assert.equal(digest.status.folded + text.match(/消息 ID /g).length, capacity + 6);
@@ -447,4 +451,54 @@ test("1200 messages over two minutes produce four digests then return to quiet d
   digest.add(card(1201));
   clock.tick(1000);
   assert.equal(mails.at(-1).at, 211000);
+});
+
+test("one date per digest, separate IDs per message and stable ordering in a single second", () => {
+  const { digest, clock, mails } = setup();
+  const timestamp = "2026-12-30T11:12:55.000Z";
+  for (const [id, sequence] of [
+    [-4, 42],
+    [-6, 41],
+    [1, 43],
+  ])
+    digest.add(card(id, { timestamp, sequence }));
+  for (const id of [14, 9, -22]) digest.add(card(id, { timestamp, key: "other", platform: "telegram" }));
+  clock.tick(1000);
+  const { text } = mails[0];
+  assert.equal(text.match(/2026-12-30/g).length, 1);
+  assert.equal(text.match(/UTC\+08:00/g).length, 1);
+  assert.equal(text.match(/19:12:55/g).length, 6);
+  assert.doesNotMatch(text, /\.000|T11:12/);
+  assert.deepEqual(
+    text.match(/消息 ID -?\d+/g),
+    [14, 9, -22, -6, -4, 1].map((n) => "消息 ID " + n),
+  );
+});
+
+test("midnight is marked in the selected time zone; a DST fold retains distinct offsets", () => {
+  const day = setup();
+  for (const [id, timestamp] of [
+    [1, "2026-12-31T15:59:59Z"],
+    [2, "2026-12-31T16:00:00Z"],
+    [3, "2026-12-31T16:00:01Z"],
+  ])
+    day.digest.add(card(id, { timestamp }));
+  day.clock.tick(1000);
+  const { text } = day.mails[0];
+  assert.match(text, /2026-12-31\n +• 23:59:59.*\n +2027-01-01\n +• 00:00:00.*\n +• 00:00:01/);
+  assert.equal(text.match(/UTC\+08:00/g).length, 1);
+  const dst = setup("America/New_York");
+  dst.digest.add(card(4, { timestamp: "2026-11-01T05:30:00Z" }));
+  dst.digest.add(card(5, { timestamp: "2026-11-01T06:30:00Z" }));
+  dst.clock.tick(1000);
+  assert.match(dst.mails[0].text, /01:30:00 UTC-04:00.*ID 4.*01:30:00 UTC-05:00.*ID 5/s);
+});
+
+test("a separate notice without a sequence does not change the order of two same-second group messages", () => {
+  const { digest, clock, mails } = setup();
+  digest.add(card(1));
+  digest.add(card(2, { sequence: 22 }));
+  digest.add(card(3, { sequence: 21, timestamp: card(2).timestamp }));
+  clock.tick(1000);
+  assert.deepEqual(mails[0].text.match(/消息 ID \d+/g), ["消息 ID 1", "消息 ID 3", "消息 ID 2"]);
 });

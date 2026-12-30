@@ -79,7 +79,7 @@ export async function snowFixture(t) {
           state.beforeStatus?.();
           return reply({ online: state.online, good: state.online, time: 60 });
         default:
-          return state.respond ? state.respond(msg, reply) : reply(null, 404);
+          return state.respond ? state.respond(msg, reply, ws) : reply(null, 404);
       }
     });
   });

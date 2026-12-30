@@ -2,12 +2,12 @@ import { createTransport } from "nodemailer";
 import type { Context } from "./config.js";
 import { checkIdentity, exchange, submit } from "./gmail/api.js";
 import { readGrant, reauthorize, type GmailConfig } from "./gmail/cache.js";
-import { MailFailure, withMailTimeout, type OutgoingMail } from "./mail-transport.js";
+import { MailFailure, mimeContent, withMailTimeout, type OutgoingMail } from "./mail-transport.js";
 
 export { gmailSchema, gmailCache, gmailKeyName, type GmailConfig, type GmailLogin } from "./gmail/cache.js";
 export { authorizeGmail } from "./gmail/oauth.js";
 
-type Message = Pick<OutgoingMail, "subject" | "text" | "to">;
+type Message = Pick<OutgoingMail, "subject" | "text" | "to" | "rich">;
 
 export function gmailTransport(ctx: Context, config: GmailConfig) {
   const stop = new AbortController();
@@ -48,7 +48,7 @@ export function gmailTransport(ctx: Context, config: GmailConfig) {
     }
   }
 
-  async function encode({ subject, text }: Message) {
+  async function encode({ subject, text, rich }: Message) {
     try {
       if (typeof subject !== "string" || typeof text !== "string" || /[\r\n\0]/.test(subject))
         throw new Error();
@@ -57,7 +57,7 @@ export function gmailTransport(ctx: Context, config: GmailConfig) {
         from: config.owner,
         to: config.dot,
         subject,
-        text,
+        ...mimeContent({ subject, text, rich }),
         headers: { "Auto-Submitted": "auto-generated" },
       });
       if (!Buffer.isBuffer(message)) throw new Error();

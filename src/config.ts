@@ -103,6 +103,18 @@ const microsoftSchema = z.strictObject({
 });
 // Existing v1 configurations without a provider are SMTP.
 const emailSchema = z.union([smtpSchema, microsoftSchema, gmailSchema]);
+export const timeZone = z
+  .string()
+  .min(1)
+  .max(80)
+  .refine((value) => {
+    try {
+      new Intl.DateTimeFormat("zh-CN", { timeZone: value });
+      return true;
+    } catch {
+      return false;
+    }
+  }, "请填写有效时区，例如 Asia/Shanghai 或 UTC");
 const notificationPlatforms = z
   .array(z.enum(["snowluma", "telegram"]))
   .min(1)
@@ -127,7 +139,9 @@ export const configSchema = z
       .strictObject({
         platforms: notificationPlatforms.describe("所选平台的所有入站会话默认通知，允许 Dot 调整免打扰"),
         email: emailSchema.optional().describe("与 Mandatory 同时启用时省略，复用 mandatory.email"),
-        includeText: z.boolean().optional().describe("仅覆盖自主通知的 50 字正文预览，省略时沿用邮箱设置"),
+        includeText: z.boolean().optional().describe("仅覆盖自主通知的正文和名称预览，省略时沿用邮箱设置"),
+        includeMedia: z.boolean().optional().describe("在自主通知中内嵌图片缩略图和视频封面，默认关闭"),
+        timeZone: timeZone.optional().describe("通知中心的显示时区，默认 Asia/Shanghai"),
       })
       .optional(),
     mandatory: z

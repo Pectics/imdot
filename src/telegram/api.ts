@@ -4,8 +4,14 @@ import { telegramTokenPattern, telegramReads, telegramWrites } from "./config.js
 
 export { telegramReads };
 export type TelegramMethod = (typeof telegramReads)[number] | (typeof telegramWrites)[number];
-type Method = TelegramMethod | "getWebhookInfo" | "getUpdates";
-const methods = new Set<string>([...telegramReads, ...telegramWrites, "getWebhookInfo", "getUpdates"]);
+type Method = TelegramMethod | "getWebhookInfo" | "getUpdates" | "getFile";
+const methods = new Set<string>([
+  ...telegramReads,
+  ...telegramWrites,
+  "getWebhookInfo",
+  "getUpdates",
+  "getFile",
+]);
 const maxBytes = 4 * 1024 * 1024;
 const botUrl = /https?:\/\/api\.telegram\.org\/(?:file\/)?bot\d{1,16}(?::|%(?:25)*3a)[a-z0-9_-]+/gi;
 const success = z.object({ ok: z.literal(true), result: z.nonoptional(z.unknown()) });
@@ -66,7 +72,7 @@ export function writeReceipt(
   return { ok: true, result: message.data };
 }
 
-async function readBody(response: Response, signal: AbortSignal): Promise<unknown> {
+async function readBytes(response: Response, signal: AbortSignal) {
   if (!response.body) throw new Error();
   const reader = response.body.getReader();
   const cancel = () => void reader.cancel().catch(() => {});
@@ -83,7 +89,7 @@ async function readBody(response: Response, signal: AbortSignal): Promise<unknow
       chunks.push(value);
     }
     signal.throwIfAborted();
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+    return Buffer.concat(chunks, size);
   } catch {
     cancel();
     throw new Error();
@@ -91,6 +97,21 @@ async function readBody(response: Response, signal: AbortSignal): Promise<unknow
     signal.removeEventListener("abort", cancel);
   }
 }
+
+async function readBody(response: Response, signal: AbortSignal): Promise<unknown> {
+  const bytes = await readBytes(response, signal);
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+}
+
+export const previewFileId = z.string().regex(/^[A-Za-z0-9_-]{1,512}$/);
+const previewFile = z.object({
+  file_id: previewFileId,
+  file_size: z.int().positive().max(maxBytes).optional(),
+  file_path: z
+    .string()
+    .max(512)
+    .regex(/^(?:[\w-]+\/)+[\w-]+\.(?:jpeg|jpg|png|webp|gif)$/i),
+});
 
 // Neither a provider description nor an exception from fetch is safe to log.
 // Even successful results can contain a reflected URL in a nested field or key.
@@ -107,6 +128,39 @@ export class TelegramApi {
     this.#token = token;
     const [id, key] = token.split(":");
     this.#redact = new RegExp(id + "(?::|%(?:25)*3[aA])" + key, "g");
+  }
+
+  // Only for the optional notification preview. The bot token is part of
+  // both URLs; the download path must be a relative Telegram image path.
+  async readPreview(fileId: string, signal: AbortSignal) {
+    if (!previewFileId.safeParse(fileId).success) return;
+    try {
+      const result = await this.call("getFile", { file_id: fileId }, signal);
+      const file = previewFile.safeParse(result.result).data;
+      if (!file || file.file_id !== fileId || signal.aborted) return;
+      const response = await this.request(
+        "https://api.telegram.org/file/bot" + this.#token + "/" + file.file_path,
+        {
+          method: "GET",
+          signal,
+          credentials: "omit",
+          redirect: "error",
+          referrerPolicy: "no-referrer",
+        },
+      );
+      if (
+        response.redirected ||
+        response.status !== 200 ||
+        Number(response.headers.get("content-length")) > maxBytes
+      ) {
+        void response.body?.cancel().catch(() => {});
+        return;
+      }
+      return await readBytes(response, signal);
+    } catch {
+      // A download error must never reveal the token or interrupt getUpdates.
+      return;
+    }
   }
 
   async call(method: Method, params: Record<string, unknown>, signal: AbortSignal) {

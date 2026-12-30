@@ -1,10 +1,13 @@
+import { decoderAvailable } from "./thumbnail.js";
 import { digestIncludesText, notificationEmail, type Context } from "../config.js";
 import { mailQueue, outgoingMail, type MandatoryEmail } from "../email.js";
 import type { IncomingEvent } from "../events/routing.js";
 import type { MailQueue } from "../mail-queue.js";
 import { OwnGroupMessages, qqNotification } from "../snowluma/notifications.js";
 import { mentionsBot, telegramNotification } from "../telegram/notifications.js";
+import { defaultTimeZone } from "./display.js";
 import { NotificationDigest } from "./digest.js";
+import { prepareDigest, type PreviewSources } from "./prepare.js";
 import { NotificationPreferences } from "./preferences.js";
 import type { Address } from "./tools.js";
 
@@ -16,17 +19,29 @@ export class Notifications {
   private readonly delivery: MailQueue;
   private readonly sent = new OwnGroupMessages();
   private readonly includeText: boolean;
+  private readonly mediaReady: boolean;
   private muted = 0;
+  private readonly thumbnails = { rendered: 0, unavailable: 0 };
 
   constructor(
     private readonly ctx: Context,
     mandatory?: MandatoryEmail,
+    sources: PreviewSources = {},
   ) {
     this.settings = new NotificationPreferences(ctx);
     const email = notificationEmail(ctx.config)!;
     this.includeText = digestIncludesText(ctx.config);
+    this.mediaReady = ctx.config.notifications?.includeMedia === true && decoderAvailable();
     this.delivery = mandatory?.notificationQueue() ?? mailQueue(ctx, email, "notifications");
-    this.digest = new NotificationDigest((content) => this.delivery.enqueue(outgoingMail(email, content)));
+    this.digest = new NotificationDigest(
+      (content, view) =>
+        this.delivery.enqueue(
+          { ...outgoingMail(email, content), rich: content.rich },
+          prepareDigest(view, ctx.config, sources, this.thumbnails),
+        ),
+      undefined,
+      ctx.config.notifications?.timeZone,
+    );
   }
 
   rememberSent(group: number, id: number) {
@@ -36,6 +51,10 @@ export class Notifications {
   get status() {
     return {
       includeText: this.includeText,
+      includeMedia: this.ctx.config.notifications?.includeMedia === true,
+      mediaReady: this.mediaReady,
+      timeZone: this.ctx.config.notifications?.timeZone ?? defaultTimeZone,
+      thumbnails: { ...this.thumbnails },
       muted: this.muted,
       digest: this.digest.status,
       delivery: this.delivery.status,
@@ -69,12 +88,16 @@ export class Notifications {
             (target) => this.settings.mode({ platform: "telegram", target }),
             this.includeText,
             mentionsBot(update, event, username),
+            update,
+            this.mediaReady,
           )
         : qqNotification(
             event,
             (target) => this.settings.mode({ platform: "snowluma", target }),
             this.includeText,
             this.sent,
+            update,
+            this.mediaReady,
           );
     if (!card) {
       this.muted++;

@@ -168,3 +168,23 @@ export function mailText(item) {
   }
   return body;
 }
+
+// Nodemailer generates a separate boundary for every multipart container.
+// Decode a leaf using its own transfer encoding, never the outer header.
+export function mimeParts(raw) {
+  const split = raw.indexOf("\r\n\r\n");
+  assert.ok(split > 0);
+  const head = raw.slice(0, split).replace(/\r\n[ \t]+/g, " ");
+  const body = raw.slice(split + 4);
+  const type = head.match(/^Content-Type:\s*([^;\s]+)/im)?.[1];
+  const boundary = head.match(/boundary="([^"]+)"/i)?.[1];
+  if (boundary)
+    return body
+      .split("--" + boundary)
+      .slice(1, -1)
+      .flatMap((part) => mimeParts(part.trim()));
+  const bytes = /content-transfer-encoding: base64/i.test(head)
+    ? Buffer.from(body, "base64")
+    : Buffer.from(mailText({ raw }), "utf8");
+  return [{ type, head, body: bytes.toString(), bytes }];
+}

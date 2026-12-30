@@ -5,13 +5,24 @@ import { z } from "zod";
 import { snowToken, type SnowLumaConfig } from "../config.js";
 import { PublicError, log, safeError } from "../errors.js";
 import { granted, scopeOf, writeAction } from "./extended/index.js";
-import { createStreamCollector, type StreamCollector } from "./extended/streams.js";
-import { forwardResource } from "./payloads.js";
+import { cachedMediaId, createStreamCollector, type StreamCollector } from "./extended/streams.js";
+import { forwardResource, resourceId } from "./payloads.js";
 import { RequestInbox } from "./requests.js";
 import { UploadVault } from "./uploads.js";
 import { checkWriteTarget } from "./targets.js";
 import { decodeEvent } from "./messages.js";
-import { messageId, type SnowEvent } from "./filters.js";
+import { messageId, qqId, type SnowEvent } from "./filters.js";
+
+// This is the entire optional notification read surface. In particular, no
+// client or message segment can supply a method name or a download URL.
+const previewQuery = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("get_forward_msg"), id: resourceId }),
+  z.object({ action: z.literal("get_group_info"), group_id: qqId }),
+  z.object({ action: z.literal("get_group_member_info"), group_id: qqId, user_id: qqId }),
+  z.object({ action: z.literal("get_stranger_info"), user_id: qqId }),
+  z.object({ action: z.literal("download_file_image_stream"), file_id: cachedMediaId }),
+]);
+export type PreviewQuery = z.infer<typeof previewQuery>;
 
 type Response = { status: "ok"; retcode: 0; data: unknown };
 type Pending = {
@@ -38,6 +49,7 @@ class CapacityError extends PublicError {
 export class SnowLumaConnection {
   private socket?: WebSocket;
   private readonly conversions = new Set<WebSocket>();
+  private readonly previews = new Set<WebSocket>();
   private readonly pending = new Map<string, Pending>();
   private readonly inbox = new RequestInbox();
   private readonly duringLogin: unknown[] = [];
@@ -56,7 +68,7 @@ export class SnowLumaConnection {
 
   constructor(
     private readonly config: SnowLumaConfig,
-    private readonly onMessage: (event: SnowEvent) => void,
+    private readonly onMessage: (event: SnowEvent, packet: unknown) => void,
     file: string,
     private readonly rememberSent?: (groupId: number, messageId: number) => void,
   ) {
@@ -83,7 +95,7 @@ export class SnowLumaConnection {
   }
 
   private onPacket(ws: WebSocket, raw: WebSocket.RawData) {
-    if (this.socket !== ws && !this.conversions.has(ws)) return;
+    if (this.socket !== ws && !this.conversions.has(ws) && !this.previews.has(ws)) return;
     let value: unknown;
     try {
       value = JSON.parse(raw.toString());
@@ -120,7 +132,7 @@ export class SnowLumaConnection {
       clearTimeout(pending.timer);
       return;
     }
-    if (ws !== this.socket) return; // Conversion sockets never deliver events.
+    if (ws !== this.socket) return; // Auxiliary sockets never deliver events.
     if (msg.post_type === "request") {
       if (!granted(this.config, "list_pending_requests")) return;
       if (this.online && this.account) this.inbox.observe(msg, this.account);
@@ -160,7 +172,9 @@ export class SnowLumaConnection {
       return;
     }
     const event = decodeEvent(value, this.config.selfId);
-    if (event) this.onMessage(event);
+    // The notification adapter can read display metadata synchronously. Keep the
+    // signed event and the mandatory-mail payload independent of the wire packet.
+    if (event) this.onMessage(event, value);
   }
 
   private request(
@@ -211,7 +225,7 @@ export class SnowLumaConnection {
     const scope = scopeOf(action);
     const deadline = Date.now() + this.config.timeoutMs;
     if (action === "get_record" && params.out_format !== undefined)
-      return this.convertRecord(params, deadline);
+      return this.isolatedRead("get_record", params, deadline);
     // The QQ login may change without the WebSocket closing. Do not wait until
     // the next periodic check to discover that a write would use another account.
     if (!writing && action !== "get_login_info" && action !== "get_status") {
@@ -357,21 +371,42 @@ export class SnowLumaConnection {
     return ws;
   }
 
-  // get_record with out_format returns the entire Base64 object in a single
-  // frame. Keep its 4 MiB transport limit isolated from unrelated writes,
-  // active transfers and request events on the main socket.
-  private async convertRecord(params: Record<string, unknown>, deadline: number): Promise<Response> {
-    if (this.conversions.size >= 2) throw new CapacityError("语音转码繁忙，请稍后重试。");
+  async readPreview(query: PreviewQuery, signal: AbortSignal): Promise<unknown> {
+    signal.throwIfAborted();
+    const { action, ...params } = previewQuery.parse(query);
+    if (!this.online || !this.config.selfId || !granted(this.config, action)) return;
+    const deadline = Date.now() + this.config.timeoutMs;
+    return (await this.isolatedRead(action, params, deadline, signal)).data;
+  }
+
+  // Large forwards, cached downloads and voice conversions must not disconnect
+  // the primary WS, acknowledge writes or replay incoming messages. Keep
+  // separate limits so a digest can't consume the voice conversion slots.
+  private async isolatedRead(
+    action: "get_record" | PreviewQuery["action"],
+    params: Record<string, unknown>,
+    deadline: number,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const voice = action === "get_record";
+    const sockets = voice ? this.conversions : this.previews;
+    if (sockets.size >= 2) throw new CapacityError(voice ? "语音转码繁忙，请稍后重试。" : "通知预览繁忙。");
     const main = this.socket;
     const ws = this.dial();
-    this.conversions.add(ws);
-    let problem = new PublicError("语音转码连接中断。请改查原始语音信息。");
+    sockets.add(ws);
+    const cancel = () => ws.terminate();
+    signal?.addEventListener("abort", cancel, { once: true });
+    let problem = new PublicError(voice ? "语音转码连接中断。请改查原始语音信息。" : "预览读取中断。");
     ws.on("error", (error) => {
       if ((error as NodeJS.ErrnoException).code === "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH")
-        problem = new PublicError("语音转码结果超出单帧 4 MiB 限制。请省略 out_format 查询原始语音信息。");
+        problem = new PublicError(
+          voice
+            ? "语音转码结果超出单帧 4 MiB 限制。请省略 out_format 查询原始语音信息。"
+            : "预览超出单帧限制。",
+        );
     });
     ws.once("close", () => {
-      this.conversions.delete(ws);
+      sockets.delete(ws);
       for (const [echo, pending] of this.pending) {
         if (pending.socket !== ws) continue;
         this.pending.delete(echo);
@@ -380,14 +415,17 @@ export class SnowLumaConnection {
       }
     });
     try {
-      await once(ws, "open");
+      await once(ws, "open", { signal });
       this.checkLogin(await this.request("get_login_info", {}, deadline, ws));
       if (!this.online || this.socket !== main) throw disconnected();
-      return await this.request("get_record", params, deadline, ws);
+      signal?.throwIfAborted();
+      return await this.request(action, params, deadline, ws);
     } catch (error) {
       if (error instanceof AccountError) this.invalidate(main, error);
       throw error instanceof PublicError ? error : problem;
     } finally {
+      signal?.removeEventListener("abort", cancel);
+      sockets.delete(ws);
       ws.terminate();
     }
   }
@@ -407,6 +445,7 @@ export class SnowLumaConnection {
       }
       this.pending.clear();
       for (const socket of this.conversions) socket.terminate();
+      for (const socket of this.previews) socket.terminate();
       this.uploads.clear();
       this.inbox.clear();
       this.duringLogin.length = 0;

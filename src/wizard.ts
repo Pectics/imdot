@@ -1,3 +1,4 @@
+import { defaultTimeZone } from "./notifications/display.js";
 import { Draft } from "./wizard-draft.js";
 import { emailSetup, mailboxSetup, setupRules } from "./wizard-email.js";
 import { existsSync } from "node:fs";
@@ -13,6 +14,7 @@ import {
   parseConfig,
   publicOrigin,
   snowTokenPattern,
+  timeZone,
   wsUrl,
   type Config,
   type EmailConfig,
@@ -393,6 +395,13 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
       const mode = digestIncludesText(config) ? "已开启 · 每条最多 50 字" : "关闭 · 仍显示消息类型和来源";
       const inherited = config.notifications.includeText === undefined;
       console.log("  自主通知正文预览  " + mode + (inherited ? "（沿用邮箱设置）" : "（单独设置）"));
+      if (digestIncludesText(config)) console.log("  正文预览包含昵称、会话名称和合并转发卡片的前 4 行。");
+      console.log(
+        "  自主通知缩略图  " +
+          (config.notifications.includeMedia ? "已开启 · 每封最多 4 张" : "关闭") +
+          " · 显示时区 " +
+          (config.notifications.timeZone ?? defaultTimeZone),
+      );
       console.log(notificationScope);
     }
     const action = await q.choose(
@@ -441,7 +450,16 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
               {
                 value: "digestPreview" as const,
                 name: "单独设置自主通知正文预览",
-                description: "不更改强制邮件或发件副本。",
+                description: "控制昵称、会话名称、聊天片段和转发卡片。强制邮件保持原有设置。",
+              },
+              {
+                value: "digestMedia" as const,
+                name: "设置自主通知图片和视频缩略图",
+                description: "独立于正文预览。开启后，邮件和发件副本会带小图，需安装 FFmpeg。",
+              },
+              {
+                value: "digestTimeZone" as const,
+                name: "设置自主通知显示时区",
               },
             ]
           : []),
@@ -518,6 +536,23 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
       case "notifications":
         await setupNotifications(q, draft);
         break;
+      case "digestMedia": {
+        const settings = config.notifications!;
+        console.log("  会从启用的平台读取图片和视频预览，转成小图附在发往 Dot 的邮件中。");
+        console.log("  即使关闭正文预览，缩略图也可能含有文字。服务商或密送收件人可能保留副本。");
+        settings.includeMedia = await q.yes("附带图片缩略图和视频封面？", settings.includeMedia ?? false);
+        break;
+      }
+      case "digestTimeZone": {
+        const settings = config.notifications!;
+        settings.timeZone = await q.ask(
+          "自主通知显示时区",
+          timeZone,
+          "输入时区名，例如 Asia/Shanghai、Asia/Tokyo 或 UTC。",
+          settings.timeZone ?? defaultTimeZone,
+        );
+        break;
+      }
       case "digestPreview": {
         const settings = config.notifications!;
         const value = await q.choose(
@@ -527,9 +562,9 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
             {
               value: "on",
               name: "开启 · 每条最多 50 字",
-              description: "新通知会带聊天片段，服务商留存的副本也会包含这些片段。",
+              description: "通知和发件副本会带会话名称、昵称、聊天片段及转发卡片的前 4 行。",
             },
-            { value: "off", name: "关闭 · 只保留消息类型和来源等信息" },
+            { value: "off", name: "关闭 · 隐藏名称、正文和转发卡片，缩略图单独设置" },
           ],
           settings.includeText === undefined ? "inherit" : settings.includeText ? "on" : "off",
         );

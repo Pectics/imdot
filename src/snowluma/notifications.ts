@@ -1,5 +1,8 @@
 import { z } from "zod";
+import { excerpt } from "../notifications/display.js";
 import { channel, type OwnerRules, type Coverage, type Mode } from "../notifications/policy.js";
+import { qqMedia } from "./media.js";
+import { forwardPreview } from "./preview.js";
 import { noticeSummary } from "./notices.js";
 import { qqId, type SnowEvent } from "./filters.js";
 
@@ -67,11 +70,32 @@ export class OwnGroupMessages {
   }
 }
 
+// Always derive the destination and actionable IDs from the validated event.
+// A card/nickname can change between consecutive messages, including in one batch.
+const source = z.object({
+  self_id: qqId,
+  user_id: qqId,
+  group_id: qqId.optional(),
+  message_id: z.number().optional(),
+  group_name: z.unknown().optional(),
+  message: z.unknown().optional(),
+  sender: z
+    .object({
+      user_id: z.unknown().optional(),
+      card: z.unknown().optional(),
+      nickname: z.unknown().optional(),
+    })
+    .nullish()
+    .catch(undefined),
+});
+
 export function qqNotification(
   event: SnowEvent,
   modeFor: (target: Target) => Mode,
   includeText: boolean,
   sent?: OwnGroupMessages,
+  packet?: unknown,
+  includeMedia = false,
 ) {
   const d = event.data;
   const groupId = "group_id" in d ? d.group_id : undefined;
@@ -79,8 +103,26 @@ export function qqNotification(
   const mode = modeFor(target);
   const mentioned = "at_self" in d && d.at_self;
   if (mode === "muted" || (mode === "mentions_only" && !mentioned)) return;
-  const title = groupId === undefined ? "私聊 " + d.user_id : "群 " + groupId;
-  const base = { target, title, timestamp: event.timestamp };
+  const raw = includeText || includeMedia ? source.safeParse(packet).data : undefined;
+  const matches =
+    raw &&
+    raw.self_id === d.self_id &&
+    raw.user_id === d.user_id &&
+    raw.group_id === groupId &&
+    (!("message_id" in d) || d.message_id === raw.message_id);
+  const sender =
+    includeText && matches && (raw.sender?.user_id === undefined || raw.sender.user_id === d.user_id)
+      ? raw.sender
+      : undefined;
+  const name =
+    (groupId === undefined ? undefined : excerpt(sender?.card, 32)) ?? excerpt(sender?.nickname, 32);
+  const title = groupId === undefined ? "私聊 QQ " + d.user_id : "群 " + groupId;
+  const chatName =
+    groupId === undefined ? name : includeText && matches ? excerpt(raw.group_name, 40) : undefined;
+  const qq = includeText
+    ? { group_id: groupId, user_id: "notice_type" in d ? undefined : d.user_id }
+    : undefined;
+  const base = { target, title, chatName, qq, timestamp: event.timestamp };
   if ("notice_type" in d) {
     const personal =
       d.notice_type === "notify"
@@ -89,13 +131,13 @@ export function qqNotification(
           ? ["kick_me", "disband"].includes(d.sub_type)
           : d.user_id === d.self_id;
     const reference = [noticeSummary(d), "用户 " + d.user_id];
-    if ("message_id" in d) reference.push("消息 " + d.message_id);
+    if ("message_id" in d) reference.push("消息 ID " + d.message_id);
     if ("operator_id" in d && d.operator_id !== d.user_id) reference.push("操作者 " + d.operator_id);
     if ("target_id" in d) reference.push("目标 " + d.target_id);
     return { ...base, urgent: groupId === undefined || personal, reference: reference.join(" · ") };
   }
   const reply = groupId !== undefined && d.reply_to !== undefined && sent?.has(groupId, d.reply_to);
-  const reference = [...(groupId !== undefined ? ["发送者 " + d.user_id] : []), "消息 " + d.message_id];
+  const reference = ["消息 ID " + d.message_id];
   if (mentioned) reference.unshift("@本人");
   else if (reply) reference.unshift("回复本人");
   else if ("at_all" in d && d.at_all) reference.unshift("@全体");
@@ -104,6 +146,17 @@ export function qqNotification(
   if (tags) reference.push(tags);
   return {
     ...base,
+    author: groupId === undefined ? undefined : { name, id: "QQ " + d.user_id },
+    sequence: d.message_seq,
+    messageId: d.message_id,
+    media:
+      includeMedia && matches && (d.segment_types.includes("image") || d.segment_types.includes("video"))
+        ? qqMedia(raw.message)
+        : undefined,
+    forward:
+      includeText && matches && (d.segment_types.includes("forward") || d.segment_types.includes("json"))
+        ? forwardPreview(raw.message)
+        : undefined,
     urgent: groupId === undefined || mentioned || !!reply,
     mentioned,
     reference: reference.join(" · "),
