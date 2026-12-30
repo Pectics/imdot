@@ -12,6 +12,11 @@ RUN pnpm run build && pnpm prune --prod --ignore-scripts --yes
 FROM node:26-bookworm-slim
 WORKDIR /app
 ENV NODE_ENV=production
+# Optional local image/video decoder. A text-only build can omit it entirely.
+ARG IMDOT_FFMPEG=0
+RUN if [ "$IMDOT_FFMPEG" = 1 ]; then apt-get update \
+      && apt-get install -y --no-install-recommends ffmpeg \
+      && rm -rf /var/lib/apt/lists/*; fi
 RUN install -d -m 0700 -o node -g node /data
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules/ ./node_modules/
