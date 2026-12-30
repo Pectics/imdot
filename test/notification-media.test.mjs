@@ -179,7 +179,7 @@ test(
     assert.equal(sent.length, 1);
     assert.deepEqual(
       calls.map((x) => x.file_id),
-      ["first.png", "second.png", "third.png", "fourth.png"],
+      ["first.png", "third.png", "fourth.png", "second.png"],
     );
     assert.deepEqual(service.status.thumbnails, { rendered: 4, unavailable: 0 });
     const [{ rich, text }] = sent;

@@ -1,11 +1,11 @@
-import type { TelegramConnection } from "../telegram/connection.js";
-import { thumbnail } from "./thumbnail.js";
 import { z } from "zod";
 import type { Config } from "../config.js";
 import { granted } from "../snowluma/extended/index.js";
 import type { PreviewQuery, SnowLumaConnection } from "../snowluma/connection.js";
 import { qqThumbnail } from "../snowluma/media.js";
 import { forwardNodes } from "../snowluma/preview.js";
+import type { TelegramConnection } from "../telegram/connection.js";
+import { thumbnail } from "./thumbnail.js";
 import { excerpt } from "./display.js";
 import type { DigestView } from "./digest.js";
 import { render } from "./render.js";
@@ -53,6 +53,49 @@ async function run(jobs: Job[], parent: AbortSignal) {
   }
 }
 
+function mediaJobs(view: DigestView, config: Config, sources: PreviewSources) {
+  const candidates: { index: number; urgent: boolean; mentioned: boolean; load: Job }[] = [];
+  const cached = !!config.snowluma && granted(config.snowluma, "download_file_image_stream");
+  for (const group of view.groups) {
+    for (const chat of group.chats) {
+      for (const item of chat.items) {
+        const refs = item.media;
+        // Keep signed URLs out of the view retained by the waiting mail queue.
+        delete item.media;
+        if (!config.notifications?.includeMedia || !refs) continue;
+        for (const [index, ref] of refs.entries()) {
+          if (ref.platform !== group.platform) continue;
+          if (ref.platform === "snowluma" && !ref.imageUrl && !ref.videoUrl && (!cached || !sources.qq))
+            continue;
+          if (ref.platform === "telegram" && !sources.telegram) continue;
+          candidates.push({
+            index,
+            urgent: item.urgent,
+            mentioned: !!item.mentioned,
+            async load(signal) {
+              let content: Buffer | undefined;
+              if (ref.platform === "telegram") {
+                const bytes = await sources.telegram?.readPreview(ref.fileId, signal);
+                if (bytes) content = await thumbnail(bytes, false, signal);
+              } else content = await qqThumbnail(ref, cached ? sources.qq : undefined, signal);
+              if (!signal.aborted && content) item.thumbnails[index] = { type: ref.type, content };
+            },
+          });
+        }
+      }
+    }
+  }
+  // Give each message a first preview before filling an album. Mentions
+  // win ties. Completion order never changes attachment order in the mail.
+  return candidates
+    .sort(
+      (a, b) =>
+        a.index - b.index || Number(b.mentioned) - Number(a.mentioned) || Number(b.urgent) - Number(a.urgent),
+    )
+    .slice(0, 4)
+    .map((c) => c.load);
+}
+
 export function prepareDigest(
   view: DigestView,
   config: Config,
@@ -61,7 +104,7 @@ export function prepareDigest(
 ) {
   const forwards: Job[] = [];
   const names: Job[] = [];
-  const media: Job[] = [];
+  const media = mediaJobs(view, config, sources);
   const qq = sources.qq;
   function lookup(jobs: Job[], query: PreviewQuery, apply: (result: unknown) => void) {
     if (!qq || !config.snowluma || !granted(config.snowluma, query.action) || jobs.length >= 4) return;
@@ -71,32 +114,6 @@ export function prepareDigest(
     });
   }
 
-  for (const group of view.groups) {
-    for (const chat of group.chats)
-      for (const item of chat.items) {
-        const refs = item.media;
-        // Unselected signed references have no place in the waiting mail queue.
-        delete item.media;
-        if (!config.notifications?.includeMedia || !refs) continue;
-        for (const [index, ref] of refs.entries()) {
-          if (media.length >= 4) break;
-          if (
-            ref.platform === "snowluma" &&
-            ref.fileId &&
-            (!config.snowluma || !granted(config.snowluma, "download_file_image_stream"))
-          )
-            delete ref.fileId;
-          media.push(async (signal) => {
-            let content: Buffer | undefined;
-            if (ref.platform === "telegram") {
-              const bytes = await sources.telegram?.readPreview(ref.fileId, signal);
-              if (bytes) content = await thumbnail(bytes, false, signal);
-            } else content = await qqThumbnail(ref, qq, signal);
-            if (!signal.aborted && content) item.thumbnails[index] = { type: ref.type, content };
-          });
-        }
-      }
-  }
   for (const group of view.groups) {
     if (group.platform !== "snowluma") continue;
     for (const chat of group.chats) {
