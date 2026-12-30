@@ -81,7 +81,7 @@ async function fixture(t, snow, mandatory) {
     assert.equal(result.code, 0, result.stderr);
     return result.stdout.match(/ ([a-zA-Z0-9_-]{24})\n/)[1];
   };
-  const approve = async (duration = "rotate") => {
+  const approve = async (duration = "permanent") => {
     const submit = await flow();
     const value = await pair();
     const response = await submit(value, "allow", {}, duration);
@@ -140,7 +140,7 @@ test("OAuth discovery, browser consent, single-use code, SDK connection, durable
   assert.equal(as.client_id_metadata_document_supported, true);
   assert.equal(as.authorization_response_iss_parameter_supported, true);
   assert.deepEqual(as.code_challenge_methods_supported, ["S256"]);
-  const { value, code } = await approve();
+  const { value, code } = await approve("rotate");
   const result = await exchange(code);
   assert.equal(result.status, 200);
   const tokens = await result.json();
@@ -185,7 +185,7 @@ test("OAuth discovery, browser consent, single-use code, SDK connection, durable
   assert.equal(ended.sessions, 0);
   assert.ok(ended.recent.revokedOnReuse);
   assert.equal(ended.recent.revokedByClient, undefined);
-  const again = await (await exchange((await approve()).code)).json();
+  const again = await (await exchange((await approve("rotate")).code)).json();
   assert.equal((await form("revoke", { token: again.access_token, client_id: client })).status, 200);
   assert.equal((await refresh(again.refresh_token)).status, 400);
   const db = join(dirname(file), ".imdot", "authorization.sqlite");
@@ -209,6 +209,8 @@ test("MCP 2026 每个 HTTP 请求单独校验 OAuth、版本与工具名，直�
   await daemonReady(t, file);
   const context = loadConfig(file);
   const tokens = await (await exchange((await approve()).code)).json();
+  assert.equal(tokens.expires_in, undefined);
+  assert.equal(tokens.refresh_token, undefined);
   const name = "snowluma_get_status";
   const version = "2026-07-28";
   const send = async (method, params, extra = {}, revision = version) => {
@@ -263,7 +265,7 @@ test("MCP 2026 每个 HTTP 请求单独校验 OAuth、版本与工具名，直�
   assert.deepEqual(listed.tools.find((item) => item.name === name)._meta.securitySchemes, [
     { type: "oauth2", scopes: ["imdot"] },
   ]);
-  const revoked = await form("revoke", { client_id: client, token: tokens.refresh_token });
+  const revoked = await form("revoke", { client_id: client, token: tokens.access_token });
   assert.equal(revoked.status, 200);
   assert.equal((await call()).status, 401);
   assert.deepEqual((await rpc(context, "status")).calls.oauth, { succeeded: 1, failed: 0 });
@@ -330,6 +332,7 @@ test("revoking the owner's OAuth grant stops a live subscription across separate
     NODE_OPTIONS: cert.client + " --import=" + new URL("./loopback-hook.mjs", import.meta.url).href,
   });
   const tokens = await (await exchange((await approve()).code)).json();
+  assert.equal((await status(t, file)).oauth.permanent, 1);
   const subscribe = await call(tokens.access_token, "events/subscribe", {
     name: "snowluma.group_message",
     arguments: {},
@@ -377,7 +380,7 @@ test("CIMD 续期和重启保留戳一戳订阅，撤销后仅 Graph 继续投�
   };
   const daemon = await daemonReady(t, file, env);
   const state = () => rpc(ctx, "status");
-  const link = async () => (await exchange((await approve()).code)).json();
+  const link = async () => (await exchange((await approve("rotate")).code)).json();
   const subscribe = async (access, secret) => {
     const res = await call(access, "events/subscribe", {
       name: "snowluma.poke",
@@ -677,7 +680,7 @@ test("仅本次访问请求 imdot 时仍轮换刷新令牌，所有者指定的�
   assert.equal(short.expires_in, 3600);
   assert.equal(store.status.renewable, 0);
   assert.equal(store.status.sessions, 1);
-  const tokens = await (await exchange((await approve()).code)).json();
+  const tokens = await (await exchange((await approve("rotate")).code)).json();
   assert.ok(tokens.refresh_token);
   assert.equal(store.status.renewable, 1);
   const grant = store.authenticate("Bearer " + tokens.access_token);
@@ -810,7 +813,7 @@ test("备用客户端损坏时 CIMD 仍能发现、配对、续期和撤销，�
   const rejected = await pending(await pair());
   assert.equal(rejected.status, 400);
   assert.equal((await rejected.json()).error, "invalid_client");
-  const tokens = await (await exchange((await approve()).code)).json();
+  const tokens = await (await exchange((await approve("rotate")).code)).json();
   assert.ok(tokens.refresh_token);
   const invalid = await refresh(tokens.refresh_token, { client_id, client_secret });
   assert.equal(invalid.status, 400);
