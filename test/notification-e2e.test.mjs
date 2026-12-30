@@ -74,6 +74,7 @@ async function fixture(
   async function start(extra = {}) {
     const service = child(t, "start", file, [], {
       ...env,
+      ...(includeMedia && { PATH: process.env.PATH }),
       ...(bot ? tgEnv : {}),
       IMDOT_SMTP_PASSWORD: password,
       NODE_OPTIONS: [
@@ -384,18 +385,25 @@ for (const digestPreview of [true, false]) {
 test("status distinguishes pending preview changes without losing the daemon or reopening OAuth", async (t) => {
   const f = await fixture(t, { owner: true, includeText: false });
   const service = await f.start();
-  const saved = { ...f.config, notifications: { ...f.config.notifications, includeText: true } };
+  const saved = {
+    ...f.config,
+    notifications: { ...f.config.notifications, includeText: true, includeMedia: true, timeZone: "UTC" },
+  };
   writeFileSync(f.file, JSON.stringify(saved));
   assert.equal(loadConfig(f.file).fingerprint, f.ctx.fingerprint);
   const pending = await child(t, "status", f.file, ["--check"]).done;
   assert.equal(pending.code, 0);
   assert.equal(JSON.parse(pending.stdout).notifications.includeText, false);
   assert.match(pending.stderr, /正文预览尚未应用.*关闭/);
+  assert.match(pending.stderr, /缩略图设置尚未应用/);
+  assert.match(pending.stderr, /显示时区尚未应用/);
   await service.stop();
   await f.start();
   const active = await child(t, "status", f.file, ["--check"]).done;
   assert.equal(active.code, 0);
   assert.equal(JSON.parse(active.stdout).notifications.includeText, true);
+  assert.equal(JSON.parse(active.stdout).notifications.includeMedia, true);
+  assert.equal(JSON.parse(active.stdout).notifications.timeZone, "UTC");
   assert.doesNotMatch(active.stderr, /尚未应用/);
   const changed = {
     ...saved,

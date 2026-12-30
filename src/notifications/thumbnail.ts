@@ -1,9 +1,20 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { streamableMp4 } from "./mp4.js";
 
 export const imageLimit = 4 * 1024 * 1024;
 export const videoLimit = 8 * 1024 * 1024;
 export const thumbnailLimit = 96 * 1024;
+
+export function decoderAvailable() {
+  return (
+    spawnSync("ffmpeg", ["-version"], {
+      env: { PATH: process.env.PATH },
+      stdio: "ignore",
+      timeout: 1500,
+      killSignal: "SIGKILL",
+    }).status === 0
+  );
+}
 
 function inputFormat(bytes: Buffer, video: boolean) {
   if (video) return bytes.toString("latin1", 4, 8) === "ftyp" ? "mov" : undefined;

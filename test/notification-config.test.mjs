@@ -38,6 +38,8 @@ test("autonomous notifications require opt-in, one mailbox, identified owners an
     { notifications: { platforms, email: { ...email, owner: email.dot } } },
     { notifications: { platforms, email: { ...email, passwordEnv: "IMDOT_TELEGRAM_TOKEN" } } },
     { notifications: { platforms, email, interval: 2 } },
+    { notifications: { platforms, email, timeZone: "not-a-zone" } },
+    { notifications: { platforms, email, includeMedia: "true" } },
   ])
     assert.throws(() => parseConfig({ ...base, ...overrides }), /配置有误/);
   const file = configFile(t, { ...base, notifications: { platforms, email } });
@@ -72,7 +74,10 @@ test("a tools-only grant cannot change notification settings after enabling the 
   const updated = next.grants.exchange(next.grants.approve(next.grants.pair(), challenge), verifier);
   const reordered = context({ ...c, notifications: { platforms: platforms.toReversed() } });
   assert.ok(reordered.grants.authenticate("Bearer " + updated.access_token));
-  const preview = context({ ...c, notifications: { platforms, includeText: true } });
+  const preview = context({
+    ...c,
+    notifications: { platforms, includeText: true, includeMedia: true, timeZone: "UTC" },
+  });
   assert.ok(preview.grants.authenticate("Bearer " + updated.access_token));
   assert.equal(preview.ctx.fingerprint, next.ctx.fingerprint);
   const changed = context({

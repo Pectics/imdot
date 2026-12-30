@@ -318,3 +318,30 @@ test("QQ 申请授权可按分类打开，默认读取和原有通知设置完�
   assert.equal(restored.snowluma.reads, undefined);
   assert.deepEqual(restored.mandatory, mandatory);
 });
+
+test("缩略图单独开启，时区与预览设置在修改邮箱和重建强制规则时保留", async (t) => {
+  const { save, output } = session(t, { mandatory, notifications: { platforms: both, includeText: false } });
+  const initial = await save("digestMedia", null);
+  assert.equal(initial.notifications.includeMedia, false);
+  const enabled = await save("digestMedia", true, "digestTimeZone", "Asia/Tokyo");
+  assert.equal(enabled.notifications.includeMedia, true);
+  assert.equal(enabled.notifications.timeZone, "Asia/Tokyo");
+  assert.match(output.join("\n"), /缩略图也可能含有文字.*保留副本/);
+  assert.match(output.join("\n"), /缩略图.*已开启.*Asia\/Tokyo/);
+  const alone = await save("disable", "notifications", ["snowluma"]);
+  assert.deepEqual(alone.notifications, {
+    platforms: ["snowluma"],
+    includeText: false,
+    includeMedia: true,
+    timeZone: "Asia/Tokyo",
+    email,
+  });
+  const disabled = await save("rules", "qq", "private", "", "important", false, "digestMedia", false);
+  assert.deepEqual(disabled.mandatory, mandatory);
+  assert.deepEqual(disabled.notifications, {
+    platforms: ["snowluma"],
+    includeText: false,
+    includeMedia: false,
+    timeZone: "Asia/Tokyo",
+  });
+});

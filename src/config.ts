@@ -103,7 +103,7 @@ const microsoftSchema = z.strictObject({
 });
 // Existing v1 configurations without a provider are SMTP.
 const emailSchema = z.union([smtpSchema, microsoftSchema, gmailSchema]);
-const timeZone = z
+export const timeZone = z
   .string()
   .min(1)
   .max(80)

@@ -76,12 +76,13 @@ export class Draft {
   ) {
     // Both channels share one mailbox. Keep it with the owner rules while any remain.
     this.config.mandatory = rules.length ? { email, rules } : undefined;
-    const { includeText, timeZone } = this.config.notifications ?? {};
+    const { includeText, includeMedia, timeZone } = this.config.notifications ?? {};
     this.config.notifications = platforms.length
       ? {
           platforms,
           ...(rules.length ? {} : { email }),
           ...(includeText === undefined ? {} : { includeText }),
+          ...(includeMedia === undefined ? {} : { includeMedia }),
           ...(timeZone && { timeZone }),
         }
       : undefined;

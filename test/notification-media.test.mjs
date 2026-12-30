@@ -250,7 +250,7 @@ test("preview failures, wrong identities and late results never suppress or chan
     group_name: "",
   });
   await service.drain(4000);
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, service.status.mediaReady ? 4 : 3);
   assert.equal(sent.length, 1);
   assert.match(sent[0].text, /群 23456.*QQ 34567.*ID -30.*合并转发.*图片/s);
   release.resolve({ messages: [{ sender: { nickname: "late" }, message: "late body" }] });
@@ -259,7 +259,7 @@ test("preview failures, wrong identities and late results never suppress or chan
   assert.equal(sent[0].rich, undefined);
 });
 
-test("an abort during media preparation stops work before SMTP submission", async (t) => {
+test("an abort during media preparation stops work before SMTP submission", ffmpeg, async (t) => {
   const started = Promise.withResolvers();
   const { service, emit, sent } = setup(t, {
     read: async (_, signal) => {
@@ -278,4 +278,15 @@ test("an abort during media preparation stops work before SMTP submission", asyn
   assert.equal(sent.length, 0);
   assert.equal(service.status.delivery.cancelled, 1);
   assert.equal(service.status.delivery.unknown, 0);
+});
+
+test("no available decoder means no download, no lookup of the cached file and a usable message", async (t) => {
+  t.mock.property(process, "env", { PATH: "/no-ffmpeg-here" });
+  const { service, emit, sent, calls } = setup(t);
+  emit(packet(-700, [file("secret")]));
+  await service.drain(300);
+  assert.equal(service.status.includeMedia, true);
+  assert.equal(service.status.mediaReady, false);
+  assert.equal(calls.length, 0);
+  assert.match(sent[0].text, /消息 ID -700.*\[图片\]/);
 });

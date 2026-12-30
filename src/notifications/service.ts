@@ -1,3 +1,4 @@
+import { decoderAvailable } from "./thumbnail.js";
 import { digestIncludesText, notificationEmail, type Context } from "../config.js";
 import { mailQueue, outgoingMail, type MandatoryEmail } from "../email.js";
 import type { IncomingEvent } from "../events/routing.js";
@@ -18,6 +19,7 @@ export class Notifications {
   private readonly delivery: MailQueue;
   private readonly sent = new OwnGroupMessages();
   private readonly includeText: boolean;
+  private readonly mediaReady: boolean;
   private muted = 0;
   private readonly thumbnails = { rendered: 0, unavailable: 0 };
 
@@ -29,6 +31,7 @@ export class Notifications {
     this.settings = new NotificationPreferences(ctx);
     const email = notificationEmail(ctx.config)!;
     this.includeText = digestIncludesText(ctx.config);
+    this.mediaReady = ctx.config.notifications?.includeMedia === true && decoderAvailable();
     this.delivery = mandatory?.notificationQueue() ?? mailQueue(ctx, email, "notifications");
     this.digest = new NotificationDigest(
       (content, view) =>
@@ -49,6 +52,7 @@ export class Notifications {
     return {
       includeText: this.includeText,
       includeMedia: this.ctx.config.notifications?.includeMedia === true,
+      mediaReady: this.mediaReady,
       timeZone: this.ctx.config.notifications?.timeZone ?? defaultTimeZone,
       thumbnails: { ...this.thumbnails },
       muted: this.muted,
@@ -92,7 +96,7 @@ export class Notifications {
             this.includeText,
             this.sent,
             update,
-            notifications.includeMedia,
+            this.mediaReady,
           );
     if (!card) {
       this.muted++;

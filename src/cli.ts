@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { defaultTimeZone } from "./notifications/display.js";
 import { parseArgs } from "node:util";
 import { configSchema, digestIncludesText, loadConfig, notificationEmail } from "./config.js";
 import { log, PublicError, safeError } from "./errors.js";
@@ -151,6 +152,16 @@ async function main() {
           console.error(
             "自主通知正文预览尚未应用，当前" + (preview ? "开启" : "关闭") + "。请重启常驻进程。",
           );
+        const media = "includeMedia" in live && live.includeMedia === true;
+        if (media !== (ctx.config.notifications.includeMedia === true))
+          console.error("自主通知缩略图设置尚未应用，请重启常驻进程。");
+        if (media && "mediaReady" in live && !live.mediaReady)
+          console.error("自主通知缩略图不可用，请安装 FFmpeg 后重启常驻进程。");
+        if (
+          ("timeZone" in live ? live.timeZone : "UTC") !==
+          (ctx.config.notifications.timeZone ?? defaultTimeZone)
+        )
+          console.error("自主通知显示时区尚未应用，请重启常驻进程。");
       }
       console.log(JSON.stringify(report, null, 2));
       if (values.check && report.ready !== true) process.exitCode = 1;

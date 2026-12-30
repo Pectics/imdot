@@ -1,3 +1,4 @@
+import { decoderAvailable } from "./notifications/thumbnail.js";
 import { notificationEmail, secret, type Context } from "./config.js";
 import { verifyEmail } from "./email.js";
 import { PublicError, safeError } from "./errors.js";
@@ -31,6 +32,12 @@ export async function doctor(ctx: Context, offline: boolean, clientMode: ClientM
     throw new PublicError("请在 Linux/macOS 上选择更短的配置目录（Unix socket 路径不超过 100 字节）。");
   }
   if (snowluma) for (const hint of grantHints(snowluma)) console.log("  提示 · " + hint);
+  if (ctx.config.notifications?.includeMedia)
+    console.log(
+      decoderAvailable()
+        ? "✓ 自主通知缩略图 · FFmpeg 可用"
+        : "  提示 · 未找到可用的 FFmpeg，邮件将保留图片、视频类型标记。",
+    );
   if (offline) {
     console.log("✓ 离线检查完成，未读取凭据或连接服务。");
     return;
