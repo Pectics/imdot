@@ -5,6 +5,7 @@ import type { MailQueue } from "../mail-queue.js";
 import { OwnGroupMessages, qqNotification } from "../snowluma/notifications.js";
 import { mentionsBot, telegramNotification } from "../telegram/notifications.js";
 import { NotificationDigest } from "./digest.js";
+import { prepareDigest, type PreviewSources } from "./prepare.js";
 import { NotificationPreferences } from "./preferences.js";
 import type { Address } from "./tools.js";
 
@@ -21,13 +22,18 @@ export class Notifications {
   constructor(
     private readonly ctx: Context,
     mandatory?: MandatoryEmail,
+    sources: PreviewSources = {},
   ) {
     this.settings = new NotificationPreferences(ctx);
     const email = notificationEmail(ctx.config)!;
     this.includeText = digestIncludesText(ctx.config);
     this.delivery = mandatory?.notificationQueue() ?? mailQueue(ctx, email, "notifications");
     this.digest = new NotificationDigest(
-      (content) => this.delivery.enqueue({ ...outgoingMail(email, content), rich: content.rich }),
+      (content, view) =>
+        this.delivery.enqueue(
+          { ...outgoingMail(email, content), rich: content.rich },
+          prepareDigest(view, ctx.config, sources),
+        ),
       undefined,
       ctx.config.notifications?.timeZone,
     );

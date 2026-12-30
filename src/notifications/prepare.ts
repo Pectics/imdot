@@ -1,0 +1,117 @@
+import { z } from "zod";
+import type { Config } from "../config.js";
+import { granted } from "../snowluma/extended/index.js";
+import type { PreviewQuery, SnowLumaConnection } from "../snowluma/connection.js";
+import { forwardNodes } from "../snowluma/preview.js";
+import { excerpt } from "./display.js";
+import type { DigestView } from "./digest.js";
+import { render } from "./render.js";
+
+export type PreviewSources = { qq?: Pick<SnowLumaConnection, "readPreview"> };
+type Job = (signal: AbortSignal) => Promise<void>;
+
+const groupInfo = z.object({ group_id: z.int(), group_name: z.string() });
+const userInfo = z.object({
+  user_id: z.int(),
+  group_id: z.int().optional(),
+  card: z.string().nullish(),
+  nickname: z.string().nullish(),
+});
+const forwardInfo = z.object({ messages: z.unknown() });
+
+// A single deadline includes identity checks, lookups, downloads and decoding.
+// Ignore late results even when a provider does not honour cancellation.
+async function run(jobs: Job[], parent: AbortSignal) {
+  const stop = new AbortController();
+  const signal = AbortSignal.any([parent, stop.signal]);
+  const deadline = setTimeout(() => stop.abort(), 2500);
+  const done = Promise.withResolvers<void>();
+  const abort = () => done.resolve();
+  signal.addEventListener("abort", abort, { once: true });
+  async function worker() {
+    while (!signal.aborted) {
+      const next = jobs.shift();
+      if (!next) return;
+      try {
+        await next(signal);
+      } catch {
+        /* Keep the original card on any failure. */
+      }
+    }
+  }
+  try {
+    await Promise.race([Promise.all([worker(), worker()]), done.promise]);
+  } finally {
+    clearTimeout(deadline);
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+export function prepareDigest(view: DigestView, config: Config, sources: PreviewSources) {
+  const forwards: Job[] = [];
+  const names: Job[] = [];
+  const qq = sources.qq;
+  function lookup(jobs: Job[], query: PreviewQuery, apply: (result: unknown) => void) {
+    if (!qq || !config.snowluma || !granted(config.snowluma, query.action) || jobs.length >= 4) return;
+    jobs.push(async (signal) => {
+      const value = await qq.readPreview(query, signal);
+      if (!signal.aborted) apply(value);
+    });
+  }
+
+  for (const group of view.groups) {
+    if (group.platform !== "snowluma") continue;
+    for (const chat of group.chats) {
+      const first = chat.items[0]!;
+      const group_id = first.qq?.group_id;
+      if (group_id && !chat.items.some((item) => item.chatName)) {
+        lookup(names, { action: "get_group_info", group_id }, (value) => {
+          const data = groupInfo.safeParse(value).data;
+          if (data?.group_id === group_id) first.chatName = excerpt(data.group_name, 40);
+        });
+      }
+      const users = new Set<number>();
+      for (const item of chat.items) {
+        const card = item.forward;
+        if (card?.id && !card.lines.length) {
+          lookup(forwards, { action: "get_forward_msg", id: card.id }, (value) => {
+            const preview = forwardNodes(forwardInfo.safeParse(value).data?.messages);
+            if (preview)
+              item.forward = {
+                ...preview,
+                title: card.title ?? preview.title,
+                count: card.count ?? preview.count,
+              };
+          });
+        }
+        const user_id = item.qq?.user_id;
+        if (!user_id || users.has(user_id) || (group_id ? item.author?.name : item.chatName)) continue;
+        users.add(user_id);
+        lookup(
+          names,
+          group_id
+            ? { action: "get_group_member_info", group_id, user_id }
+            : { action: "get_stranger_info", user_id },
+          (value) => {
+            const data = userInfo.safeParse(value).data;
+            if (data?.user_id !== user_id || data.group_id !== group_id) return;
+            const name = (group_id && excerpt(data.card, 32)) || excerpt(data.nickname, 32);
+            if (!name) return;
+            for (const peer of chat.items) {
+              if (peer.qq?.user_id !== user_id) continue;
+              if (peer.author) peer.author.name ??= name;
+              else if (!group_id) peer.chatName ??= name;
+            }
+          },
+        );
+      }
+    }
+  }
+
+  const jobs = [...forwards, ...names];
+  if (jobs.length)
+    return async (signal: AbortSignal) => {
+      await run(jobs, signal);
+      return render(view);
+    };
+}

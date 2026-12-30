@@ -18,7 +18,7 @@ import { Grants } from "../dist/oauth/store.js";
 import { getSettings, setSettings } from "../dist/notifications/tools.js";
 import { configFile, child, connect, post, headers, freePort, until } from "./support.mjs";
 import { snowFixture, env, group, peer, self, incoming } from "./snowluma.mjs";
-import { localSmtp, mailText, password, webhook, key, verifySigned } from "./notifications.mjs";
+import { localSmtp, mailText, mimeParts, password, webhook, key, verifySigned } from "./notifications.mjs";
 import { localTls } from "./tls.mjs";
 import { botId, chatId, env as tgEnv } from "./telegram-fixture.mjs";
 
@@ -28,7 +28,15 @@ const ordinary = (id, text) => ({ ...incoming(id, text), message: [{ type: "text
 
 async function fixture(
   t,
-  { owner = false, events = false, bot = false, oauth = false, includeText = true, digestPreview } = {},
+  {
+    owner = false,
+    events = false,
+    bot = false,
+    oauth = false,
+    includeText = true,
+    digestPreview,
+    reads = [],
+  } = {},
 ) {
   const cert = localTls(t);
   const mail = await localSmtp(t, cert.tls);
@@ -38,7 +46,7 @@ async function fixture(
   const config = {
     version: 1,
     mcp: { transport: "http", port, ...(oauth ? { publicOrigin: "https://test.example.invalid" } : {}) },
-    snowluma: { ...snow.config, reads: [], writes: [], events },
+    snowluma: { ...snow.config, reads, writes: [], events },
     ...(bot ? { telegram: { botId, polling: true, reads: [] } } : {}),
     ...(owner
       ? {
@@ -434,4 +442,81 @@ test("Microsoft Graph receives a 50-character notification preview while owner m
     assert.equal(r.saveToSentItems, true);
     assert.equal(r.message.toRecipients[0].emailAddress.address, dot);
   }
+});
+
+test("live QQ resource-only forwards enrich the selected SMTP digest without affecting owner mail or events", async (t) => {
+  const f = await fixture(t, {
+    owner: true,
+    reads: ["get_group_info", "get_forward_msg", "get_group_member_info"],
+  });
+  const service = await f.start();
+  const ids = [];
+  f.snow.respond = ({ action, params }, reply) => {
+    if (action === "get_group_info") {
+      assert.deepEqual(params, { group_id: group });
+      return reply({ group_id: group, group_name: "临时读到的群名" });
+    }
+    if (action === "get_group_member_info") {
+      assert.deepEqual(params, { group_id: group, user_id: peer });
+      return reply({ group_id: group, user_id: peer, card: "临时读到的群名片", nickname: "昵称" });
+    }
+    assert.equal(action, "get_forward_msg");
+    ids.push(params.id);
+    reply({
+      messages: Array.from({ length: 6 }, (_, i) => ({
+        sender: { nickname: "小白" },
+        message_id: 84006 + i,
+        message: [{ type: "text", data: { text: i >= 4 ? "隐藏尾部" : "第" + (i + 1) + "行" } }],
+      })),
+    });
+  };
+  const p = incoming(-702, "");
+  f.snow.send({
+    ...p,
+    sender: {},
+    message: [p.message[0], { type: "forward", data: { id: "private-resource-id" } }],
+  });
+  await until(
+    async () => (await f.status()).notifications.delivery.accepted === 1 && f.mail.mails.length === 2,
+    "forward digest",
+  );
+  const mime = f.mail.mails.find((m) => /multipart\/alternative/.test(m.raw));
+  assert.ok(mime);
+  const parts = mimeParts(mime.raw);
+  assert.deepEqual(
+    parts.map((p) => p.type),
+    ["text/plain", "text/html"],
+  );
+  for (const { body } of parts) {
+    assert.match(
+      body,
+      /临时读到的群名.*23456.*临时读到的群名片.*34567.*消息 ID -702.*小白的聊天记录.*第1行.*第4行.*查看 6 条转发消息/s,
+    );
+    assert.doesNotMatch(body, /隐藏尾部|84006|private-resource-id/);
+  }
+  assert.deepEqual(ids, ["private-resource-id"]);
+  const state = await f.status();
+  assert.equal(state.snowluma.connections, 1);
+  assert.equal(state.incoming, 1);
+  assert.equal(state.snowluma.pending, 0);
+  const owner = mailText(f.mail.mails.find((m) => m !== mime));
+  assert.doesNotMatch(
+    owner + JSON.stringify([state, service.capture]),
+    /临时读到|隐藏尾部|第1行|小白|private-resource-id/,
+  );
+});
+
+test("oversized forward lookup falls back without dropping the QQ session or retrying delivery", async (t) => {
+  const f = await fixture(t, { reads: ["get_forward_msg"] });
+  const service = await f.start();
+  f.snow.respond = (_, reply) => reply({ messages: [{ message: "z".repeat(4 * 1024 * 1024) }] });
+  f.snow.send({ ...incoming(-712, "", true), message: "[CQ:forward,id=too-large]" });
+  await until(async () => (await f.status()).notifications.delivery.accepted === 1, "fallback");
+  const state = await f.status();
+  assert.equal(state.ready, true);
+  assert.equal(state.snowluma.connections, 1);
+  assert.equal(state.snowluma.pending, 0);
+  assert.equal(f.mail.mails.length, 1);
+  assert.match(mailText(f.mail.mails[0]), /消息 ID -712.*\[合并转发\]/);
+  assert.doesNotMatch(mailText(f.mail.mails[0]) + JSON.stringify(service.capture), /too-large|zzzzz/);
 });

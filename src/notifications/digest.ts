@@ -11,6 +11,7 @@ export type Card = {
   timestamp: string;
   sequence?: number;
   forward?: ForwardPreview;
+  qq?: { group_id?: number; user_id?: number };
   urgent: boolean;
   mentioned?: boolean;
   reference: string;
@@ -96,6 +97,7 @@ class Batch {
       chatName: excerpt(card.chatName, 40),
       author: card.author && { name: excerpt(card.author.name, 32), id: line(card.author.id, 64) },
       sequence: card.sequence,
+      qq: card.qq && { ...card.qq },
       forward: card.forward && { ...card.forward, lines: card.forward.lines.slice(0, 4) },
       urgent: card.urgent,
       mentioned: card.mentioned,

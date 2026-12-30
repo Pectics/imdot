@@ -116,7 +116,10 @@ export function qqNotification(
     (groupId === undefined ? undefined : excerpt(sender?.card, 32)) ?? excerpt(sender?.nickname, 32);
   const title = groupId === undefined ? "私聊 QQ " + d.user_id : "群 " + groupId;
   const chatName = groupId === undefined ? name : matches ? excerpt(raw.group_name, 40) : undefined;
-  const base = { target, title, chatName, timestamp: event.timestamp };
+  const qq = includeText
+    ? { group_id: groupId, user_id: "notice_type" in d ? undefined : d.user_id }
+    : undefined;
+  const base = { target, title, chatName, qq, timestamp: event.timestamp };
   if ("notice_type" in d) {
     const personal =
       d.notice_type === "notify"
