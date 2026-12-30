@@ -33,6 +33,16 @@ imdot_compose --profile local run --rm imdot node dist/cli.js doctor --offline -
 
 镜像以 UID/GID `1000:1000` 运行。卷 `imdot-data` 挂在 `/data`，保留 `imdot.json`、`.env` 和 `.imdot/` 中的订阅、授权记录、登录缓存及其他状态。由 imdot 直接读取同目录的 `.env`，无需将它交给 Compose 或加入镜像。向导会原子替换文件，须使整个目录可写。若改用宿主机目录，预先核对容器内属主，私有目录用 0700，文件用 0600，并确保文件系统支持 Unix socket、硬链接和 SQLite 文件锁。macOS 优先使用 Docker 命名卷。
 
+### 可选的媒体解码器
+
+默认镜像无需安装 FFmpeg。要发送[图片缩略图和视频封面](notifications.md#图片缩略图和视频封面)，可用以下命令替换上面的构建命令。升级时也传入同一构建参数。
+
+```bash
+imdot_compose --profile local build --build-arg IMDOT_FFMPEG=1 imdot
+```
+
+构建后再在向导中启用缩略图。保留只读容器和原有挂载即可。仅使用消息、名称和转发卡片预览时无需这个构建参数。
+
 ## 选择一个 Compose 模式
 
 示例没有自动启动的服务，每次只启用一个 [profile](https://docs.docker.com/compose/how-tos/profiles/)。切换前先对原模式执行 `down`，保留数据卷。不要使用 `--profile '*'` 或在另一处运行同一账号。

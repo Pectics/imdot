@@ -97,6 +97,8 @@ pnpm run doctor --remote --client-mode cimd
 
 ### 完成配对
 
+[查看配对页示例](consent.png)。页面会跟随系统切换浅色与深色。
+
 1. 在打开的授权页核对地址栏域名，确认是刚才自己从 ChatGPT 发起的连接。授权期限默认选中「长期有效，直到撤销」。**长期令牌泄露后可一直被使用，直到撤销。** 临时测试可改选「仅 1 小时」。
 2. 在项目终端运行 `pnpm run pair`。自定义配置时加 `-c /绝对路径/imdot.json`。核对终端显示的权限，把一次性配对码粘到**自己域名下的授权页**，确认期限后选择「允许连接」。不要把配对码贴进聊天或发给他人。
 3. 配置了平台时运行 `pnpm run status --check`，检查 `ready` 和 `oauth.clients`。回到 ChatGPT，在新会话中选中 imdot。QQ 可用这句做只读验收，**“只调用一次 imdot 的 snowluma_get_status，返回 online、good 和 retcode。”** 再看 `calls.oauth.succeeded` 是否增加。空服务没有平台工具，可参考[只读配置](../examples/chatgpt.json)。
