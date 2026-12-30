@@ -144,6 +144,11 @@ export class TelegramConnection {
     await this.check(timeout(this.shutdown.signal));
   }
 
+  async readPreview(fileId: string, signal: AbortSignal) {
+    if (!this.config.polling || !this.online || !this.session) return;
+    return this.api.readPreview(fileId, AbortSignal.any([signal, this.session.signal]));
+  }
+
   async invoke(method: string, params: Record<string, unknown>) {
     const { method: action, write, data, key } = telegramCall(this.config, method, params);
     if (key) throw new PublicError("防重键仅由 Telegram 工具处理。", -32602);

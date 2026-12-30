@@ -255,3 +255,59 @@ test("close cancels an in-flight write, leaves it unknown, and forbids new reque
   assert.equal(connection.online, false);
   assert.equal(state.calls.filter((c) => c.method === "sendMessage").length, 1);
 });
+
+test("Telegram notification images keep the bot token on the fixed file endpoint and reject unsafe file paths", async () => {
+  const file_id = "Example_id-005";
+  const signal = new AbortController().signal;
+  const history = [];
+  let file = { file_id, file_path: "photos/file_3.jpg", file_size: 4 };
+  let download = () => new Response("test");
+  const api = new TelegramApi(token, async (url, init) => {
+    history.push({ url, init });
+    if (url === endpoint + "/getFile") return ok(file);
+    return download();
+  });
+  assert.deepEqual(await api.readPreview(file_id, signal), Buffer.from("test"));
+  assert.equal(history.length, 2);
+  assert.deepEqual(JSON.parse(history[0].init.body), { file_id });
+  assert.equal(history[1].url, "https://api.telegram.org/file/bot" + token + "/photos/file_3.jpg");
+  assert.equal(history[1].init.method, "GET");
+  for (const { init } of history) {
+    assert.equal(init.redirect, "error");
+    assert.equal(init.credentials, "omit");
+    assert.equal(init.referrerPolicy, "no-referrer");
+    assert.equal(init.signal, signal);
+  }
+  for (const file_path of [
+    "../x.jpg",
+    "photos/file.mp4",
+    "https://example.invalid/file.jpg",
+    "/photos/file.jpg",
+    "photos/../file.jpg",
+    "photos/file.jpg?other",
+    "photos/%2e%2e/x.jpg",
+  ]) {
+    const start = history.length;
+    file = { file_id, file_path };
+    assert.equal(await api.readPreview(file_id, signal), undefined);
+    assert.equal(history.length, start + 1);
+  }
+  file = { file_id, file_path: "photos/file.jpg", file_size: 4 * 1024 * 1024 + 1 };
+  const before = history.length;
+  assert.equal(await api.readPreview(file_id, signal), undefined);
+  file = { file_id: "other", file_path: "photos/other.jpg" };
+  assert.equal(await api.readPreview(file_id, signal), undefined);
+  assert.equal(await api.readPreview("file://path", signal), undefined);
+  assert.equal(history.length, before + 2);
+  file = { file_id, file_path: "thumbnails/file_3.jpg" };
+  for (const fail of [
+    () => new Response(null, { status: 302, headers: { Location: "https://example.invalid" } }),
+    () => new Response(new Uint8Array(4 * 1024 * 1024 + 1)),
+    () => {
+      throw new Error(token);
+    },
+  ]) {
+    download = fail;
+    assert.equal(await api.readPreview(file_id, signal), undefined);
+  }
+});

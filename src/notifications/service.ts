@@ -89,6 +89,7 @@ export class Notifications {
             this.includeText,
             mentionsBot(update, event, username),
             update,
+            this.mediaReady,
           )
         : qqNotification(
             event,

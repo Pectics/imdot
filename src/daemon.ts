@@ -240,7 +240,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
     if (mandatory) email = new MandatoryEmail(ctx, mandatory);
     if (ctx.config.notifications) {
       try {
-        notifications = new Notifications(ctx, email, { qq });
+        notifications = new Notifications(ctx, email, { qq, telegram: bot });
       } catch (error) {
         notificationProblem = safeError(error);
         log(notificationProblem.message);

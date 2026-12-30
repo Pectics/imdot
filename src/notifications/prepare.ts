@@ -1,3 +1,5 @@
+import type { TelegramConnection } from "../telegram/connection.js";
+import { thumbnail } from "./thumbnail.js";
 import { z } from "zod";
 import type { Config } from "../config.js";
 import { granted } from "../snowluma/extended/index.js";
@@ -8,7 +10,10 @@ import { excerpt } from "./display.js";
 import type { DigestView } from "./digest.js";
 import { render } from "./render.js";
 
-export type PreviewSources = { qq?: Pick<SnowLumaConnection, "readPreview"> };
+export type PreviewSources = {
+  qq?: Pick<SnowLumaConnection, "readPreview">;
+  telegram?: Pick<TelegramConnection, "readPreview">;
+};
 type Job = (signal: AbortSignal) => Promise<void>;
 
 const groupInfo = z.object({ group_id: z.int(), group_name: z.string() });
@@ -75,10 +80,18 @@ export function prepareDigest(
         if (!config.notifications?.includeMedia || !refs) continue;
         for (const [index, ref] of refs.entries()) {
           if (media.length >= 4) break;
-          if (ref.fileId && (!config.snowluma || !granted(config.snowluma, "download_file_image_stream")))
+          if (
+            ref.platform === "snowluma" &&
+            ref.fileId &&
+            (!config.snowluma || !granted(config.snowluma, "download_file_image_stream"))
+          )
             delete ref.fileId;
           media.push(async (signal) => {
-            const content = await qqThumbnail(ref, qq, signal);
+            let content: Buffer | undefined;
+            if (ref.platform === "telegram") {
+              const bytes = await sources.telegram?.readPreview(ref.fileId, signal);
+              if (bytes) content = await thumbnail(bytes, false, signal);
+            } else content = await qqThumbnail(ref, qq, signal);
             if (!signal.aborted && content) item.thumbnails[index] = { type: ref.type, content };
           });
         }

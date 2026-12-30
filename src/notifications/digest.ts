@@ -1,3 +1,4 @@
+import type { TelegramMedia } from "../telegram/notifications.js";
 import type { QQMedia } from "../snowluma/media.js";
 import type { ForwardPreview } from "../snowluma/preview.js";
 import { render } from "./render.js";
@@ -12,7 +13,7 @@ export type Card = {
   timestamp: string;
   sequence?: number;
   messageId?: number;
-  media?: QQMedia[];
+  media?: (QQMedia | TelegramMedia)[];
   forward?: ForwardPreview;
   qq?: { group_id?: number; user_id?: number };
   urgent: boolean;

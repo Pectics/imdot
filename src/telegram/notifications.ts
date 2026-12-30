@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { previewFileId } from "./api.js";
 import { excerpt } from "../notifications/display.js";
 import type { TelegramEvent } from "./events.js";
 import { channel, type OwnerRules, type Coverage, type Mode } from "../notifications/policy.js";
@@ -125,12 +126,53 @@ const profile = z.object({
   last_name: z.unknown().optional(),
   username: z.unknown().optional(),
 });
+const photo = z.object({
+  file_id: previewFileId,
+  width: z.int().positive(),
+  height: z.int().positive(),
+  file_size: z
+    .int()
+    .positive()
+    .max(4 * 1024 * 1024)
+    .optional(),
+});
+const photos = z.array(photo).max(16);
+const video = z.object({ thumbnail: photo.optional(), cover: photos.optional() });
 const source = z.object({
+  has_media_spoiler: z.unknown().optional(),
+  is_paid_post: z.unknown().optional(),
+  paid_media: z.unknown().optional(),
+  photo: z.unknown().optional(),
+  video: z.unknown().optional(),
+  video_note: z.unknown().optional(),
+  animation: z.unknown().optional(),
   message_id: z.int(),
   chat: profile,
   from: profile.optional(),
   sender_chat: profile.optional(),
 });
+
+export type TelegramMedia = { platform: "telegram"; type: "image" | "video"; fileId: string };
+
+function mediaRefs(message: z.infer<typeof source>, type: string): TelegramMedia[] | undefined {
+  if (message.has_media_spoiler || message.is_paid_post || message.paid_media) return;
+  const movie =
+    type === "video" || type === "video_note" || type === "animation"
+      ? video.safeParse(message[type]).data
+      : undefined;
+  // Use a photo size or an existing video cover. Never request a video file.
+  const sizes = type === "photo" ? photos.safeParse(message.photo).data : movie?.cover;
+  const distance = (p: z.infer<typeof photo>) => Math.abs(Math.max(p.width, p.height) - 480);
+  const still = movie?.thumbnail ?? sizes?.sort((a, b) => distance(a) - distance(b))[0];
+  if (still)
+    return [
+      {
+        platform: "telegram",
+        type: movie ? "video" : "image",
+        fileId: Buffer.from(still.file_id).toString(),
+      },
+    ];
+}
 
 function display(person?: z.infer<typeof profile>) {
   if (!person) return;
@@ -144,6 +186,7 @@ export function telegramNotification(
   includeText: boolean,
   mentioned: boolean,
   update?: unknown,
+  includeMedia = false,
 ) {
   const d = event.data;
   const target = {
@@ -155,10 +198,11 @@ export function telegramNotification(
   const title =
     labels[d.chat_type] + " " + d.chat_id + (d.message_thread_id ? " · 话题 " + d.message_thread_id : "");
   const raw =
-    includeText && !d.has_protected_content && update && typeof update === "object"
+    (includeText || includeMedia) && !d.has_protected_content && update && typeof update === "object"
       ? source.safeParse((update as Record<string, unknown>)[event.telegram]).data
       : undefined;
-  const message = raw?.message_id === d.message_id && raw.chat.id === d.chat_id ? raw : undefined;
+  const verified = raw?.message_id === d.message_id && raw.chat.id === d.chat_id ? raw : undefined;
+  const message = includeText ? verified : undefined;
   const chatName =
     display(message?.chat) ??
     (d.chat_type === "private" && message?.from?.id === d.chat_id ? display(message.from) : undefined);
@@ -186,6 +230,8 @@ export function telegramNotification(
     title,
     chatName,
     author,
+    messageId: d.message_id,
+    media: includeMedia && verified ? mediaRefs(verified, d.content_type) : undefined,
     timestamp: event.timestamp,
     urgent: d.chat_type === "private" || d.reply_to_bot || mentioned,
     mentioned,

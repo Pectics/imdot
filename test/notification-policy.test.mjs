@@ -160,3 +160,32 @@ test("Telegram uses native sender identities, suppressing protected and metadata
   for (const value of [build({}, false), build({ has_protected_content: true }), decodeUpdate(update, botId)])
     assert.doesNotMatch(JSON.stringify(value), /群名|Alex|Lee/);
 });
+
+test("Telegram previews select photo sizes or video covers without reading protected, paid or spoiler media", () => {
+  const photo = (file_id, size) => ({ file_id, width: size, height: size });
+  const fields = {
+    message_id: 15,
+    from: { id: 5, first_name: "hidden" },
+    date: 1770000000,
+    chat: { id: -77, title: "hidden", type: "supergroup" },
+  };
+  const photos = [photo("large", 1280), photo("small", 90), photo("medium", 320)];
+  function build(value, includeMedia = true) {
+    const raw = { update_id: 15, message: { ...fields, ...value } };
+    return telegramNotification(decodeUpdate(raw, botId), ordinary, false, false, raw, includeMedia);
+  }
+  const card = build({ photo: photos });
+  assert.deepEqual(card.media, [{ platform: "telegram", type: "image", fileId: "medium" }]);
+  assert.doesNotMatch(JSON.stringify(card), /large|small|hidden/);
+  assert.equal(build({ photo: photos }, false).media, undefined);
+  const video = { file_id: "original", thumbnail: photo("cover", 320) };
+  assert.deepEqual(build({ video }).media, [{ platform: "telegram", type: "video", fileId: "cover" }]);
+  assert.equal(build({ video: { file_id: "original" } }).media, undefined);
+  for (const options of [
+    { has_protected_content: true },
+    { has_media_spoiler: true },
+    { paid_media: {} },
+    { is_paid_post: true },
+  ])
+    assert.equal(build({ photo: photos, ...options }).media, undefined);
+});
