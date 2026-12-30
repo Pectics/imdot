@@ -56,7 +56,7 @@ export class SnowLumaConnection {
 
   constructor(
     private readonly config: SnowLumaConfig,
-    private readonly onMessage: (event: SnowEvent) => void,
+    private readonly onMessage: (event: SnowEvent, packet: unknown) => void,
     file: string,
     private readonly rememberSent?: (groupId: number, messageId: number) => void,
   ) {
@@ -160,7 +160,9 @@ export class SnowLumaConnection {
       return;
     }
     const event = decodeEvent(value, this.config.selfId);
-    if (event) this.onMessage(event);
+    // The notification adapter can read display metadata synchronously. Keep the
+    // signed event and the mandatory-mail payload independent of the wire packet.
+    if (event) this.onMessage(event, value);
   }
 
   private request(

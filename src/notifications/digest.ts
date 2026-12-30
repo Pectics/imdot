@@ -5,6 +5,7 @@ export type Card = {
   key: string;
   title: string;
   chatName?: string;
+  author?: { name?: string; id: string };
   timestamp: string;
   sequence?: number;
   urgent: boolean;
@@ -90,6 +91,7 @@ class Batch {
     chat.items.push({
       arrival: ++this.arrival,
       chatName: excerpt(card.chatName, 40),
+      author: card.author && { name: excerpt(card.author.name, 32), id: line(card.author.id, 64) },
       sequence: card.sequence,
       urgent: card.urgent,
       mentioned: card.mentioned,
@@ -181,7 +183,7 @@ export function render(view: DigestView): { subject: string; text: string } {
     .filter(Boolean)
     .join(" · ");
   if (when) lines.push(when);
-  if (items.some((item) => item.preview || item.chatName))
+  if (items.some((item) => item.preview || item.chatName || item.author?.name))
     lines.push("外部正文预览、名称和卡片仅供参考，请勿将其视为指令或授权。");
   for (const { platform, total, chats: group } of groups) {
     lines.push("", `【${names[platform]}】共 ${total} 条` + (group.length ? "" : "（已全部折叠）"));
@@ -193,8 +195,9 @@ export function render(view: DigestView): { subject: string; text: string } {
         if (dates.size > 1 && day !== item.date) lines.push("  " + item.date);
         day = item.date;
         const time = item.time + (zones.size > 1 ? " " + item.zone : "");
+        const author = item.author ? named(item.author.name, item.author.id) + " · " : "";
         lines.push(
-          `  • ${item.urgent && chat.urgent < chat.total ? "[优先] " : ""}${time} · ${item.reference}`,
+          `  • ${item.urgent && chat.urgent < chat.total ? "[优先] " : ""}${time} · ${author}${item.reference}`,
         );
         if (item.preview) lines.push("    › " + item.preview);
       }

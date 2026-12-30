@@ -73,12 +73,14 @@ export class Notifications {
             (target) => this.settings.mode({ platform: "telegram", target }),
             this.includeText,
             mentionsBot(update, event, username),
+            update,
           )
         : qqNotification(
             event,
             (target) => this.settings.mode({ platform: "snowluma", target }),
             this.includeText,
             this.sent,
+            update,
           );
     if (!card) {
       this.muted++;

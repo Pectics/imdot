@@ -107,7 +107,11 @@ test("one event, two independent emails and a signed webhook; muting with MCP le
     return res.structuredContent;
   };
   assert.equal((await invoke(getSettings, address)).mandatory, "always");
-  f.snow.send(incoming(-301, "test-one"));
+  f.snow.send({
+    ...incoming(-301, "test-one"),
+    group_name: "闲聊小组",
+    sender: { card: "该群已被封禁", nickname: "昵称" },
+  });
   await until(async () => {
     const s = await f.status();
     return s.mandatory.accepted === 1 && s.notifications.delivery.accepted === 1 && s.events.accepted === 1;
@@ -119,6 +123,15 @@ test("one event, two independent emails and a signed webhook; muting with MCP le
     assert.deepEqual(m.recipients, ["RCPT TO:<dot@example.invalid>"]);
   }
   verifySigned(hook.events[0], result.body.result.id, key(4));
+  const bodies = f.mail.mails.map(mailText);
+  const digest = bodies.find((body) => body.includes("通知中心") || body.includes("【SnowLuma · QQ】"));
+  assert.match(digest, /"闲聊小组"（群 23456）/);
+  assert.match(digest, /"该群已被封禁"（QQ 34567） · @本人 · 消息 ID -301/);
+  assert.doesNotMatch(digest, /昵称/);
+  assert.doesNotMatch(
+    bodies.find((body) => body !== digest) + JSON.stringify(hook.events[0]),
+    /闲聊小组|该群已被封禁|昵称/,
+  );
   const changed = await invoke(setSettings, { ...address, mode: "muted", duration: null });
   assert.deepEqual(changed, { ...address, mode: "muted", expires_at: null, mandatory: "always" });
   f.snow.send(incoming(-302, "test-two"));
@@ -178,7 +191,7 @@ test("verified OAuth over HTTP can manage a single conversation without native w
   assert.equal(state.notifications.muted, 1);
   const text = mailText(f.mail.mails[0]);
   assert.match(text, /@本人.*-412/);
-  assert.doesNotMatch(text, /-411|silent|never-forward-private-text/);
+  assert.doesNotMatch(text, /-411|silent|never-forward-private-text|local-only/);
   assert.equal((await call(getSettings, {})).structuredContent.overrides.length, 1);
   grants.revoke(tokens.access_token);
   assert.equal((await post(f.port, "tools/call", command(getSettings, {}), auth)).status, 401);
