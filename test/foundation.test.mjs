@@ -71,6 +71,25 @@ test("HTTP discovery lists only configured SnowLuma tools and events, even witho
   assert.match(result.content[0].text, /daemon/);
 });
 
+test("events/list uses the default MCP schema dialect for SnowLuma and Telegram", async (t) => {
+  const port = await freePort();
+  const file = configFile(t, {
+    version: 1,
+    mcp: { port },
+    snowluma: { url: "ws://127.0.0.1:1", selfId: 99 },
+    telegram: { botId: 70001, polling: true, events: true },
+  });
+  await httpFrontend(t, file);
+  const { events } = (await post(port, "events/list")).body.result;
+  assert.equal(events.length, 14);
+  for (const event of events) {
+    for (const key of ["inputSchema", "payloadSchema"]) {
+      assert.equal(event[key].type, "object", event.name + "." + key);
+      assert.equal(Object.hasOwn(event[key], "$schema"), false, event.name + "." + key);
+    }
+  }
+});
+
 test("invalid config and missing credentials fail without printing secrets", async (t) => {
   const file = configFile(t, {
     version: 1,

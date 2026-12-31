@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { invalid } from "../errors.js";
+import { eventDefinition } from "../events/definition.js";
 import { telegramChatId, telegramSchema } from "./config.js";
 
 const messages = z.enum(["message", "edited_message"]);
@@ -212,19 +213,12 @@ const labels = {
 };
 export const telegramEventDefinitions = kinds.map((telegram) => {
   const post = isPost(telegram);
-  return {
-    name: "telegram." + telegram,
-    description:
-      "Telegram " +
-      (post ? "" : "私聊、群或超级群") +
-      labels[telegram] +
-      "。可筛选会话、发送者、内容和回复。",
-    delivery: ["webhook"],
-    inputSchema: z.toJSONSchema(post ? postFilter : messageFilter, { target: "draft-7", io: "input" }),
-    payloadSchema: z.toJSONSchema(payload.extend({ chat_type: post ? channel : chats }), {
-      target: "draft-7",
-    }),
-  };
+  return eventDefinition(
+    "telegram." + telegram,
+    "Telegram " + (post ? "" : "私聊、群或超级群") + labels[telegram] + "。可筛选会话、发送者、内容和回复。",
+    post ? postFilter : messageFilter,
+    payload.extend({ chat_type: post ? channel : chats }),
+  );
 });
 
 export function parseTelegramRule(name: string, args: unknown): TelegramRule {

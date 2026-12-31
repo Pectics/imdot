@@ -10,32 +10,26 @@ import {
   privateFilter,
   type Rule,
 } from "../snowluma/filters.js";
+import { eventDefinition } from "./definition.js";
 
 const groupName = "snowluma.group_message";
 const privateName = "snowluma.private_message";
-const definition = (name: string, description: string, input: z.ZodObject, payload: z.ZodObject) => ({
-  name,
-  description,
-  delivery: ["webhook"],
-  inputSchema: z.toJSONSchema(input, { target: "draft-7", io: "input" }),
-  payloadSchema: z.toJSONSchema(payload, { target: "draft-7" }),
-});
 
 export const eventDefinitions = [
-  definition(
+  eventDefinition(
     groupName,
     "收到他人发送的 QQ 群消息。可限制群号、发送者、是否 @ 本人和正文。",
     groupFilter,
     groupData,
   ),
-  definition(
+  eventDefinition(
     privateName,
     "收到他人发送的 QQ 私聊。可限制发送者、自动回复标记和正文。",
     privateFilter,
     privateData,
   ),
   ...noticeDefinitions.map(({ name, description, filter, data }) =>
-    definition(name, description, filter, data),
+    eventDefinition(name, description, filter, data),
   ),
 ];
 
