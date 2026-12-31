@@ -15,6 +15,22 @@
 
 每个配置目录一位所有者、一个 daemon。独立前端可同时使用 stdio 和 HTTP，通过配置旁的 `.imdot/daemon.sock` 与 daemon 通信。目录 0700，socket 及状态文件 0600。Unix socket 绝对路径不超过 100 字节。同一系统用户能访问本地接口，请勿与不受信任的插件、其他租户共用账户。空配置只有 MCP 前端，无需 daemon。
 
+## 出站代理
+
+imdot 启动时读取进程环境，默认直连。需要网关时，将下面的示例地址换成可信的 HTTP 或 HTTPS 代理。应用的授权请求、Telegram、Microsoft Graph、Gmail、远程 SnowLuma WSS、SMTP、QQ 媒体下载和 MCP Events 回调共用这组设置。
+
+```bash
+export HTTPS_PROXY=http://127.0.0.1:7890
+export NO_PROXY=mail.example.org:587,.corp.example.org
+pnpm run doctor
+pnpm start
+```
+
+- HTTPS、WSS 和启用 TLS 的 SMTP 优先用 `HTTPS_PROXY`，缺省时使用 `HTTP_PROXY`。两者接受 `http://` 和 `https://` 地址。每个变量都兼容小写，同名变量以非空小写值优先。地址或协议无效时启动报错。代理连接失败时，请求失败，避免流量意外转为直连。
+- `NO_PROXY` 按目标主机匹配，多个值用逗号隔开。域名及其子域可写 `.example.org`，只匹配子域可写 `*.example.org`。支持 IP、主机加端口、`[IPv6]:端口` 和全局直连 `*`。Unix socket、本机回环，以及使用单段主机名、私网 IP、`.local` 或 `.internal` 的平台和邮件连接直接访问。内网自定义域名请列入 `NO_PROXY`。
+- 网关须允许目标端口的 CONNECT。Webhook 和 QQ 媒体还要求本机 DNS 返回全部为公网的地址，并允许向已校验的 IP 建立隧道。TLS 始终校验原目标身份。若 SMTP 端口被网关限制，可按网络策略将邮件主机和端口加入直连例外。
+- 通过服务管理器将这些变量传入进程。配置目录内的 `.env` 由 imdot 按名称读取应用凭据，代理变量需在进程启动前导出。分开部署时，给 daemon 和 HTTP 前端传入相同的代理环境，修改后重启对应进程。含认证信息的代理地址属于凭据，应通过私有环境文件注入，并保护到网关的连接。
+
 ## 本机客户端
 
 ### stdio
@@ -62,6 +78,8 @@
 - 正常 SIGINT / SIGTERM 会先停止接收新工具请求，给在途工具最多 5 秒返回回执，再给邮件和回调最多 8 秒并行排空。保留 socket 直到投递组件关闭。强制停止可能丢失内存任务。已在途的写请求、邮件或回调可能已生效，结果不明时请先查上游。
 
 ## 升级与回退
+
+升级时检查启动环境中已有的代理变量。保留需要的网关地址和直连例外，原有 `imdot.json` 可直接使用。请确认网关支持签名回调所需的 IP 隧道，并核对远程 WSS 与 SMTP 的出站路线。
 
 启用[长期 OAuth 授权](chatgpt.md#完成配对)时，请同时升级常驻进程、HTTP 前端和用于配对的 CLI。新版本读取旧授权时保留原有效期。旧版不识别长期授权，混用旧版进程或回退时可能将它清理，之后需重新配对。
 

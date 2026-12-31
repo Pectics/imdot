@@ -26,6 +26,7 @@ pnpm audit
 | [基础入口](../test/foundation.test.mjs) | 官方 MCP 客户端连接 stdio 与 Streamable HTTP，空配置、发现、鉴权、请求格式及大小限制 |
 | [新版 MCP](../test/modern-client.test.mjs) | 用 v2 SDK 固定 `2026-07-28`，核对两种传输的发现与工具调用、事件扩展、签名事件和取消后的订阅计数 |
 | [官方 webhook 接收器](../test/modern-webhook.test.mjs) | 新版 SDK 验证 imdot 的签名挑战、事件及密钥轮换，拒绝签名错误、订阅未绑定和正文改动 |
+| [出站代理](../test/proxy.test.mjs) | 本地 HTTP 与 HTTPS 网关验证环境变量优先级、直连例外、CONNECT 地址、两端 TLS、签名挑战与投递、超时诊断、媒体及客户端选路 |
 | [QQ 扩展目录](../test/snowluma-catalog.test.mjs) | 核对 SDK 230 个动作名的集合和分类，逐项验证 MCP 输入、独立授权和未接入项。用[隔离的双前端测试](../test/snowluma-e2e.test.mjs)验证申请、防重、临时引用、流式分帧、断线与账号核验 |
 | [SnowLuma 工具](../test/native.test.mjs) | 配合[互动测试](../test/native-interactions.test.mjs)，通过 CLI 和正向 WS 核对原有 64 项工具的动作名和参数映射。覆盖乱序回执、运行时换号、断线重连、实时历史、写操作防重和错误边界 |
 | [Microsoft 邮件](../test/microsoft.test.mjs) | 使用真实 MSAL 与模拟授权服务，覆盖设备码、浏览器回调及 PKCE、缓存加密与刷新、Graph 发件与错误隔离 |

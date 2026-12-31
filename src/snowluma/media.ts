@@ -1,7 +1,6 @@
-import https from "node:https";
 import type { IncomingMessage } from "node:http";
 import { z } from "zod";
-import { safeLookup } from "../events/webhook.js";
+import { publicHttps } from "../public-https.js";
 import { missingIndex } from "../notifications/mp4.js";
 import { imageLimit, thumbnail, videoLimit } from "../notifications/thumbnail.js";
 import type { SnowLumaConnection } from "./connection.js";
@@ -105,21 +104,10 @@ async function readMedia(res: IncomingMessage, range?: Range): Promise<Part | un
 }
 
 function request(url: string, signal: AbortSignal, range?: Range) {
-  return new Promise<Part | undefined>((resolve) => {
-    const req = https.get(
-      url,
-      {
-        lookup: safeLookup,
-        agent: false,
-        rejectUnauthorized: true,
-        minVersion: "TLSv1.2",
-        signal,
-        headers: range ? { Range: "bytes=" + range.start + "-" + range.end } : {},
-      },
-      (res) => void readMedia(res, range).then(resolve, () => resolve(undefined)),
-    );
-    req.on("error", () => resolve(undefined));
-  });
+  const headers = range ? { Range: "bytes=" + range.start + "-" + range.end } : {};
+  return publicHttps(new URL(url), { headers, signal }, (res) => readMedia(res, range)).catch(
+    () => undefined,
+  );
 }
 
 export async function downloadQQ(url: string, video: boolean, signal: AbortSignal) {

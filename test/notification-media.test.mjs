@@ -125,6 +125,7 @@ test("QQ media sources are top-level, non-flash, exact CDN paths or opaque cache
 });
 
 test("downloads bind verified public DNS, reject redirects, compression and both claimed and actual oversize", async (t) => {
+  t.mock.property(process, "env", {});
   const signal = new AbortController().signal;
   const records = [];
   const cases = [

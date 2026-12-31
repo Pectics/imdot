@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { loadConfig } from "../dist/config.js";
+import { outbound } from "../dist/proxy.js";
 
 const file = "/data/imdot.json";
 const { mcp, snowluma, telegram } = loadConfig(file).config;
@@ -20,6 +21,7 @@ if (process.argv[2] === "--https") {
 } else {
   // 空 HTTP 服务没有 daemon。探测回环地址上的鉴权挑战，不读取令牌或访问公网。
   if (mcp.transport === "http") {
+    outbound().install();
     const response = await fetch("http://127.0.0.1:" + mcp.port + "/mcp", {
       redirect: "error",
       signal: AbortSignal.timeout(3000),

@@ -5,6 +5,7 @@ import { configSchema, digestIncludesText, loadConfig, notificationEmail } from 
 import { log, PublicError, safeError } from "./errors.js";
 import { version } from "./version.js";
 import { rpc } from "./ipc.js";
+import { outbound } from "./proxy.js";
 
 const help = `imdot ${version} · I'm Dot. Everywhere.
 
@@ -97,6 +98,8 @@ async function main() {
     console.log(JSON.stringify(snowLumaInventory(), null, 2));
     return;
   }
+  if (["init", "start", "daemon", "mcp", "test-mail", "doctor"].includes(command) && !values.offline)
+    outbound().install();
   if (command === "init") return (await import("./wizard.js")).wizard(values.config);
   const ctx = loadConfig(values.config);
   switch (command) {

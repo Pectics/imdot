@@ -138,6 +138,7 @@ test(
     const index = file.indexOf("moov") - 4;
     assert.ok(index > 1024 * 1024);
     const url = "https://multimedia.nt.qq.com.cn/download?fileid=sample";
+    t.mock.property(process, "env", { PATH: process.env.PATH });
     const ranges = [];
     let bad;
     t.mock.method(https, "get", (address, opts, reply) => {

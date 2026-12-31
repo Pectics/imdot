@@ -116,7 +116,7 @@ export async function webhook(t, tls) {
     for await (const chunk of req) chunks.push(chunk);
     const raw = Buffer.concat(chunks).toString();
     const parsed = JSON.parse(raw);
-    const item = { raw, body: parsed, headers: req.headers };
+    const item = { raw, body: parsed, headers: req.headers, servername: req.socket.servername };
     res.setHeader("Content-Type", "application/json");
     if (parsed.type === "verification") {
       state.challenges.push(item);

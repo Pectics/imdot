@@ -4,6 +4,7 @@ import WebSocket from "ws";
 import { z } from "zod";
 import { snowToken, type SnowLumaConfig } from "../config.js";
 import { PublicError, log, safeError } from "../errors.js";
+import { outbound } from "../proxy.js";
 import { granted, scopeOf, writeAction } from "./extended/index.js";
 import { cachedMediaId, createStreamCollector, type StreamCollector } from "./extended/streams.js";
 import { forwardResource, resourceId } from "./payloads.js";
@@ -356,6 +357,7 @@ export class SnowLumaConnection {
 
   private dial() {
     const ws = new WebSocket(this.config.url, {
+      agent: outbound().webSocketAgent(this.config.url),
       headers: { Authorization: "Bearer " + this.token },
       rejectUnauthorized: true,
       minVersion: "TLSv1.2",

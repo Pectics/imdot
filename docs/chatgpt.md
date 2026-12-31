@@ -51,7 +51,7 @@ pnpm run doctor --client-mode cimd
 pnpm run doctor --remote --client-mode cimd
 ```
 
-若主机需要可信的 HTTPS 环境代理才能访问 ChatGPT，可用 `NODE_USE_ENV_PROXY=1 pnpm run doctor --client-mode cimd` 验证，再给 HTTP 进程配置相同环境。核对代理的信任范围和 `NO_PROXY`。签名回调仍要求可直连的公网 HTTPS 端点。不要关闭证书验证。
+若需经网关访问 ChatGPT，请先配置[出站代理](deployment.md#出站代理)，让检查命令与服务使用相同环境。签名回调还要求网关允许向已校验的公网 IP 建立 CONNECT 隧道。订阅时可从[挑战诊断](webhooks.md)核对回调连接阶段。
 
 `doctor`、`doctor --remote` 和 `plugin` 共用 `--client-mode`。默认 `auto` 优先选择与当前域名匹配的本机自定义客户端。指定 `cimd` 可跳过备用凭据，指定 `provided` 则必须有匹配的客户端。离线检查不读取凭据，不能与 `provided` 同用。
 

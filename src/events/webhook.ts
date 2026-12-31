@@ -1,10 +1,15 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import dns from "node:dns/promises";
-import https from "node:https";
 import type { Readable } from "node:stream";
-import { isIP, type LookupFunction } from "node:net";
-import ipaddr from "ipaddr.js";
+import { isIP } from "node:net";
 import { PublicError } from "../errors.js";
+import {
+  BlockedAddress,
+  ProxyRejected,
+  connectionPhases,
+  isPublicAddress,
+  publicHttps,
+} from "../public-https.js";
+export { isPublicAddress, safeLookup } from "../public-https.js";
 
 export interface Destination {
   id: string;
@@ -19,6 +24,7 @@ const reasons = [
   "timeout",
   "challenge_failed",
   "connection_failed",
+  "proxy_rejected",
   "redirect",
   "payload_too_large",
   "cancelled",
@@ -37,18 +43,6 @@ export function knownCallbackReason(value: unknown) {
   return reasons.find((reason) => reason === value);
 }
 
-export function isPublicAddress(address: string): boolean {
-  if (!isIP(address) || address.includes("%")) return false;
-  const ip = ipaddr.parse(address);
-  if (ip.range() !== "unicast") return false;
-  if (ip instanceof ipaddr.IPv4) return true;
-  return (
-    ip.match(ipaddr.IPv6.parseCIDR("2000::/3")) &&
-    !ip.match(ipaddr.IPv6.parseCIDR("2001::/23")) &&
-    !ip.match(ipaddr.IPv6.parseCIDR("3fff::/20"))
-  );
-}
-
 export function callbackUrl(value: string, hosts?: string[]): URL {
   if (!/^https:\/\//i.test(value) || !URL.canParse(value) || /[\s\\#]/.test(value))
     throw callbackError("invalid_url");
@@ -64,25 +58,6 @@ export function callbackUrl(value: string, hosts?: string[]): URL {
   }
   return url;
 }
-
-async function publicAddresses(host: string) {
-  const records = await dns.lookup(host, { all: true, verbatim: true });
-  if (!records.length || !records.every((row) => isPublicAddress(row.address)))
-    throw callbackError("blocked_address");
-  return records;
-}
-
-// Hand validated addresses directly to the TCP connector. No second resolution.
-export const safeLookup: LookupFunction = (host, options, done) => {
-  void publicAddresses(host).then(
-    (records) => {
-      const first = records[0]!;
-      if (options.all) done(null, records);
-      else done(null, first.address, first.family);
-    },
-    (error) => done(new Error("resolution", { cause: error }), ""),
-  );
-};
 
 export function signedHeaders(row: Destination, id: string, body: string, now = Date.now()) {
   const timestamp = String(Math.floor(now / 1000));
@@ -106,7 +81,7 @@ export function signedHeaders(row: Destination, id: string, body: string, now = 
   };
 }
 
-const transportPhases = ["dns", "tcp", "tls", "request", "response"] as const;
+const transportPhases = [...connectionPhases, "response"] as const;
 type TransportPhase = (typeof transportPhases)[number];
 type Progress = (phase: TransportPhase, status?: number, oversized?: boolean) => void;
 
@@ -182,49 +157,21 @@ async function readResponse(status: number, stream: Readable, verify: boolean, p
   }
 }
 
-function observedLookup(progress: Progress): LookupFunction {
-  return (host, options, done) => {
-    progress("dns");
-    safeLookup(host, options, (error, address, family) => {
-      if (!error) progress("tcp");
-      done(error, address, family);
-    });
-  };
-}
-
 export function httpsPost(hosts?: string[]): Post {
   return async (row, id, body, verify, signal = AbortSignal.timeout(timeout), progress) => {
     if (Buffer.byteLength(body) > 256 * 1024) throw callbackError("payload_too_large");
     const url = callbackUrl(row.url, hosts);
     const headers = signedHeaders(row, id, body);
     try {
-      return await new Promise((resolve, reject) => {
-        if (progress && isIP(url.hostname.replace(/^\[|\]$/g, ""))) progress("tcp");
-        const req = https.request(
-          url,
-          {
-            agent: false,
-            method: "POST",
-            headers,
-            lookup: progress ? observedLookup(progress) : safeLookup,
-            signal,
-            rejectUnauthorized: true,
-            minVersion: "TLSv1.2",
-          },
-          (res) => void readResponse(res.statusCode ?? 0, res, verify, progress).then(resolve, reject),
-        );
-        // Observe transitions on the original verified socket; do not resolve or connect again.
-        if (progress)
-          req.once("socket", (socket) => {
-            socket.once("connect", () => progress("tls"));
-            socket.once("secureConnect", () => progress("request"));
-          });
-        req.on("error", reject);
-        req.end(body);
-      });
+      return await publicHttps(url, { headers, body, signal, progress }, (res) =>
+        readResponse(res.statusCode ?? 0, res, verify, progress),
+      );
     } catch (error) {
       if (signal.aborted) throw callbackError("timeout");
-      throw callbackError(callbackReason(error instanceof Error && error.cause ? error.cause : error));
+      const cause = error instanceof Error && error.cause ? error.cause : error;
+      if (cause instanceof BlockedAddress) throw callbackError("blocked_address");
+      if (cause instanceof ProxyRejected) throw callbackError("proxy_rejected");
+      throw callbackError(callbackReason(cause));
     }
   };
 }

@@ -18,6 +18,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { parseArgs } from "node:util";
 import { loadConfig, snowToken, wsUrl } from "../dist/config.js";
 import { rpc } from "../dist/ipc.js";
+import { outbound } from "../dist/proxy.js";
 
 const cli = resolve("dist/cli.js");
 const children = [],
@@ -65,6 +66,9 @@ async function waitFor(proc, probe) {
 }
 
 async function main() {
+  const network = outbound();
+  network.install();
+  Object.assign(credentials, network.environment());
   const { values } = parseArgs({ options: { config: { type: "string", short: "c" } } });
   let snowluma;
   if (values.config) {

@@ -7,7 +7,7 @@ Dot 通过 `events/list` 发现事件，用 `events/subscribe` 订阅。imdot �
 ## 创建、续期与取消
 
 1. 提交事件名 `name`、筛选条件 `arguments` 和 `delivery`。后者包含 `mode: "webhook"`、`url` 及 `secret`。密钥格式为 `whsec_` 加上 24–64 字节密钥的标准 Base64 编码。平台账号必须在线。
-2. imdot 检查 HTTPS、配置的 `callbackHosts`、公网地址和 TLS 证书。配置了主机名单时须完整匹配主机名。每次连接都检查目标地址，DNS 混有私网或保留地址时整次拒绝，不跟随重定向。
+2. imdot 检查 HTTPS、配置的 `callbackHosts`、公网地址和 TLS 证书。配置了主机名单时须完整匹配主机名。每次连接都检查目标地址，DNS 混有私网或保留地址时整次拒绝，不跟随重定向。经[出站代理](deployment.md#出站代理)时，CONNECT 使用本次校验过的公网 IP 和端口，隧道内保留原始 Host、TLS SNI 和证书身份校验。
 3. 接收端先验证签名。收到 `type` 为 `verification` 的 JSON 时，以 2xx 返回带相同 `challenge` 字符串的 JSON 对象，响应体不超过 4096 字节。同一平台账号、回调地址和授权可共享正在进行的挑战，验证成功后缓存 5 分钟。验证失败时检查错误码 `-32015` 的 `data.reason`。
 4. 同一平台账号、事件名、回调地址和相同条件对应同一订阅 ID。重复订阅可续期，默认 24 小时，最长 7 天，另受 OAuth 授权本身的剩余期限约束。长期 OAuth 授权下仍需在 `refreshBefore` 前刷新事件订阅。轮换模式按整个授权期限计算，不受单枚访问令牌的一小时限制。每个平台账号最多保留 128 条订阅，挂起的订阅也占用名额。
 5. 取消时向 `events/unsubscribe` 提交原事件名和条件，`delivery` 只需原始 `url`，兼容旧客户端发送的 `mode: "webhook"`。不要再附带签名密钥。可重复取消。取消会终止该订阅未完成的验证与刷新、移除排队及退避任务，并请求中止在途投递。已经送达的请求无法撤回。更换筛选条件或地址时，请另外取消旧订阅。
@@ -47,7 +47,12 @@ OAuth 订阅只额外保存授权记录 ID。daemon 在订阅验证前后、匹�
 
 `challenge.outcome` 为 `not_started` 时尚未进入回调验证，取消请求为 `not_required`。验证成功分为新挑战 `passed`、共享在途挑战 `shared` 和复用验证缓存 `cached`。其余结果为 `failed`、`timeout`、`cancelled` 或并发已满的 `busy`。
 
-失败时，`challenge.phase` 表示最后观察到的阶段。依次可能是域名解析及地址检查 `dns`、建立连接 `tcp`、TLS 握手 `tls`、发送请求并等待响应头 `request`、读取响应 `response`、核对挑战值 `challenge`。无法进一步定位的传输问题标为 `transport`。收到回调响应后可查看 `challenge.status`，以及 `detail` 中的 `http_status`、`body_too_large`、`invalid_json` 或 `mismatch`。这些字段描述服务端观察到的阶段，无法单独判定远端任务服务失败的原因。
+失败时，`challenge.phase` 表示最后观察到的阶段。先看域名解析及地址检查 `dns`，再看所用路线。
+
+- 直连时，`tcp` 表示正在连接回调目标。
+- 通过网关时，`proxy_tcp` 表示连接代理，`proxy_tls` 表示校验 HTTPS 代理的 TLS，`proxy_connect` 表示等待 CONNECT 应答。遇到 `reason: "proxy_rejected"`，检查网关认证、IP 隧道及目标端口权限。网关超时仍记为 `timeout`。
+
+后续阶段依次为目标 TLS 握手 `tls`、发送请求并等待响应头 `request`、读取响应 `response`、核对挑战值 `challenge`。无法进一步定位的传输问题标为 `transport`。收到回调响应后可查看 `challenge.status`，以及 `detail` 中的 `http_status`、`body_too_large`、`invalid_json` 或 `mismatch`。这些字段描述服务端观察到的阶段，无法单独判定远端任务服务失败的原因。
 
 序号、计数和历史随常驻进程重启清零。每种操作按成功和失败分别限频，5 秒内最多向 stderr 写一条摘要。诊断仅供本机所有者查看，不随 MCP 响应返回。摘要不含订阅 ID、回调地址、授权标识、签名密钥、请求和响应正文、用户参数或原始异常。
 

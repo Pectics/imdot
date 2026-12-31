@@ -1,6 +1,7 @@
 import { createTransport, type NodemailerError } from "nodemailer";
 import { secret, type Context, type SmtpConfig } from "./config.js";
 import { PublicError } from "./errors.js";
+import { outbound } from "./proxy.js";
 import {
   mailConcurrency,
   mimeContent,
@@ -10,6 +11,7 @@ import {
 } from "./mail-transport.js";
 
 function smtpProblem(info: Partial<NodemailerError>) {
+  if (info.code === "EPROXY") return "SMTP 代理连接失败，请检查代理网关和目标端口权限。";
   if (info.code === "EAUTH") return "SMTP 身份验证失败，请检查 SMTP 登录名、授权码及服务商权限。";
   if (info.code === "ETLS") return "SMTP TLS 验证失败，请检查证书与端口模式。";
   if (info.code === "ETIMEDOUT") return "SMTP 连接超时，请检查地址和端口。";
@@ -42,6 +44,7 @@ function smtpFailure(error: unknown, message: OutgoingMail) {
   // CONN alone is also reported on a socket loss *after* DATA. Only retry a
   // connection error when there is evidence that setup had not yet finished.
   if (
+    info.code === "EPROXY" ||
     info.originalCode === "EAI_AGAIN" ||
     (info.syscall === "connect" &&
       ["ECONNREFUSED", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH"].includes(info.originalCode ?? "")) ||
@@ -61,6 +64,7 @@ export function smtpTransport(ctx: Context, config: SmtpConfig) {
     maxConnections: mailConcurrency,
     maxMessages: 50,
     maxRequeues: 0,
+    proxy: outbound().forTls(config.host, config.port),
     host: config.host,
     port: config.port,
     secure: config.tls === "implicit",

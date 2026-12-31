@@ -12,6 +12,8 @@
 | macOS 本机使用 HTTP，或直接用主机上的 Node | [原生运行](#原生运行) | 本机回环地址或 stdio |
 | Linux 登录后常驻 | [systemd 用户服务](#systemd-用户服务) | 合并启动，或分别监督 daemon 与 HTTP 前端 |
 
+使用[出站代理](deployment.md#出站代理)时，通过 Compose 的 `environment` 或 `env_file` 将变量传给 imdot 应用容器，选择容器内可达的网关地址。systemd 可在应用单元的 `[Service]` 中用 `EnvironmentFile=` 引用权限为 0600 的私有环境文件。分开部署时可让两个应用单元引用同一文件。
+
 ## 首次构建和配置
 
 在仓库根目录使用 Docker Engine 或 Docker Desktop 的 Linux 容器，建议使用 Docker Compose 2.23.1 或更新版本。镜像使用 Node.js 26 和 pnpm 12.29.0，宿主机无需安装它们。以下 Bash / zsh 函数固定项目名和文件路径，用 `--env-file /dev/null` 避免 Compose 自动解析当前目录的 `.env`。新终端需要重新定义函数。

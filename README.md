@@ -20,6 +20,8 @@ pnpm start
 
 保持终端打开，按 Ctrl+C 停止。配置了平台后，在另一终端执行 `pnpm run status --check`。看到 `ready: true` 表示配置的平台连接和本地投递组件已就绪。它不能证明邮件实际送达或 Dot 已经唤醒。
 
+访问公网需要代理时，在启动环境设置 `HTTPS_PROXY` 即可。内网例外可用 `NO_PROXY` 指定。详见[出站代理](docs/deployment.md#出站代理)。
+
 | 你想接入哪里 | 选择 | 下一步 |
 | --- | --- | --- |
 | 云端的 ChatGPT / Dot | [ChatGPT · 远程 OAuth](docs/chatgpt.md) | 用独立 HTTPS 域名代理本机端口，运行 `pnpm run doctor --remote`。在 ChatGPT 添加 `https://你的域名/mcp`，用 `pnpm run pair` 完成配对 |
