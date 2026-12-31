@@ -199,53 +199,7 @@ test("drain deadline and close settle running, sleeping and queued work once, ev
   assert.equal(sent, 2);
 });
 
-test("a blocked notification send cannot fill Mandatory slots; one mailbox closes only after both drain", async (t) => {
-  const submitted = [],
-    hold = Promise.withResolvers();
-  let closed = 0;
-  const owner = new MailQueue({
-    async send(message, submit) {
-      submit();
-      submitted.push(message.subject);
-      if (message.subject === "first") await hold.promise;
-      return { copyFailed: false };
-    },
-    close() {
-      closed++;
-    },
-  });
-  const autonomous = owner.forNotifications();
-  t.after(() => {
-    hold.resolve();
-    autonomous.close();
-    owner.close();
-  });
-  assert.equal(autonomous.status.concurrency, 1);
-  autonomous.enqueue(mail("first"));
-  autonomous.enqueue(mail("second"));
-  owner.enqueue(mail("urgent"));
-  await tick();
-  assert.deepEqual(submitted, ["first", "urgent"]);
-  assert.equal(owner.status.accepted, 1);
-  assert.equal(autonomous.status.pending, 2);
-  assert.equal(owner.status.pending, 0);
-  hold.resolve();
-  await tick();
-  assert.equal(autonomous.status.waiting, 1);
-  assert.deepEqual(submitted, ["first", "urgent"]);
-  await autonomous.drain(7000);
-  assert.deepEqual(submitted, ["first", "urgent", "second"]);
-  autonomous.close();
-  assert.equal(autonomous.status.accepted, 2);
-  assert.equal(closed, 0);
-  owner.enqueue(mail("urgent-2"));
-  await owner.drain(500);
-  assert.equal(owner.status.accepted, 2);
-  owner.close();
-  assert.equal(closed, 1);
-});
-
-test("shared provider Retry-After is respected without sharing retry statistics", async (t) => {
+test("Mandatory honors a provider cooldown for new arrivals", async (t) => {
   t.mock.method(process.stderr, "write", () => true);
   let calls = 0;
   const owner = new MailQueue({
@@ -255,58 +209,12 @@ test("shared provider Retry-After is respected without sharing retry statistics"
     },
     close() {},
   });
-  const autonomous = owner.forNotifications();
-  t.after(() => {
-    autonomous.close();
-    owner.close();
-  });
-  autonomous.enqueue(mail("low"));
+  t.after(() => owner.close());
+  owner.enqueue(mail("first"));
   await tick();
   assert.ok(owner.status.cooldownMs > 60000);
-  assert.equal(owner.status.failed, 0);
-  assert.equal(owner.enqueue(mail("high")), false);
+  assert.equal(owner.status.failed, 1);
+  assert.equal(owner.enqueue(mail("next")), false);
   assert.equal(calls, 1);
-  assert.equal(owner.status.exhausted, 1);
-  assert.equal(autonomous.status.exhausted, 1);
-});
-
-test("deferred previews stay bounded to a worker, retain the envelope and are reused on retry", async () => {
-  const prepared = [];
-  const sent = [];
-  const gate = Promise.withResolvers();
-  const q = new MailQueue({
-    async send(msg, submit) {
-      submit();
-      sent.push(msg);
-      if (sent.length === 1) throw new MailFailure("temporary", "retry");
-      return { copyFailed: false };
-    },
-    close() {},
-  });
-  q.enqueue(mail("first"), async () => {
-    prepared.push("first");
-    await gate.promise;
-    return { text: "rendered", subject: "other", to: "other@example.invalid" };
-  });
-  q.enqueue(mail("second"), async () => {
-    prepared.push("second");
-    await gate.promise;
-    throw new Error("data unavailable");
-  });
-  q.enqueue(mail("third"), async () => {
-    prepared.push("third");
-    return { text: "next" };
-  });
-  assert.deepEqual(prepared, ["first", "second"]);
-  gate.resolve();
-  await q.drain(5000);
-  assert.equal(q.status.accepted, 3);
-  assert.equal(q.status.retries, 1);
-  assert.deepEqual(prepared, ["first", "second", "third"]);
-  assert.equal(sent[0].subject, mail("first").subject);
-  assert.equal(sent[0].to, mail("first").to);
-  assert.equal(sent[0].text, "rendered");
-  assert.equal(sent.at(-1), sent[0]);
-  assert.equal(sent[1].text, mail("second").text);
-  q.close();
+  assert.equal(owner.status.exhausted, 2);
 });

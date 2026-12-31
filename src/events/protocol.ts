@@ -10,6 +10,7 @@ import {
   privateFilter,
   type Rule,
 } from "../snowluma/filters.js";
+import { notificationFilter, notificationName, notificationRule } from "../notifications/event.js";
 import { eventDefinition } from "./definition.js";
 import { SubscriptionError } from "./diagnostics.js";
 
@@ -48,6 +49,7 @@ const target = {
 };
 const envelope = {
   name: z.enum([
+    notificationName,
     groupName,
     privateName,
     ...noticeDefinitions.map((d) => d.name),
@@ -72,14 +74,15 @@ const unsubscribe = z.strictObject({
   delivery: z.strictObject({ url: target.url, mode: target.mode.optional() }),
 });
 
-export type SubscriptionRule = Rule | TelegramRule;
+export type SubscriptionRule = Rule | TelegramRule | z.output<typeof notificationRule>;
 export function eventName(rule: SubscriptionRule) {
+  if ("notification" in rule) return notificationName;
   if ("telegram" in rule) return "telegram." + rule.telegram;
   if ("message_type" in rule) return rule.message_type === "group" ? groupName : privateName;
   return noticeDefinitions.find((d) => d.tag.notice_type === rule.notice_type)!.name;
 }
 
-export function subscriptionId(owner: number, url: string, rule: SubscriptionRule): string {
+export function subscriptionId(owner: number | string, url: string, rule: SubscriptionRule): string {
   // 保留已有消息订阅的命名空间与参数编码，旧订阅文件可直接加载和续期。
   const kind = "message_type" in rule ? rule.message_type : eventName(rule);
   const canonical = JSON.stringify(
@@ -130,7 +133,10 @@ export function parseSubscription(params: unknown, cancel = false) {
 
 export function parseFilter(name: string, args: unknown = {}) {
   let rule: SubscriptionRule;
-  if (name.startsWith("telegram.")) {
+  if (name === notificationName) {
+    if (!notificationFilter.safeParse(args).success) return invalid("通知中心订阅请传空对象。");
+    rule = { notification: true };
+  } else if (name.startsWith("telegram.")) {
     rule = parseTelegramRule(name, args);
   } else if (name === groupName) {
     const checked = groupFilter.safeParse(args);

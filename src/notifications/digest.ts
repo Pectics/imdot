@@ -1,21 +1,30 @@
 import type { TelegramMedia } from "../telegram/notifications.js";
 import type { QQMedia } from "../snowluma/media.js";
 import type { ForwardPreview } from "../snowluma/preview.js";
-import { render } from "./render.js";
-import { digestTime, excerpt, line } from "./display.js";
+import type { NotificationItem } from "./event.js";
+import type { Address } from "./tools.js";
+import { defaultTimeZone, digestTime, excerpt, line } from "./display.js";
 
 export type Card = {
   platform: "snowluma" | "telegram";
   key: string;
+  target: Address["target"];
+  sourceEvent: string;
+  senderId?: number;
+  senderChatId?: number;
+  replyTo?: number;
+  updateId?: number;
   title: string;
   chatName?: string;
-  author?: { name?: string; id: string };
+  senderName?: string;
+  contentTypes?: string[];
+  directTopicId?: number;
+  notice?: NotificationItem["notice"];
   timestamp: string;
   sequence?: number;
   messageId?: number;
   media?: (QQMedia | TelegramMedia)[];
   forward?: ForwardPreview;
-  qq?: { group_id?: number; user_id?: number };
   urgent: boolean;
   mentioned?: boolean;
   reference: string;
@@ -33,12 +42,12 @@ const systemClock: Clock = {
   clearTimeout: (timer) => clearTimeout(timer),
 };
 
-const capacity = 128;
+export const digestCapacity = 128;
 const displayLimit = 12;
 const keyLimit = 256;
 const refillMs = 30_000;
-type Item = Omit<Card, "platform" | "key" | "title"> & { arrival: number };
-type Conversation = Pick<Card, "platform" | "key" | "title"> & {
+type Item = Omit<Card, "platform" | "key" | "title" | "target"> & { arrival: number };
+type Conversation = Pick<Card, "platform" | "key" | "title" | "target"> & {
   total: number;
   urgent: number;
   mentions: number;
@@ -77,12 +86,21 @@ class Batch {
     const id = card.platform + ":" + key;
     let chat = this.priority.get(id) ?? this.ordinary.get(id);
     if (!chat) {
-      if (this.size >= capacity) {
+      if (this.size >= digestCapacity) {
         if (!this.ordinary.size && !card.urgent) return;
         const victims = this.ordinary.size ? this.ordinary : this.priority;
         victims.delete(victims.keys().next().value!);
       }
-      chat = { platform: card.platform, key, title: "", total: 0, urgent: 0, mentions: 0, items: [] };
+      chat = {
+        platform: card.platform,
+        key,
+        target: { ...card.target },
+        title: "",
+        total: 0,
+        urgent: 0,
+        mentions: 0,
+        items: [],
+      };
     }
     // 两张表各自按到达顺序排列。普通消息不会刷新旧提醒的优先级。
     if (card.urgent || !chat.urgent) {
@@ -98,12 +116,19 @@ class Batch {
     const preview = excerpt(card.preview, 50);
     chat.items.push({
       arrival: ++this.arrival,
+      sourceEvent: card.sourceEvent,
+      senderId: card.senderId,
+      senderChatId: card.senderChatId,
+      replyTo: card.replyTo,
+      updateId: card.updateId,
       chatName: excerpt(card.chatName, 40),
-      author: card.author && { name: excerpt(card.author.name, 32), id: line(card.author.id, 64) },
+      senderName: excerpt(card.senderName, 32),
+      contentTypes: card.contentTypes?.slice(),
+      directTopicId: card.directTopicId,
+      notice: card.notice && { ...card.notice },
       sequence: card.sequence,
       messageId: card.messageId,
       media: card.media?.slice(0, 4).map((ref) => ({ ...ref })),
-      qq: card.qq && { ...card.qq },
       forward: card.forward && { ...card.forward, lines: card.forward.lines.slice(0, 4) },
       urgent: card.urgent,
       mentioned: card.mentioned,
@@ -143,7 +168,7 @@ class Batch {
     return chat.total;
   }
 
-  view(format: ReturnType<typeof digestTime>) {
+  view(format: ReturnType<typeof digestTime>, timeZone: string) {
     const chats = [...this.priority.values()]
       .reverse()
       .concat([...this.ordinary.values()].reverse())
@@ -157,11 +182,15 @@ class Batch {
     // Priority controls retention. Read the surviving conversation in chat order.
     return {
       summary,
+      timeZone,
+      total: this.total,
+      urgent: this.urgent,
       folded,
       groups: Array.from(groups, ([platform, group]) => ({
         platform,
         total: this.totals[platform],
-        chats: group.map(({ title, total, urgent, items }) => ({
+        chats: group.map(({ target, title, total, urgent, items }) => ({
+          target,
           title,
           total,
           urgent,
@@ -189,6 +218,18 @@ function timeline(items: Item[]) {
 
 export type DigestView = ReturnType<Batch["view"]>;
 
+// batches 按入队的摘要计数，其余计数按通知条目统计。
+export const digestCounters = () => ({
+  received: 0,
+  batches: 0,
+  enqueued: 0,
+  rejected: 0,
+  folded: 0,
+  forgotten: 0,
+  dropped: 0,
+  timedOut: 0,
+});
+
 export class NotificationDigest {
   private readonly format;
   private batch = new Batch();
@@ -198,22 +239,11 @@ export class NotificationDigest {
   private closed = false;
   private draining?: PromiseWithResolvers<void>;
   private deadline = Infinity;
-  // batches 为成功入队的邮件数，其余投递计数均以通知条数为单位。
-  private readonly counts = {
-    received: 0,
-    batches: 0,
-    enqueued: 0,
-    rejected: 0,
-    folded: 0,
-    forgotten: 0,
-    dropped: 0,
-    timedOut: 0,
-  };
-
   constructor(
-    private readonly enqueue: (content: ReturnType<typeof render>, view: DigestView) => boolean,
+    private readonly enqueue: (view: DigestView) => boolean,
     private readonly clock: Clock = systemClock,
-    timeZone?: string,
+    private readonly timeZone = defaultTimeZone,
+    private readonly counts = digestCounters(),
   ) {
     this.format = digestTime(timeZone);
   }
@@ -224,7 +254,7 @@ export class NotificationDigest {
       pending: this.batch.total,
       pendingUrgent: this.batch.urgent,
       conversations: this.batch.size,
-      capacity,
+      capacity: digestCapacity,
     };
   }
 
@@ -305,7 +335,7 @@ export class NotificationDigest {
       return;
     }
 
-    const view = batch.view(this.format);
+    const view = batch.view(this.format, this.timeZone);
     const { folded } = view;
     this.batch = new Batch();
     const attempt = this.clock.now();
@@ -313,7 +343,7 @@ export class NotificationDigest {
     this.fullAt = Math.max(attempt, this.fullAt) + refillMs;
     let accepted = false;
     try {
-      accepted = this.enqueue(render(view), view);
+      accepted = this.enqueue(view);
     } catch {
       // 与返回 false 一样记为整批拒绝，不保留异常中的私有内容。
     }

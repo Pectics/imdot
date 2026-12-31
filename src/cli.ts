@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { defaultTimeZone } from "./notifications/display.js";
 import { parseArgs } from "node:util";
-import { configSchema, digestIncludesText, loadConfig, notificationEmail } from "./config.js";
+import { configSchema, loadConfig } from "./config.js";
 import { log, PublicError, safeError } from "./errors.js";
 import { version } from "./version.js";
 import { rpc } from "./ipc.js";
@@ -12,7 +12,7 @@ const help = `imdot ${version} · I'm Dot. Everywhere.
   imdot init    [--config imdot.json]  交互创建或修改配置
   imdot start                          按配置启动服务，HTTP 模式自动监听 MCP 端口
   imdot doctor  [--offline | --remote]  默认做只读连接测试，可选离线检查或公网入口检查
-  imdot test-mail                       向配置的 Dot 地址发送一封测试邮件
+  imdot test-mail                       用 mandatory.email 发送一封测试邮件
   imdot schema                          输出本地配置的 JSON Schema
   imdot match                           从 stdin 读样例 JSON，离线试算通知规则
   imdot catalog                         离线查看本配置的工具和事件定义
@@ -149,15 +149,7 @@ async function main() {
       const report = await rpc(ctx, "status");
       const live = report.notifications;
       if (ctx.config.notifications && live && typeof live === "object" && "digest" in live) {
-        // Older daemons only know the mailbox default.
-        const preview = "includeText" in live ? live.includeText : notificationEmail(ctx.config)?.includeText;
-        if (preview !== digestIncludesText(ctx.config))
-          console.error(
-            "自主通知正文预览尚未应用，当前" + (preview ? "开启" : "关闭") + "。请重启常驻进程。",
-          );
         const media = "includeMedia" in live && live.includeMedia === true;
-        if (media !== (ctx.config.notifications.includeMedia === true))
-          console.error("自主通知缩略图设置尚未应用，请重启常驻进程。");
         if (media && "mediaReady" in live && !live.mediaReady)
           console.error("自主通知缩略图不可用，请安装 FFmpeg 后重启常驻进程。");
         if (

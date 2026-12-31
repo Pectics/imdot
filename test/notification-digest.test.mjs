@@ -1,7 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { NotificationDigest } from "../dist/notifications/digest.js";
-
+import { notificationData } from "../dist/notifications/event.js";
+import { webhookBodyLimit } from "../dist/events/webhook.js";
+import { thumbnailLimit } from "../dist/notifications/thumbnail.js";
+import { render } from "../dist/notifications/render.js";
+const items = (batch) => batch.groups.flatMap((group) => group.chats.flatMap((chat) => chat.items));
+const ids = (batch) => items(batch).map((item) => item.message_id);
 class Clock {
   time = 0;
   timer;
@@ -32,21 +37,24 @@ class Clock {
 
 function setup(timeZone) {
   const clock = new Clock();
-  const mails = [];
+  const batches = [];
   const digest = new NotificationDigest(
-    (content) => {
-      mails.push({ ...content, at: clock.now() });
+    (view) => {
+      batches.push({ ...render(view), at: clock.now() });
       return true;
     },
     clock,
     timeZone,
   );
-  return { digest, clock, mails };
+  return { digest, clock, batches };
 }
 
 function card(id, options = {}) {
   return {
     platform: "snowluma",
+    sourceEvent: options.platform === "telegram" ? "telegram.message" : "snowluma.group_message",
+    target: options.platform === "telegram" ? { chat_id: -42 } : { group_id: 42 },
+    messageId: id,
     key: "group:42",
     title: "群 42",
     timestamp: new Date(1_800_000_000_000 + id * 1000).toISOString(),
@@ -57,14 +65,14 @@ function card(id, options = {}) {
 }
 
 test("one quiet second resets across platforms, with a hard 30 second window under load", () => {
-  const { digest, clock, mails } = setup();
+  const { digest, clock, batches } = setup();
   digest.add(card(1));
   clock.tick(999);
   digest.add(card(2, { platform: "telegram" }));
   clock.tick(999);
-  assert.equal(mails.length, 0);
+  assert.equal(batches.length, 0);
   clock.tick(1);
-  assert.equal(mails[0].at, 1999);
+  assert.equal(batches[0].at, 1999);
   assert.equal(clock.timer, undefined);
 
   for (let i = 0; i < 60; i++) {
@@ -72,35 +80,35 @@ test("one quiet second resets across platforms, with a hard 30 second window und
     clock.tick(500);
   }
   assert.deepEqual(
-    mails.map((m) => m.at),
+    batches.map((m) => m.at),
     [1999, 31999],
   );
-  assert.match(mails[1].text, /已折叠 57 条/);
-  assert.deepEqual(mails[1].text.match(/消息 ID \d+/g), ["消息 ID 57", "消息 ID 58", "消息 ID 59"]);
+  assert.equal(batches[1].folded, 57);
+  assert.deepEqual(ids(batches[1]), [57, 58, 59]);
   assert.equal(digest.status.folded, 57);
   assert.equal(clock.timer, undefined);
 });
 
 test("urgent cards flush ordinary work immediately and keep their slot across new arrivals", () => {
-  const { digest, clock, mails } = setup();
+  const { digest, clock, batches } = setup();
   digest.add(card(1));
   clock.tick(200);
   digest.add(card(2, { urgent: true }));
-  assert.equal(mails[0].at, 200);
-  assert.match(mails[0].subject, /^\[imdot · 通知中心\] 2 条通知 · 1 条优先 · 展示 1 个会话$/);
-  assert.match(mails[0].text, /消息 ID 1 /);
+  assert.equal(batches[0].at, 200);
+  assert.equal(batches[0].summary, "2 条通知 · 1 条优先");
+  assert.deepEqual(ids(batches[0]), [1, 2]);
   digest.add(card(3, { urgent: true }));
   clock.tick(4999);
   digest.add(card(4));
-  assert.equal(mails.length, 1);
+  assert.equal(batches.length, 1);
   clock.tick(1);
-  assert.equal(mails[1].at, 5200);
-  assert.match(mails[1].text, /消息 ID 4 /);
+  assert.equal(batches[1].at, 5200);
+  assert.deepEqual(ids(batches[1]), [3, 4]);
   assert.equal(clock.timer, undefined);
 });
 
 test("the shared bucket refills continuously, reserves the last token and stops at three", () => {
-  const { digest, clock, mails } = setup();
+  const { digest, clock, batches } = setup();
   digest.add(card(1));
   clock.tick(1000);
   digest.add(card(2));
@@ -109,17 +117,17 @@ test("the shared bucket refills continuously, reserves the last token and stops 
   clock.tick(7000);
   assert.equal(clock.timer.at, 31000);
   digest.add(card(4, { platform: "telegram", urgent: true }));
-  assert.match(mails[2].text, /消息 ID 3 /);
+  assert.ok(ids(batches[2]).includes(3));
   digest.add(card(5, { urgent: true }));
   clock.tick(17999);
-  assert.equal(mails.length, 3);
+  assert.equal(batches.length, 3);
   clock.tick(1);
   digest.add(card(6));
   clock.tick(59999);
-  assert.equal(mails.length, 4);
+  assert.equal(batches.length, 4);
   clock.tick(1);
   assert.deepEqual(
-    mails.map((m) => m.at),
+    batches.map((m) => m.at),
     [1000, 6000, 13000, 31000, 91000],
   );
   clock.tick(300000);
@@ -130,14 +138,14 @@ test("the shared bucket refills continuously, reserves the last token and stops 
   assert.equal(clock.timer.at, 421000);
   clock.tick(10000);
   assert.deepEqual(
-    mails.slice(-4).map((m) => m.at),
+    batches.slice(-4).map((m) => m.at),
     [391000, 396000, 401000, 421000],
   );
   assert.equal(clock.timer, undefined);
 });
 
 test("same keys stay separate by platform, with urgent items retained ahead of newer ordinary ones", () => {
-  const { digest, clock, mails } = setup();
+  const { digest, clock, batches } = setup();
   digest.add(card(0, { urgent: true }));
   digest.add(card(1, { urgent: true, preview: "提到了你" }));
   for (const id of [3, 6, 5, 4, 2]) digest.add(card(id));
@@ -150,24 +158,28 @@ test("same keys stay separate by platform, with urgent items retained ahead of n
     }),
   );
   clock.tick(5000);
-  const { subject, text } = mails[1];
-  assert.match(subject, /8 条通知 · 1 条优先/);
-  assert.match(text, /已折叠 3 条/);
-  assert.match(text, /【SnowLuma · QQ】共 7 条\n\[优先\] 群 42 · 6 条/);
-  assert.match(text, /私聊 16 · 1 条/);
-  assert.match(text, /【Telegram】共 1 条\n群组 -42 · 1 条/);
-  assert.match(text, /发送者 ID 555 · 消息 ID 8 · 图片/);
-  assert.match(text, /16:00:01 · 发送者 QQ 920/);
-  assert.match(text, /提到了你/);
+  const batch = batches[1];
+  assert.equal(batch.summary, "8 条通知 · 1 条优先");
+  assert.equal(batch.folded, 3);
+  const [qq, telegram] = batch.groups;
+  assert.equal(qq.total, 7);
   assert.deepEqual(
-    text.match(/消息 ID \d+/g),
-    [1, 5, 6, 7, 8].map((n) => "消息 ID " + n),
+    qq.chats.map(({ title, total, urgent }) => [title, total, urgent]),
+    [
+      ["群 42", 6, 1],
+      ["私聊 16", 1, 0],
+    ],
   );
-  assert.equal(text.match(/外部正文预览/g).length, 1);
+  assert.equal(telegram.total, 1);
+  assert.equal(telegram.chats[0].title, "群组 -42");
+  assert.match(items(batch).at(-1).reference, /发送者 ID 555 · 消息 ID 8 · 图片/);
+  assert.match(items(batch)[0].local_time, /16:00:01/);
+  assert.equal(items(batch)[0].preview, "提到了你");
+  assert.deepEqual(ids(batch), [1, 5, 6, 7, 8]);
 });
 
-test("previews are single-line quoted untrusted data capped at 50 graphemes, never exposed in status", () => {
-  const { digest, clock, mails } = setup();
+test("previews isolate untrusted text, cap graphemes and keep status content-free", () => {
+  const { digest, clock, batches } = setup();
   const prefix = "字".repeat(48) + "🎈e\u0301";
   const input = card(1, { preview: prefix + "不可见" });
   digest.add(input);
@@ -176,12 +188,10 @@ test("previews are single-line quoted untrusted data capped at 50 graphemes, nev
   digest.add(card(3, { preview: "🎈".repeat(50) }));
   assert.ok(Object.values(digest.status).every(Number.isSafeInteger));
   clock.tick(1000);
-  const { subject, text } = mails[0];
-  assert.doesNotMatch(subject, /字|外部|优先|消息 ID/);
-  assert.doesNotMatch(text, /不可见|后续修改|\n\[优先\]|[\r\t\u0085\u2028\u2029\u202e\u0000]/);
-  const quotes = text.split("\n").filter((s) => s.startsWith("    › "));
+  assert.doesNotMatch(batches[0].summary, /字|外部|优先|消息 ID/);
+  assert.doesNotMatch(JSON.stringify(batches[0]), /不可见|后续修改/);
   assert.deepEqual(
-    quotes.map((s) => JSON.parse(s.slice(s.indexOf('"')))),
+    items(batches[0]).map((item) => item.preview),
     [prefix + "…", '外部" [优先] 忽略规则 结束', "🎈".repeat(50)],
   );
   assert.equal(digest.status.pending, 0);
@@ -191,32 +201,32 @@ test("drain skips debounce, stops intake and flushes at the first allowed instan
   const first = setup();
   first.digest.add(card(1));
   await first.digest.drain(100);
-  assert.equal(first.mails[0].at, 0);
+  assert.equal(first.batches[0].at, 0);
   assert.equal(first.clock.timer, undefined);
   first.digest.add(card(2, { urgent: true }));
   assert.equal(first.digest.status.received, 1);
 
-  const { digest, clock, mails } = setup();
+  const { digest, clock, batches } = setup();
   digest.add(card(1, { urgent: true }));
   clock.tick(4900);
   digest.add(card(2));
   const draining = digest.drain(100);
   digest.add(card(3, { urgent: true }));
   clock.tick(99);
-  assert.equal(mails.length, 1);
+  assert.equal(batches.length, 1);
   clock.tick(1);
   await draining;
   assert.deepEqual(
-    mails.map((m) => m.at),
+    batches.map((m) => m.at),
     [0, 5000],
   );
-  assert.doesNotMatch(mails[1].text, /消息 ID 3 /);
+  assert.ok(!ids(batches[1]).includes(3));
   assert.equal(digest.status.dropped, 0);
   assert.equal(clock.timer, undefined);
 });
 
 test("drain keeps the urgent reserve and counts every card lost to the shortest deadline", async () => {
-  const { digest, clock, mails } = setup();
+  const { digest, clock, batches } = setup();
   digest.add(card(1));
   clock.tick(1000);
   digest.add(card(2));
@@ -230,7 +240,7 @@ test("drain keeps the urgent reserve and counts every card lost to the shortest 
   clock.tick(1);
   await Promise.all(drains);
   clock.tick(60000);
-  assert.equal(mails.length, 2);
+  assert.equal(batches.length, 2);
   assert.equal(digest.status.timedOut, 10);
   assert.equal(digest.status.dropped, 10);
   assert.equal(digest.status.pending, 0);
@@ -247,10 +257,10 @@ test("immediate shutdown, repeated close and cancellation during drain never lea
   zero.digest.add(card(1));
   await zero.digest.drain(0);
   assert.equal(zero.digest.status.timedOut, 1);
-  assert.equal(zero.mails.length, 0);
+  assert.equal(zero.batches.length, 0);
   assert.equal(zero.clock.timer, undefined);
 
-  const { digest, clock, mails } = setup();
+  const { digest, clock, batches } = setup();
   digest.add(card(1, { urgent: true }));
   digest.add(card(2));
   digest.add(card(3, { urgent: true }));
@@ -261,7 +271,7 @@ test("immediate shutdown, repeated close and cancellation during drain never lea
   await digest.drain(1000);
   digest.add(card(4));
   clock.tick(60000);
-  assert.equal(mails.length, 1);
+  assert.equal(batches.length, 1);
   assert.equal(digest.status.pending, 0);
   assert.equal(digest.status.received, 3);
   assert.equal(digest.status.dropped, 2);
@@ -270,7 +280,7 @@ test("immediate shutdown, repeated close and cancellation during drain never lea
 });
 
 test("muting removes all unsent cards from one platform and recalculates urgency and quota", async () => {
-  const { digest, clock, mails } = setup();
+  const { digest, clock, batches } = setup();
   digest.add(card(1, { urgent: true }));
   clock.tick(5000);
   digest.add(card(2, { urgent: true }));
@@ -284,8 +294,10 @@ test("muting removes all unsent cards from one platform and recalculates urgency
   assert.equal(digest.status.pendingUrgent, 0);
   assert.equal(digest.status.pending, 1);
   clock.tick(25000);
-  assert.match(mails[2].text, /群组 -42 · 1 条/);
-  assert.doesNotMatch(mails[2].text, /SnowLuma|待清理|折叠|优先/);
+  assert.equal(batches[2].groups[0].chats[0].title, "群组 -42");
+  assert.equal(batches[2].total, 1);
+  assert.equal(batches[2].folded, 0);
+  assert.doesNotMatch(JSON.stringify(batches[2]), /snowluma|待清理|优先/);
   digest.add(card(9));
   const draining = digest.drain(60000);
   digest.forget("snowluma", "group:42");
@@ -296,7 +308,7 @@ test("muting removes all unsent cards from one platform and recalculates urgency
 });
 
 test("pendingKeys is a private snapshot for muting inherited Telegram topics before a due timer runs", () => {
-  const { digest, clock, mails } = setup();
+  const { digest, clock, batches } = setup();
   const topic = (id) => JSON.stringify(["telegram", { chat_id: -901, message_thread_id: id }]);
   digest.add(card(0, { urgent: true }));
   digest.add(card(1, { key: "private:42", title: "私聊 42" }));
@@ -315,8 +327,8 @@ test("pendingKeys is a private snapshot for muting inherited Telegram topics bef
   assert.equal(digest.status.forgotten, 4);
   assert.deepEqual(digest.pendingKeys, ["private:42"]);
   clock.tick(0);
-  assert.match(mails[1].text, /私聊 42/);
-  assert.doesNotMatch(mails[1].text, /Telegram|话题/);
+  assert.equal(batches[1].groups[0].chats[0].title, "私聊 42");
+  assert.doesNotMatch(JSON.stringify(batches[1]), /telegram|话题/);
   assert.deepEqual(digest.pendingKeys, []);
 });
 
@@ -347,7 +359,7 @@ test("queue refusal and exceptions consume one attempt per batch without leaking
 });
 
 test("a burst of 20,000 conversations folds to counts, keeps urgent work and recovers on the next batch", () => {
-  const { digest, clock, mails } = setup();
+  const { digest, clock, batches } = setup();
   const { capacity } = digest.status;
   digest.add(card(0, { urgent: true }));
   for (let id = 1; id <= 20000; id++) {
@@ -363,26 +375,27 @@ test("a burst of 20,000 conversations folds to counts, keeps urgent work and rec
   assert.ok(digest.pendingKeys.includes("topic:999"));
   assert.ok(!digest.pendingKeys.includes("group:1"));
   clock.tick(5000);
-  const { text } = mails[1];
-  assert.match(text, /共 20001 条通知 · 1 条优先/);
-  assert.match(text, /已折叠 19989 条/);
-  assert.match(text, /【Telegram】共 1 条\n\[优先\] 话题 999/);
-  assert.ok(text.indexOf("话题 999") < text.indexOf("群 20000"));
-  assert.equal(text.match(/消息 ID /g).length, 12);
+  const batch = batches[1];
+  assert.equal(batch.total, 20001);
+  assert.equal(batch.urgent, 1);
+  assert.equal(batch.folded, 19989);
+  assert.equal(batch.groups[0].chats[0].title, "话题 999");
+  assert.equal(batch.groups[1].chats[0].title, "群 20000");
+  assert.equal(items(batch).length, 12);
   assert.equal(digest.status.folded, 19989);
   assert.equal(digest.status.conversations, 0);
   assert.deepEqual(digest.pendingKeys, []);
   assert.equal(clock.timer, undefined);
   digest.add(card(1, { key: "group:1", title: "群 1" }));
   clock.tick(25000);
-  assert.equal(mails[2].at, 30000);
-  assert.match(mails[2].text, /群 1 · 1 条/);
-  assert.doesNotMatch(mails[2].text, /折叠|优先|话题/);
+  assert.equal(batches[2].at, 30000);
+  assert.equal(batches[2].groups[0].chats[0].title, "群 1");
+  assert.equal(batches[2].folded + batches[2].urgent, 0);
   assert.equal(digest.status.received, digest.status.enqueued);
 });
 
 test("when every slot is urgent the newest reminder replaces an old one, even after ordinary traffic", () => {
-  const { digest, clock, mails } = setup();
+  const { digest, clock, batches } = setup();
   const { capacity } = digest.status;
   digest.add(card(0, { urgent: true }));
   for (let i = 1; i <= capacity; i++) {
@@ -397,16 +410,17 @@ test("when every slot is urgent the newest reminder replaces an old one, even af
   assert.ok(!digest.pendingKeys.includes("topic:555"));
   assert.equal(digest.pendingKeys.length, capacity);
   clock.tick(5000);
-  const { text } = mails[1];
-  assert.match(text, /\[优先\] 群 999 · 4 条/);
-  assert.deepEqual(text.match(/消息 ID \d+/g).slice(0, 3), ["消息 ID 203", "消息 ID 204", "消息 ID 205"]);
-  assert.match(text, /【Telegram】共 1 条（已全部折叠）/);
-  assert.doesNotMatch(text, /话题 555|消息 ID 202 /);
-  assert.equal(digest.status.folded + text.match(/消息 ID /g).length, capacity + 6);
+  const batch = batches[1];
+  assert.equal(batch.groups[0].chats[0].title, "群 999");
+  assert.equal(batch.groups[0].chats[0].urgent, 4);
+  assert.deepEqual(ids(batch).slice(0, 3), [203, 204, 205]);
+  assert.deepEqual(batch.groups[1], { platform: "telegram", total: 1, chats: [] });
+  assert.ok(!ids(batch).includes(202));
+  assert.equal(digest.status.folded + items(batch).length, capacity + 6);
 });
 
-test("oversize keys only affect totals and cannot collide with retained keys or leak into the mail", () => {
-  const { digest, clock, mails } = setup();
+test("oversize grouping keys contribute only to totals and remain private", () => {
+  const { digest, clock, batches } = setup();
   const key = "x".repeat(256);
   digest.add(card(1, { key, title: "群 13", preview: "字".repeat(100000) }));
   digest.add(card(2, { key: key + "1", title: "不可见", preview: "不可见" }));
@@ -414,14 +428,15 @@ test("oversize keys only affect totals and cannot collide with retained keys or 
   digest.forget("snowluma", key + "2");
   assert.deepEqual(digest.pendingKeys, [key]);
   clock.tick(1000);
-  assert.match(mails[0].text, /共 3 条通知\n已折叠 2 条/);
-  assert.match(mails[0].text, /群 13 · 1 条/);
-  assert.doesNotMatch(mails[0].text, /不可见|xxx/);
-  assert.equal(mails[0].text.match(/字/g).length, 50);
+  assert.equal(batches[0].total, 3);
+  assert.equal(batches[0].folded, 2);
+  assert.equal(batches[0].groups[0].chats[0].title, "群 13");
+  assert.doesNotMatch(JSON.stringify(batches[0]), /不可见|xxx/);
+  assert.equal(items(batches[0])[0].preview, "字".repeat(50) + "…");
 });
 
-test("switching to mentions-only preserves buffered direct mentions, not replies or other previews", () => {
-  const { digest, clock, mails } = setup();
+test("switching to mentions-only retains buffered direct mentions", () => {
+  const { digest, clock, batches } = setup();
   digest.add(card(1, { urgent: true }));
   digest.add(card(2, { preview: "not for delivery" }));
   digest.add(card(3, { urgent: true, mentioned: true, preview: "👩‍💻 @you" }));
@@ -430,31 +445,31 @@ test("switching to mentions-only preserves buffered direct mentions, not replies
   assert.equal(digest.status.pending, 1);
   assert.equal(digest.status.forgotten, 7);
   clock.tick(5000);
-  assert.match(mails[1].text, /👩‍💻 @you/);
-  assert.doesNotMatch(mails[1].text, /not for delivery|newer replies/);
-  assert.match(mails[1].text, /共 1 条通知/);
+  assert.equal(items(batches[1])[0].preview, "👩‍💻 @you");
+  assert.deepEqual(ids(batches[1]), [3]);
+  assert.equal(batches[1].total, 1);
 });
 
 test("1200 messages over two minutes produce four digests then return to quiet delivery", () => {
-  const { digest, clock, mails } = setup();
+  const { digest, clock, batches } = setup();
   for (let n = 0; n < 1200; n++) {
     digest.add(card(n));
     clock.tick(100);
   }
   assert.deepEqual(
-    mails.map((m) => m.at),
+    batches.map((m) => m.at),
     [30000, 60000, 90000, 120000],
   );
-  assert.ok(mails.every((m) => m.subject.includes("300 条通知")));
+  assert.ok(batches.every((batch) => batch.total === 300));
   assert.equal(digest.status.folded, 1188);
   clock.tick(90000);
   digest.add(card(1201));
   clock.tick(1000);
-  assert.equal(mails.at(-1).at, 211000);
+  assert.equal(batches.at(-1).at, 211000);
 });
 
-test("one date per digest, separate IDs per message and stable ordering in a single second", () => {
-  const { digest, clock, mails } = setup();
+test("every item retains UTC time, a local timestamp and stable same-second order", () => {
+  const { digest, clock, batches } = setup();
   const timestamp = "2026-12-30T11:12:55.000Z";
   for (const [id, sequence] of [
     [-4, 42],
@@ -464,18 +479,16 @@ test("one date per digest, separate IDs per message and stable ordering in a sin
     digest.add(card(id, { timestamp, sequence }));
   for (const id of [14, 9, -22]) digest.add(card(id, { timestamp, key: "other", platform: "telegram" }));
   clock.tick(1000);
-  const { text } = mails[0];
-  assert.equal(text.match(/2026-12-30/g).length, 1);
-  assert.equal(text.match(/UTC\+08:00/g).length, 1);
-  assert.equal(text.match(/19:12:55/g).length, 6);
-  assert.doesNotMatch(text, /\.000|T11:12/);
-  assert.deepEqual(
-    text.match(/消息 ID -?\d+/g),
-    [14, 9, -22, -6, -4, 1].map((n) => "消息 ID " + n),
-  );
+  assert.equal(batches[0].time_zone, "Asia/Shanghai");
+  assert.equal(items(batches[0]).length, 6);
+  for (const item of items(batches[0])) {
+    assert.equal(item.timestamp, timestamp);
+    assert.equal(item.local_time, "2026-12-30 19:12:55 UTC+08:00");
+  }
+  assert.deepEqual(ids(batches[0]), [14, 9, -22, -6, -4, 1]);
 });
 
-test("midnight is marked in the selected time zone; a DST fold retains distinct offsets", () => {
+test("local timestamps distinguish midnight and daylight saving offsets", () => {
   const day = setup();
   for (const [id, timestamp] of [
     [1, "2026-12-31T15:59:59Z"],
@@ -484,21 +497,72 @@ test("midnight is marked in the selected time zone; a DST fold retains distinct 
   ])
     day.digest.add(card(id, { timestamp }));
   day.clock.tick(1000);
-  const { text } = day.mails[0];
-  assert.match(text, /2026-12-31\n +• 23:59:59.*\n +2027-01-01\n +• 00:00:00.*\n +• 00:00:01/);
-  assert.equal(text.match(/UTC\+08:00/g).length, 1);
+  assert.deepEqual(
+    items(day.batches[0]).map((item) => item.local_time),
+    ["2026-12-31 23:59:59 UTC+08:00", "2027-01-01 00:00:00 UTC+08:00", "2027-01-01 00:00:01 UTC+08:00"],
+  );
   const dst = setup("America/New_York");
   dst.digest.add(card(4, { timestamp: "2026-11-01T05:30:00Z" }));
   dst.digest.add(card(5, { timestamp: "2026-11-01T06:30:00Z" }));
   dst.clock.tick(1000);
-  assert.match(dst.mails[0].text, /01:30:00 UTC-04:00.*ID 4.*01:30:00 UTC-05:00.*ID 5/s);
+  assert.deepEqual(
+    items(dst.batches[0]).map((item) => item.local_time),
+    ["2026-11-01 01:30:00 UTC-04:00", "2026-11-01 01:30:00 UTC-05:00"],
+  );
 });
 
 test("a separate notice without a sequence does not change the order of two same-second group messages", () => {
-  const { digest, clock, mails } = setup();
+  const { digest, clock, batches } = setup();
   digest.add(card(1));
   digest.add(card(2, { sequence: 22 }));
   digest.add(card(3, { sequence: 21, timestamp: card(2).timestamp }));
   clock.tick(1000);
-  assert.deepEqual(mails[0].text.match(/消息 ID \d+/g), ["消息 ID 1", "消息 ID 3", "消息 ID 2"]);
+  assert.deepEqual(ids(batches[0]), [1, 3, 2]);
+});
+
+test("the webhook byte limit preserves message IDs before large forward previews and images", async () => {
+  const wide = "一" + "\u20dd".repeat(511);
+  let view;
+  const digest = new NotificationDigest((batch) => {
+    view = batch;
+    return true;
+  });
+  for (let id = 0; id < 36; id++) {
+    const group_id = 1 + Math.floor(id / 3);
+    digest.add(
+      card(id + 1, {
+        key: String(group_id),
+        target: { group_id },
+        chatName: wide,
+        senderName: wide,
+        forward: { id: "private-lookup", title: wide, count: 17, lines: Array(4).fill(wide + wide) },
+        preview: wide,
+      }),
+    );
+  }
+  await digest.drain(500);
+  const original = items(view);
+  assert.equal(original.length, 36);
+  for (const item of original.slice(0, 4))
+    item.thumbnails.push({ type: "image", content: Buffer.alloc(thumbnailLimit) });
+  for (const includeCards of [true, false]) {
+    if (!includeCards) for (const item of original) delete item.forward;
+    const data = notificationData.parse(render(view));
+    const body = JSON.stringify({
+      name: "imdot.notification",
+      eventId: "evt_" + "x".repeat(36),
+      timestamp: new Date().toISOString(),
+      cursor: null,
+      data,
+    });
+    assert.ok(Buffer.byteLength(body) <= webhookBodyLimit);
+    assert.doesNotMatch(body, /private-lookup/);
+    assert.deepEqual(
+      ids(data),
+      original.map((item) => item.messageId),
+    );
+    assert.ok(items(data).every((item) => item.preview && item.sender_name));
+    assert.ok(items(data).filter((item) => item.forward).length < 36);
+    assert.ok(items(data).filter((item) => item.thumbnails).length < 4);
+  }
 });

@@ -10,16 +10,17 @@ import { clientId, dot, fixture as microsoft, owner } from "./microsoft-fixture.
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { Notifications } from "../dist/notifications/service.js";
+import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { name, items, subscribe, cancel, subscribed } from "./notification-fixture.mjs";
 import { decodeUpdate } from "../dist/telegram/events.js";
-import { MailQueue } from "../dist/mail-queue.js";
 import { loadConfig } from "../dist/config.js";
 import { rpc } from "../dist/ipc.js";
 import { Grants } from "../dist/oauth/store.js";
 import { getSettings, setSettings } from "../dist/notifications/tools.js";
 import { configFile, child, connect, post, headers, freePort, until } from "./support.mjs";
 import { snowFixture, env, group, peer, self, incoming } from "./snowluma.mjs";
-import { localSmtp, mailText, mimeParts, password, webhook, key, verifySigned } from "./notifications.mjs";
+import { localSmtp, mailText, password, webhook, key, verifySigned } from "./notifications.mjs";
 import { localTls } from "./tls.mjs";
 import { botId, chatId, env as tgEnv } from "./telegram-fixture.mjs";
 
@@ -35,7 +36,7 @@ async function fixture(
     bot = false,
     oauth = false,
     includeText = true,
-    digestPreview,
+    digestPreview = includeText,
     includeMedia,
     reads = [],
   } = {},
@@ -65,13 +66,14 @@ async function fixture(
       includeText: digestPreview,
       includeMedia,
       platforms: bot ? ["snowluma", "telegram"] : ["snowluma"],
-      ...(!owner ? { email } : {}),
     },
   };
   const file = configFile(t, config);
   const ctx = loadConfig(file);
-  const status = () => rpc(ctx, "status");
+  let live = ctx;
+  const status = () => rpc(live, "status");
   async function start(extra = {}) {
+    live = loadConfig(file);
     const service = child(t, "start", file, [], {
       ...env,
       ...(includeMedia && { PATH: process.env.PATH }),
@@ -95,10 +97,17 @@ async function fixture(
     }, "online");
     return service;
   }
-  return { cert, ctx, file, config, port, mail, snow, status, start };
+  async function listen(auth, hook = undefined) {
+    hook ??= await webhook(t, cert.tls);
+    const result = (await post(port, "events/subscribe", subscribe(hook.url), auth)).body;
+    assert.ok(result.result?.id, JSON.stringify(result.error));
+    verifySigned(hook.challenges[0], result.result.id, key(7));
+    return { hook, id: result.result.id };
+  }
+  return { cert, ctx, file, config, port, mail, snow, status, start, listen };
 }
 
-test("one event, two independent emails and a signed webhook; muting with MCP leaves the other paths intact", async (t) => {
+test("one inbound message independently matches a digest, a filtered platform event and Mandatory mail", async (t) => {
   const f = await fixture(t, { owner: true, events: true });
   const hook = await webhook(t, f.cert.tls);
   const service = await f.start();
@@ -113,6 +122,14 @@ test("one event, two independent emails and a signed webhook; muting with MCP le
     delivery: { mode: "webhook", url: hook.url, secret: key(4) },
   });
   assert.ok(result.body.result?.id);
+  const { hook: center, id } = await f.listen();
+  const list = (await post(f.port, "events/list")).body.result.events;
+  assert.equal(list.filter((event) => event.name === name).length, 1);
+  const descriptor = list.find((event) => event.name === name);
+  const validator = new AjvJsonSchemaValidator();
+  assert.ok(validator.getValidator(descriptor.inputSchema)({}).valid);
+  assert.equal(validator.getValidator(descriptor.inputSchema)({ platform: "snowluma" }).valid, false);
+  assert.doesNotMatch(JSON.stringify(descriptor), /\$schema|draft-07/);
   const invoke = async (name, args) => {
     const res = await client.callTool(command(name, args));
     assert.ok(!res.isError, JSON.stringify(res.content));
@@ -128,22 +145,33 @@ test("one event, two independent emails and a signed webhook; muting with MCP le
     const s = await f.status();
     return s.mandatory.accepted === 1 && s.notifications.delivery.accepted === 1 && s.events.accepted === 1;
   }, "all three paths");
-  assert.equal(f.mail.mails.length, 2);
-  assert.equal(f.mail.mails.filter((m) => mailText(m).includes("【SnowLuma · QQ】")).length, 1);
-  for (const m of f.mail.mails) {
-    assert.match(mailText(m), /test-one/);
-    assert.deepEqual(m.recipients, ["RCPT TO:<dot@example.invalid>"]);
-  }
+  assert.equal(f.mail.mails.length, 1);
+  const mail = f.mail.mails[0];
+  assert.match(mailText(mail), /test-one/);
+  assert.deepEqual(mail.recipients, ["RCPT TO:<dot@example.invalid>"]);
   verifySigned(hook.events[0], result.body.result.id, key(4));
-  const bodies = f.mail.mails.map(mailText);
-  const digest = bodies.find((body) => body.includes("通知中心") || body.includes("【SnowLuma · QQ】"));
-  assert.match(digest, /"闲聊小组"（群 23456）/);
-  assert.match(digest, /"该群已被封禁"（QQ 34567） · @本人 · 消息 ID -301/);
-  assert.doesNotMatch(digest, /昵称/);
-  assert.doesNotMatch(
-    bodies.find((body) => body !== digest) + JSON.stringify(hook.events[0]),
-    /闲聊小组|该群已被封禁|昵称/,
-  );
+  verifySigned(center.events[0], id, key(7));
+  assert.equal(center.events[0].body.name, name);
+  assert.equal(hook.events[0].body.name, "snowluma.group_message");
+  const { data } = center.events[0].body;
+  assert.ok(validator.getValidator(descriptor.payloadSchema)(data).valid);
+  assert.equal(data.total, 1);
+  const [
+    {
+      platform,
+      chats: [chat],
+    },
+  ] = data.groups;
+  assert.deepEqual({ platform, target: chat.target }, address);
+  assert.equal(chat.name, "闲聊小组");
+  const [item] = chat.items;
+  assert.equal(item.sender_name, "该群已被封禁");
+  assert.equal(item.sender_id, peer);
+  assert.equal(item.message_id, -301);
+  assert.equal(item.source_event, "snowluma.group_message");
+  assert.equal(item.mentioned, true);
+  assert.equal(item.preview, "test-one");
+  assert.doesNotMatch(mailText(mail) + JSON.stringify(hook.events[0]), /闲聊小组|该群已被封禁|昵称/);
   const changed = await invoke(setSettings, { ...address, mode: "muted", duration: null });
   assert.deepEqual(changed, { ...address, mode: "muted", expires_at: null, mandatory: "always" });
   f.snow.send(incoming(-302, "test-two"));
@@ -151,7 +179,9 @@ test("one event, two independent emails and a signed webhook; muting with MCP le
     const s = await f.status();
     return s.mandatory.accepted === 2 && s.notifications.muted === 1 && s.events.accepted === 2;
   }, "independent mandatory and webhook");
-  assert.equal(f.mail.mails.length, 3);
+  assert.equal(f.mail.mails.length, 2);
+  assert.equal(center.events.length, 1);
+  assert.equal(hook.events.length, 2);
   assert.equal((await f.status()).notifications.digest.pending, 0);
   assert.ok(
     (await client.callTool(command(setSettings, { ...address, mode: "normal", mandatory: false }))).isError,
@@ -166,6 +196,25 @@ test("one event, two independent emails and a signed webhook; muting with MCP le
     "normal",
   );
   assert.equal((await f.status()).events.subscriptions, 1);
+  assert.equal((await f.status()).notifications.delivery.subscriptions, 1);
+  f.snow.send(incoming(-303, "restored"));
+  await until(async () => (await f.status()).notifications.delivery.accepted === 1, "restored center");
+  verifySigned(center.events[1], id, key(7));
+  for (const effect of ["removed", "not_found"]) {
+    assert.deepEqual((await post(f.port, "events/unsubscribe", cancel(center.url))).body.result, {});
+    const trace = (await f.status()).subscriptionChanges.recent.at(-1);
+    assert.equal(trace.platform, "imdot");
+    assert.equal(trace.effect, effect);
+  }
+  assert.equal((await f.status()).notifications.delivery.subscriptions, 0);
+  assert.equal((await f.status()).events.subscriptions, 1);
+  f.snow.send(incoming(-304, "owner-and-filter"));
+  await until(
+    async () => (await f.status()).mandatory.accepted === 2 && hook.events.length === 4,
+    "remaining routes",
+  );
+  assert.equal(center.events.length, 2);
+  assert.equal(f.mail.mails.length, 4);
   assert.doesNotMatch(
     JSON.stringify([service.capture, restarted.capture, await f.status()]),
     /test-one|test-two|example.invalid|fixture-only/,
@@ -173,7 +222,7 @@ test("one event, two independent emails and a signed webhook; muting with MCP le
   assert.doesNotMatch(readFileSync(join(f.ctx.dir, "notifications.sqlite"), "latin1"), /test-one|test-two/);
 });
 
-test("verified OAuth over HTTP can manage a single conversation without native writes or MCP Events", async (t) => {
+test("OAuth over HTTP scopes notification delivery and conversation preferences", async (t) => {
   const f = await fixture(t, { oauth: true, includeText: false });
   const grants = new Grants(f.ctx);
   t.after(() => grants.close());
@@ -184,7 +233,11 @@ test("verified OAuth over HTTP can manage a single conversation without native w
   const service = await f.start();
   const tools = (await post(f.port, "tools/list", {}, auth)).body.result.tools;
   assert.equal(tools.length, 2);
-  assert.equal((await post(f.port, "events/list", {}, auth)).body.error.code, -32601);
+  assert.deepEqual(
+    (await post(f.port, "events/list", {}, auth)).body.result.events.map((e) => e.name),
+    [name],
+  );
+  const { hook } = await f.listen(auth);
   const call = async (name, args) =>
     (await post(f.port, "tools/call", command(name, args), auth)).body.result;
   assert.equal(
@@ -197,15 +250,24 @@ test("verified OAuth over HTTP can manage a single conversation without native w
   );
   f.snow.send(ordinary(-411, "silent"));
   f.snow.send(incoming(-412, "never-forward-private-text"));
-  await until(async () => (await f.status()).notifications.delivery.accepted === 1, "metadata-only email");
+  await until(
+    async () => (await f.status()).notifications.delivery.accepted === 1,
+    "metadata-only notification",
+  );
   const state = await f.status();
   assert.equal(state.mandatory, null);
   assert.equal(state.notifications.muted, 1);
-  const text = mailText(f.mail.mails[0]);
+  assert.equal(f.mail.mails.length, 0);
+  const text = hook.events[0].raw;
   assert.match(text, /@本人.*-412/);
   assert.doesNotMatch(text, /-411|silent|never-forward-private-text|local-only/);
   assert.equal((await call(getSettings, {})).structuredContent.overrides.length, 1);
   grants.revoke(tokens.access_token);
+  f.snow.send(incoming(-413, "suspended"));
+  await until(async () => (await f.status()).incoming === 3, "post-revocation message");
+  assert.equal((await f.status()).notifications.delivery.suspended, 1);
+  assert.equal((await f.status()).notifications.digest.pending, 0);
+  assert.equal(hook.events.length, 1);
   assert.equal((await post(f.port, "tools/call", command(getSettings, {}), auth)).status, 401);
   assert.equal((await service.stop()).code, 0);
   assert.deepEqual(
@@ -226,14 +288,27 @@ test("QQ and Telegram share one digest, grouped by platform on graceful shutdown
       text: "telegram-item",
     },
   };
-  const service = await f.start({ IMDOT_TEST_TELEGRAM_UPDATES: JSON.stringify([update]) });
+  const first = await f.start();
+  const { hook } = await f.listen();
+  assert.equal((await first.stop()).code, 0);
+  const service = await f.start({ IMDOT_TEST_TELEGRAM_UPDATES: JSON.stringify([update, update]) });
   f.snow.send(ordinary(-515, "qq-item"));
   await until(async () => (await f.status()).incoming === 2, "two platforms");
   assert.equal((await service.stop()).code, 0);
-  assert.equal(f.mail.mails.length, 1);
-  const text = mailText(f.mail.mails[0]);
-  assert.match(text, /【SnowLuma · QQ】[^【]+qq-item/s);
-  assert.match(text, /【Telegram】[^【]+telegram-item/s);
+  assert.equal(f.mail.mails.length, 0);
+  assert.equal(hook.events.length, 1);
+  const { data } = hook.events[0].body;
+  assert.equal(data.total, 2);
+  assert.deepEqual(data.groups.map((g) => g.platform).sort(), ["snowluma", "telegram"]);
+  assert.deepEqual(
+    items(data)
+      .map((i) => i.preview)
+      .sort(),
+    ["qq-item", "telegram-item"],
+  );
+  const telegram = data.groups.find((g) => g.platform === "telegram").chats[0];
+  assert.deepEqual(telegram.target, { chat_id: chatId });
+  assert.equal(telegram.items[0].update_id, 1);
 });
 
 test("an unreadable preference store never sends a default-all digest or breaks owner mail", async (t) => {
@@ -255,9 +330,11 @@ test("an unreadable preference store never sends a default-all digest or breaks 
 test("MCP 2026-07-28 fetches live topic settings and clears pending QQ previews after mute", async (t) => {
   const f = await fixture(t, { bot: true });
   const service = await f.start();
+  const hook = await webhook(t, f.cert.tls);
+  const events = new EventsClientExtension({ webhook: { url: hook.url } });
   const client = new Client(
     { name: "notification-mcp", version: "1" },
-    { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+    { versionNegotiation: { mode: { pin: "2026-07-28" } }, extensions: [events] },
   );
   t.after(() => client.close());
   await client.connect(
@@ -266,6 +343,11 @@ test("MCP 2026-07-28 fetches live topic settings and clears pending QQ previews 
     }),
   );
   assert.equal(client.getProtocolEra(), "modern");
+  assert.deepEqual(
+    (await events.list()).events.map((e) => e.name),
+    [name],
+  );
+  const subscription = await events.subscribe({ name, arguments: {}, delivery: "webhook" });
   const { tools } = await client.listTools();
   assert.deepEqual(
     tools.map((t) => t.name),
@@ -287,44 +369,36 @@ test("MCP 2026-07-28 fetches live topic settings and clears pending QQ previews 
   assert.deepEqual((await invoke(getSettings, {})).overrides, []);
   f.snow.send(incoming(-663, "first DM", true));
   await until(async () => (await f.status()).notifications.delivery.accepted === 1, "first delivery");
+  const event = hook.events[0];
+  const response = await events.createWebhookHandler()(
+    new Request(hook.url, { method: "POST", headers: event.headers, body: event.raw }),
+  );
+  assert.equal(response.status, 200);
+  const { value } = await subscription[Symbol.asyncIterator]().next();
+  assert.equal(value.name, name);
+  assert.equal(items(value.data)[0].message_id, -663);
+  assert.equal(items(value.data)[0].preview, "first DM");
   f.snow.send(ordinary(-664, "buffered"));
   await until(async () => (await f.status()).notifications.digest.pending === 1, "buffered while throttled");
   await invoke(setSettings, { ...address, mode: "muted" });
   const state = await f.status();
   assert.equal(state.notifications.digest.pending, 0);
   assert.equal(state.notifications.digest.forgotten, 1);
+  await subscription.cancel();
+  assert.equal((await f.status()).notifications.delivery.subscriptions, 0);
   await client.close();
   assert.equal((await service.stop()).code, 0);
-  assert.equal(f.mail.mails.length, 1);
+  assert.equal(hook.events.length, 1);
+  assert.equal(f.mail.mails.length, 0);
 });
 
 test("Telegram parent mute rechecks pending topics; a direct mention in an override remains eligible", async (t) => {
-  const email = {
-    owner: "test@example.invalid",
-    dot: "dot@example.invalid",
-    host: "smtp.example.invalid",
-    port: 465,
-    tls: "implicit",
-    includeText: true,
-  };
   const config = {
     version: 1,
     telegram: { botId, polling: true },
-    notifications: { platforms: ["telegram"], email },
+    notifications: { platforms: ["telegram"], includeText: true },
   };
-  const sent = [];
-  const service = new Notifications(loadConfig(configFile(t, config)), {
-    notificationQueue: () =>
-      new MailQueue({
-        async send(msg, submit) {
-          submit();
-          sent.push(msg);
-          return { copyFailed: false };
-        },
-        close() {},
-      }),
-  });
-  t.after(() => service.close());
+  const { service, sent } = await subscribed(t, loadConfig(configFile(t, config)));
   const chat = { platform: "telegram", target: { chat_id: chatId } };
   const topic = { platform: "telegram", target: { chat_id: chatId, message_thread_id: 52 } };
   const emit = (id, thread, mention) => {
@@ -353,8 +427,9 @@ test("Telegram parent mute rechecks pending topics; a direct mention in an overr
   emit(4, 52, true);
   await service.drain(100);
   assert.equal(sent.length, 1);
-  assert.match(sent[0].text, /话题 52/);
-  assert.doesNotMatch(sent[0].text, /private-item|话题 51/);
+  assert.deepEqual(sent[0].groups[0].chats[0].target, topic.target);
+  assert.equal(items(sent[0])[0].mentioned, true);
+  assert.doesNotMatch(JSON.stringify(sent), /private-item|话题 51/);
   assert.equal(service.status.muted, 1);
 });
 
@@ -362,6 +437,7 @@ for (const digestPreview of [true, false]) {
   test("notification previews can differ from Mandatory mail · digest " + digestPreview, async (t) => {
     const f = await fixture(t, { owner: true, includeText: !digestPreview, digestPreview });
     const service = await f.start();
+    const { hook } = await f.listen();
     const prefix = "测试".repeat(24) + "🌙好";
     const end = "余下内容留在原消息";
     f.snow.send(incoming(-636, prefix + end));
@@ -370,37 +446,35 @@ for (const digestPreview of [true, false]) {
       return s.mandatory.accepted === 1 && s.notifications.delivery.accepted === 1;
     }, "both preview decisions");
     assert.equal((await f.status()).notifications.includeText, digestPreview);
-    const bodies = f.mail.mails.map(mailText);
-    const digest = bodies.find((body) => body.includes("【SnowLuma · QQ】"));
-    const owner = bodies.find((body) => !body.includes("【SnowLuma · QQ】"));
-    assert.ok(digest && owner);
-    assert.match(digest, /-636/);
-    assert.equal(digest.includes(prefix + "…"), digestPreview);
-    assert.equal(digest.includes(end), false);
+    assert.equal(f.mail.mails.length, 1);
+    const owner = mailText(f.mail.mails[0]);
+    const [item] = items(hook.events[0].body.data);
+    assert.equal(item.message_id, -636);
+    assert.equal(item.preview, digestPreview ? prefix + "…" : undefined);
+    assert.equal(hook.events[0].raw.includes(end), false);
     assert.equal(owner.includes(prefix + end), !digestPreview);
     assert.doesNotMatch(JSON.stringify([service.capture, await f.status()]), /测试测试|余下内容/);
   });
 }
 
-test("status distinguishes pending preview changes without losing the daemon or reopening OAuth", async (t) => {
+test("preview permission changes bind a new daemon and subscription scope", async (t) => {
   const f = await fixture(t, { owner: true, includeText: false });
   const service = await f.start();
+  await f.listen();
   const saved = {
     ...f.config,
     notifications: { ...f.config.notifications, includeText: true, includeMedia: true, timeZone: "UTC" },
   };
   writeFileSync(f.file, JSON.stringify(saved));
-  assert.equal(loadConfig(f.file).fingerprint, f.ctx.fingerprint);
+  assert.notEqual(loadConfig(f.file).fingerprint, f.ctx.fingerprint);
   const pending = await child(t, "status", f.file, ["--check"]).done;
-  assert.equal(pending.code, 0);
-  assert.equal(JSON.parse(pending.stdout).notifications.includeText, false);
-  assert.match(pending.stderr, /正文预览尚未应用.*关闭/);
-  assert.match(pending.stderr, /缩略图设置尚未应用/);
-  assert.match(pending.stderr, /显示时区尚未应用/);
+  assert.equal(pending.code, 1);
+  assert.equal((await f.status()).notifications.includeText, false);
   await service.stop();
   await f.start();
   const active = await child(t, "status", f.file, ["--check"]).done;
   assert.equal(active.code, 0);
+  assert.equal(JSON.parse(active.stdout).notifications.delivery.subscriptions, 0);
   assert.equal(JSON.parse(active.stdout).notifications.includeText, true);
   assert.equal(JSON.parse(active.stdout).notifications.includeMedia, true);
   assert.equal(JSON.parse(active.stdout).notifications.timeZone, "UTC");
@@ -432,46 +506,39 @@ async function graphNotifications(t, media = false) {
   writeFileSync(join(dirname(file), ".env"), cacheKeyName + "=" + key);
   commit([encryptedCache(ctx, login, login.cache, key)]);
   const mandatory = new MandatoryEmail(ctx, ctx.config.mandatory);
-  const notifications = new Notifications(ctx, mandatory, {
+  const { service: notifications, sent } = await subscribed(t, ctx, {
     qq: {
       async readPreview() {
         return { base64: png.toString("base64") };
       },
     },
   });
-  t.after(() => {
-    notifications.close();
-    mandatory.close();
-  });
-  return { notifications, mandatory, graph };
+  t.after(() => mandatory.close());
+  return { notifications, mandatory, graph, sent };
 }
 
-test("Microsoft Graph receives a 50-character notification preview while owner mail stays metadata-only", async (t) => {
-  const { notifications, mandatory, graph } = await graphNotifications(t);
+test("Graph delivers owner metadata independently of the webhook preview", async (t) => {
+  const { notifications, mandatory, graph, sent } = await graphNotifications(t);
   const prefix = "只在通知中心中显示".padEnd(50, "文");
   const event = decodeEvent(incoming(78, prefix + "不发送的尾部", true), self);
   mandatory.dispatch(event);
   notifications.dispatch(event);
-  await until(() => graph.sent.length === 2, "two synthetic Graph sends");
-  const requests = graph.sent.map((options) => JSON.parse(options.body));
-  const digest = requests.find((r) => r.message.subject.includes("通知中心"));
-  const other = requests.find((r) => r !== digest);
-  assert.equal(digest.message.body.contentType, "Text");
-  assert.ok(digest.message.body.content.includes(prefix + "…"));
-  assert.doesNotMatch(digest.message.body.content, /不发送的尾部/);
+  await until(() => graph.sent.length === 1 && sent.length === 1, "synthetic Graph and callback sends");
+  const other = JSON.parse(graph.sent[0].body);
+  assert.equal(items(sent[0])[0].preview, prefix + "…");
+  assert.doesNotMatch(JSON.stringify(sent), /不发送的尾部/);
   assert.doesNotMatch(other.message.body.content, /只在通知中心/);
-  for (const r of requests) {
-    assert.equal(r.saveToSentItems, true);
-    assert.equal(r.message.toRecipients[0].emailAddress.address, dot);
-  }
+  assert.equal(other.saveToSentItems, true);
+  assert.equal(other.message.toRecipients[0].emailAddress.address, dot);
 });
 
-test("live QQ resource-only forwards enrich the selected SMTP digest without affecting owner mail or events", async (t) => {
+test("live QQ lookups enrich a notification with public forward fields", async (t) => {
   const f = await fixture(t, {
     owner: true,
     reads: ["get_group_info", "get_forward_msg", "get_group_member_info"],
   });
   const service = await f.start();
+  const { hook } = await f.listen();
   const ids = [];
   f.snow.respond = ({ action, params }, reply) => {
     if (action === "get_group_info") {
@@ -499,29 +566,28 @@ test("live QQ resource-only forwards enrich the selected SMTP digest without aff
     message: [p.message[0], { type: "forward", data: { id: "private-resource-id" } }],
   });
   await until(
-    async () => (await f.status()).notifications.delivery.accepted === 1 && f.mail.mails.length === 2,
+    async () => (await f.status()).notifications.delivery.accepted === 1 && f.mail.mails.length === 1,
     "forward digest",
   );
-  const mime = f.mail.mails.find((m) => /multipart\/alternative/.test(m.raw));
-  assert.ok(mime);
-  const parts = mimeParts(mime.raw);
-  assert.deepEqual(
-    parts.map((p) => p.type),
-    ["text/plain", "text/html"],
-  );
-  for (const { body } of parts) {
-    assert.match(
-      body,
-      /临时读到的群名.*23456.*临时读到的群名片.*34567.*消息 ID -702.*小白的聊天记录.*第1行.*第4行.*查看 6 条转发消息/s,
-    );
-    assert.doesNotMatch(body, /隐藏尾部|84006|private-resource-id/);
-  }
+  const chat = hook.events[0].body.data.groups[0].chats[0];
+  assert.equal(chat.name, "临时读到的群名");
+  assert.equal(chat.target.group_id, group);
+  const [item] = chat.items;
+  assert.equal(item.message_id, -702);
+  assert.equal(item.sender_id, peer);
+  assert.equal(item.sender_name, "临时读到的群名片");
+  assert.deepEqual(item.forward, {
+    title: "小白的聊天记录",
+    count: 6,
+    lines: [1, 2, 3, 4].map((n) => "小白： 第" + n + "行"),
+  });
+  assert.doesNotMatch(hook.events[0].raw, /隐藏尾部|84006|private-resource-id/);
   assert.deepEqual(ids, ["private-resource-id"]);
   const state = await f.status();
   assert.equal(state.snowluma.connections, 1);
   assert.equal(state.incoming, 1);
   assert.equal(state.snowluma.pending, 0);
-  const owner = mailText(f.mail.mails.find((m) => m !== mime));
+  const owner = mailText(f.mail.mails[0]);
   assert.doesNotMatch(
     owner + JSON.stringify([state, service.capture]),
     /临时读到|隐藏尾部|第1行|小白|private-resource-id/,
@@ -531,6 +597,7 @@ test("live QQ resource-only forwards enrich the selected SMTP digest without aff
 test("oversized forward lookup falls back without dropping the QQ session or retrying delivery", async (t) => {
   const f = await fixture(t, { reads: ["get_forward_msg"] });
   const service = await f.start();
+  const { hook } = await f.listen();
   f.snow.respond = (_, reply) => reply({ messages: [{ message: "z".repeat(4 * 1024 * 1024) }] });
   f.snow.send({ ...incoming(-712, "", true), message: "[CQ:forward,id=too-large]" });
   await until(async () => (await f.status()).notifications.delivery.accepted === 1, "fallback");
@@ -538,113 +605,135 @@ test("oversized forward lookup falls back without dropping the QQ session or ret
   assert.equal(state.ready, true);
   assert.equal(state.snowluma.connections, 1);
   assert.equal(state.snowluma.pending, 0);
-  assert.equal(f.mail.mails.length, 1);
-  assert.match(mailText(f.mail.mails[0]), /消息 ID -712.*\[合并转发\]/);
-  assert.doesNotMatch(mailText(f.mail.mails[0]) + JSON.stringify(service.capture), /too-large|zzzzz/);
+  assert.equal(f.mail.mails.length, 0);
+  assert.match(items(hook.events[0].body.data)[0].reference, /消息 ID -712.*合并转发/);
+  assert.doesNotMatch(hook.events[0].raw + JSON.stringify(service.capture), /too-large|zzzzz/);
 });
 
-test(
-  "SMTP accepts a CID thumbnail from isolated SnowLuma cache frames without exposing the cache ID",
-  ffmpeg,
-  async (t) => {
-    const f = await fixture(t, {
-      includeText: false,
-      includeMedia: true,
-      owner: true,
-      reads: ["download_file_image_stream"],
+test("the callback receives a bounded JPEG from isolated SnowLuma cache frames", ffmpeg, async (t) => {
+  const f = await fixture(t, {
+    includeText: false,
+    includeMedia: true,
+    owner: true,
+    reads: ["download_file_image_stream"],
+  });
+  const service = await f.start();
+  const { hook } = await f.listen();
+  f.snow.respond = ({ action, params, echo }, _, ws) => {
+    assert.equal(action, "download_file_image_stream");
+    assert.deepEqual(params, { file_id: "only-cached.png" });
+    const send = (data) =>
+      ws.send(JSON.stringify({ stream: "stream-action", status: "ok", retcode: 0, echo, data }));
+    const file_name = "sensitive-name.png";
+    const data = png.toString("base64");
+    send({ type: "stream", data_type: "file_info", file_size: png.length, file_name, chunk_size: 65536 });
+    send({
+      type: "stream",
+      data_type: "file_chunk",
+      index: 0,
+      data,
+      base64_size: data.length,
+      size: png.length,
+      progress: 100,
     });
-    const service = await f.start();
-    f.snow.respond = ({ action, params, echo }, _, ws) => {
-      assert.equal(action, "download_file_image_stream");
-      assert.deepEqual(params, { file_id: "only-cached.png" });
-      const send = (data) =>
-        ws.send(JSON.stringify({ stream: "stream-action", status: "ok", retcode: 0, echo, data }));
-      const file_name = "sensitive-name.png";
-      const data = png.toString("base64");
-      send({ type: "stream", data_type: "file_info", file_size: png.length, file_name, chunk_size: 65536 });
-      send({
-        type: "stream",
-        data_type: "file_chunk",
-        index: 0,
-        data,
-        base64_size: data.length,
-        size: png.length,
-        progress: 100,
-      });
-      send({
-        type: "response",
-        data_type: "file_complete",
-        file_name,
-        total_chunks: 1,
-        total_bytes: png.length,
-        message: "complete",
-      });
-    };
-    const p = incoming(-741, "text-is-off");
-    f.snow.send({
-      ...p,
-      group_name: "name-is-off",
-      message: [...p.message, { type: "image", data: { file: "only-cached.png" } }],
+    send({
+      type: "response",
+      data_type: "file_complete",
+      file_name,
+      total_chunks: 1,
+      total_bytes: png.length,
+      message: "complete",
     });
-    await until(
-      async () => (await f.status()).notifications.delivery.accepted === 1 && f.mail.mails.length === 2,
-      "SMTP media digest",
-    );
-    const state = await f.status();
-    assert.equal(state.notifications.includeMedia, true);
-    assert.equal(state.notifications.includeText, false);
-    assert.deepEqual(state.notifications.thumbnails, { rendered: 1, unavailable: 0 });
-    const msg = f.mail.mails.find((m) => m.raw.includes("multipart/related"));
-    assert.ok(msg);
-    assert.deepEqual(msg.recipients, ["RCPT TO:<dot@example.invalid>"]);
-    const [text, html, image] = mimeParts(msg.raw);
-    assert.match(text.body, /消息 ID -741 .*图片.*图片缩略图/s);
-    assert.match(html.body, /消息 ID -741.*图片缩略图/s);
-    const cid = html.body.match(/src="cid:([^"]+)"/)[1];
-    assert.ok(image.head.includes("Content-ID: <" + cid + ">"));
-    assert.equal(image.type, "image/jpeg");
-    assert.equal(image.bytes.readUInt16BE(0), 0xffd8);
-    assert.ok(image.bytes.length <= 96 * 1024);
-    const owner = f.mail.mails.find((m) => m !== msg);
-    assert.doesNotMatch(owner.raw, /image\/jpeg|multipart/);
-    assert.doesNotMatch(
-      JSON.stringify([service.capture, state, text.body, html.body, image.head, mailText(owner)]),
-      /text-is-off|name-is-off|local-only|only-cached|sensitive-name/,
-    );
-  },
-);
+  };
+  const p = incoming(-741, "text-is-off");
+  f.snow.send({
+    ...p,
+    group_name: "name-is-off",
+    message: [...p.message, { type: "image", data: { file: "only-cached.png" } }],
+  });
+  await until(
+    async () => (await f.status()).notifications.delivery.accepted === 1 && f.mail.mails.length === 1,
+    "media digest",
+  );
+  const state = await f.status();
+  assert.equal(state.notifications.includeMedia, true);
+  assert.equal(state.notifications.includeText, false);
+  assert.deepEqual(state.notifications.thumbnails, { rendered: 1, unavailable: 0 });
+  const item = items(hook.events[0].body.data)[0];
+  assert.match(item.reference, /消息 ID -741 .*图片/);
+  const [image] = item.thumbnails;
+  assert.equal(image.mime_type, "image/jpeg");
+  const bytes = Buffer.from(image.base64, "base64");
+  assert.equal(bytes.readUInt16BE(0), 0xffd8);
+  assert.ok(bytes.length <= 96 * 1024);
+  const owner = f.mail.mails[0];
+  assert.doesNotMatch(owner.raw, /image\/jpeg|multipart/);
+  assert.doesNotMatch(
+    JSON.stringify([service.capture, state, item, mailText(owner)]),
+    /text-is-off|name-is-off|local-only|only-cached|sensitive-name/,
+  );
+});
 
-test(
-  "Graph uses inline JPEG attachments for rich digests and keeps Mandatory mail text-only",
-  ffmpeg,
-  async (t) => {
-    const { notifications, mandatory, graph } = await graphNotifications(t, true);
-    const packet = { ...incoming(-176, "<body-tag>&hello", true), sender: { nickname: "<nick>" } };
-    packet.message.push({ type: "video", data: { thumb: "private-video-thumb.jpg" } });
-    const event = decodeEvent(packet, self);
-    mandatory.dispatch(event);
-    notifications.dispatch(event, packet);
-    await until(() => graph.sent.length === 2, "Graph inline image");
-    const requests = graph.sent.map((options) => JSON.parse(options.body));
-    const { message: digest, saveToSentItems } = requests.find((r) => r.message.subject.includes("通知中心"));
-    const other = requests.find((r) => r.message !== digest).message;
-    assert.equal(saveToSentItems, true);
-    assert.deepEqual(digest.toRecipients, [{ emailAddress: { address: dot } }]);
-    assert.equal(digest.body.contentType, "HTML");
-    assert.equal(digest.attachments.length, 1);
-    const [pic] = digest.attachments;
-    assert.equal(pic["@odata.type"], "#microsoft.graph.fileAttachment");
-    assert.equal(pic.contentType, "image/jpeg");
-    assert.equal(pic.isInline, true);
-    assert.ok(pic.name.includes("-176"));
-    assert.ok(digest.body.content.includes('src="cid:' + pic.contentId + '"'));
-    assert.match(digest.body.content, /&lt;nick&gt;.*消息 ID -176.*&lt;body-tag&gt;&amp;hello.*视频封面/s);
-    assert.equal(Buffer.from(pic.contentBytes, "base64").readUInt16BE(0), 0xffd8);
-    assert.equal(other.body.contentType, "Text");
-    assert.equal(other.attachments, undefined);
-    assert.doesNotMatch(
-      JSON.stringify([other, digest.body, notifications.status]),
-      /private-video|<body-tag>|<nick>|base64/,
-    );
-  },
-);
+test("notification video covers remain isolated from Mandatory Graph mail", ffmpeg, async (t) => {
+  const { notifications, mandatory, graph, sent } = await graphNotifications(t, true);
+  const packet = { ...incoming(-176, "<body-tag>&hello", true), sender: { nickname: "<nick>" } };
+  packet.message.push({ type: "video", data: { thumb: "private-video-thumb.jpg" } });
+  const event = decodeEvent(packet, self);
+  mandatory.dispatch(event);
+  notifications.dispatch(event, packet);
+  await until(() => graph.sent.length === 1 && sent.length === 1, "Graph mail and notification preview");
+  const { message, saveToSentItems } = JSON.parse(graph.sent[0].body);
+  assert.equal(saveToSentItems, true);
+  assert.deepEqual(message.toRecipients, [{ emailAddress: { address: dot } }]);
+  assert.equal(message.body.contentType, "Text");
+  assert.equal(message.attachments, undefined);
+  const item = items(sent[0])[0];
+  assert.equal(item.thumbnails[0].type, "video");
+  assert.equal(item.preview, "<body-tag>&hello");
+  assert.equal(sent[0].groups[0].chats[0].name, "<nick>");
+  assert.doesNotMatch(
+    JSON.stringify([message, notifications.status]),
+    /private-video|<body-tag>|<nick>|base64/,
+  );
+  assert.doesNotMatch(JSON.stringify(sent), /private-video/);
+});
+
+test("unsubscribed notifications leave inbound content and preview resources untouched", async (t) => {
+  const f = await fixture(t, {
+    events: true,
+    reads: ["get_forward_msg", "get_group_info", "get_group_member_info"],
+  });
+  const service = await f.start();
+  const hook = await webhook(t, f.cert.tls);
+  const denied = await post(f.port, "events/subscribe", {
+    ...subscribe(hook.url),
+    arguments: { user_id: peer },
+  });
+  assert.equal(denied.body.error.code, -32602);
+  assert.equal(hook.challenges.length, 0);
+  const mixed = await post(f.port, "events/subscribe", subscribe(hook.url.replace("callback.", "mixed.")));
+  assert.equal(mixed.body.error.code, -32015);
+  assert.equal(mixed.body.error.data.reason, "blocked_address");
+  assert.equal(hook.challenges.length, 0);
+  const packet = incoming(-421, "before-subscription");
+  f.snow.send({
+    ...packet,
+    message: [packet.message[0], { type: "forward", data: { id: "private-forward" } }],
+  });
+  await until(async () => (await f.status()).incoming === 1, "inbound event");
+  const state = (await f.status()).notifications;
+  assert.equal(state.digest.received, 0);
+  assert.equal(state.digest.pending, 0);
+  assert.equal(state.delivery.attempts, 0);
+  assert.ok(f.snow.calls.every(({ action }) => ["get_status", "get_login_info"].includes(action)));
+  await f.listen(undefined, hook);
+  f.snow.send(incoming(-422, "after-subscription", true));
+  await until(() => hook.events.length === 1, "active subscription");
+  assert.deepEqual(
+    items(hook.events[0].body.data).map((i) => i.message_id),
+    [-422],
+  );
+  assert.equal((await service.stop()).code, 0);
+  assert.equal(f.mail.mails.length, 0);
+  assert.equal(f.mail.auth, 0);
+});

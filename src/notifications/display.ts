@@ -19,10 +19,6 @@ export function excerpt(value: unknown, limit: number): string | undefined {
   return value.length > 512 ? text + "…" : text;
 }
 
-export function named(name: string | undefined, id: string) {
-  return name ? JSON.stringify(name) + "（" + id + "）" : id;
-}
-
 export const defaultTimeZone = "Asia/Shanghai";
 
 export function digestTime(timeZone = defaultTimeZone) {

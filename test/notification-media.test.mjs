@@ -7,8 +7,7 @@ import { Readable } from "node:stream";
 import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { loadConfig } from "../dist/config.js";
-import { MailQueue } from "../dist/mail-queue.js";
-import { Notifications } from "../dist/notifications/service.js";
+import { items, subscribed } from "./notification-fixture.mjs";
 import { setSettings } from "../dist/notifications/tools.js";
 import { safeLookup } from "../dist/events/webhook.js";
 import { decodeEvent } from "../dist/snowluma/messages.js";
@@ -16,8 +15,6 @@ import { downloadQQ, qqMedia, qqMediaUrl } from "../dist/snowluma/media.js";
 import { imageLimit } from "../dist/notifications/thumbnail.js";
 import { group, self, incoming } from "./snowluma.mjs";
 import { configFile } from "./support.mjs";
-import { channel } from "./gmail-fixture.mjs";
-import { mimeParts } from "./notifications.mjs";
 
 const url = "https://multimedia.nt.qq.com.cn/download?fileid=only-for-download&rkey=secret";
 const image = (data) => ({ type: "image", data });
@@ -25,7 +22,7 @@ const video = (data) => ({ type: "video", data });
 const packet = (id, parts) => ({ ...incoming(id, ""), message: parts, group_name: "测试群" });
 const file = (id) => image({ file: id + ".png" });
 
-function setup(
+async function setup(
   t,
   { includeMedia = true, includeText = true, reads = ["download_file_image_stream"], read } = {},
 ) {
@@ -37,47 +34,18 @@ function setup(
         platforms: ["snowluma"],
         includeText,
         includeMedia,
-        email: {
-          owner: "owner@example.invalid",
-          dot: "dot@example.invalid",
-          host: "mail.example.invalid",
-          tls: "implicit",
-          port: 465,
-        },
       },
     }),
   );
-  const sent = [],
-    calls = [];
-  const service = new Notifications(
-    ctx,
-    {
-      notificationQueue: () =>
-        new MailQueue(
-          {
-            async send(mail, submit) {
-              submit();
-              sent.push(mail);
-              return { copyFailed: false };
-            },
-            close() {},
-          },
-          undefined,
-          "notifications",
-        ),
-    },
-    {
-      qq: {
-        async readPreview(query, signal) {
-          calls.push(query);
-          if (read) return read(query, signal);
-          return { base64: png.toString("base64") };
-        },
+  const calls = [];
+  const { service, sent } = await subscribed(t, ctx, {
+    qq: {
+      async readPreview(query, signal) {
+        calls.push(query);
+        if (read) return read(query, signal);
+        return { base64: png.toString("base64") };
       },
     },
-  );
-  t.after(() => {
-    if (service.status.delivery.state !== "closed") service.close();
   });
   return {
     sent,
@@ -162,60 +130,49 @@ test("downloads bind verified public DNS, reject redirects, compression and both
   assert.equal(records.at(-1).options.headers.Range, "bytes=0-1048575");
 });
 
-test(
-  "only visible messages fetch images; four ordered previews remain bound to their IDs in Gmail",
-  ffmpeg,
-  async (t) => {
-    const { emit, sent, service, calls } = setup(t, {
-      read: async (query) => {
-        if (query.file_id === "first.png") await delay(80);
-        return { base64: png.toString("base64") };
-      },
-    });
-    emit(packet(-1, [file("folded")]));
-    emit(packet(-2, [file("first"), video({ thumb: "second.png" })]));
-    emit(packet(-3, [file("third")]));
-    emit(packet(-4, [file("fourth"), file("capped")]));
-    assert.equal(calls.length, 0);
-    await service.drain(4000);
-    assert.equal(sent.length, 1);
-    assert.deepEqual(
-      calls.map((x) => x.file_id),
-      ["first.png", "third.png", "fourth.png", "second.png"],
-    );
-    assert.deepEqual(service.status.thumbnails, { rendered: 4, unavailable: 0 });
-    const [{ rich, text }] = sent;
-    assert.equal(rich.images.length, 4);
-    assert.equal(new Set(rich.images.map((i) => i.cid)).size, 4);
-    assert.match(text, /ID -2.*图片缩略图.*视频封面.*ID -3.*图片缩略图.*ID -4.*图片缩略图/s);
-    assert.doesNotMatch(
-      JSON.stringify([text, rich.html, service.status]),
-      /first\.png|second\.png|folded\.png|ID -1|base64|https?:/,
-    );
-    assert.match(rich.html, /alt="图片缩略图 · 消息 ID -2".*alt="视频封面 · 消息 ID -2"/s);
-    const gmail = await channel(t);
-    await gmail.transport.send(sent[0]);
-    const raw = Buffer.from(JSON.parse(gmail.sent[0].body).raw, "base64url").toString();
-    const parts = mimeParts(raw);
-    assert.deepEqual(
-      parts.map((p) => p.type),
-      ["text/plain", "text/html", ...Array(4).fill("image/jpeg")],
-    );
-    const html = parts[1].body;
-    for (const [i, { cid, filename, content }] of rich.images.entries()) {
-      assert.ok(parts[0].body.includes(filename));
-      assert.ok(html.includes('src="cid:' + cid + '"'));
-      assert.ok(parts[i + 2].head.includes("Content-ID: <" + cid + ">"));
-      assert.match(parts[i + 2].head, /Content-Disposition: inline/);
-      assert.deepEqual(parts[i + 2].bytes, content);
-      assert.equal(content.readUInt16BE(0), 0xffd8);
+test("four ordered image and video previews stay bound to visible message IDs", ffmpeg, async (t) => {
+  const { emit, sent, service, calls } = await setup(t, {
+    read: async (query) => {
+      if (query.file_id === "first.png") await delay(80);
+      return { base64: png.toString("base64") };
+    },
+  });
+  emit(packet(-1, [file("folded")]));
+  emit(packet(-2, [file("first"), video({ thumb: "second.png" })]));
+  emit(packet(-3, [file("third")]));
+  emit(packet(-4, [file("fourth"), file("capped")]));
+  assert.equal(calls.length, 0);
+  await service.drain(4000);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(
+    calls.map((x) => x.file_id),
+    ["first.png", "third.png", "fourth.png", "second.png"],
+  );
+  assert.deepEqual(service.status.thumbnails, { rendered: 4, unavailable: 0 });
+  const entries = items(sent[0]);
+  assert.deepEqual(
+    entries.map(({ message_id, thumbnails }) => [message_id, thumbnails.map((t) => t.type)]),
+    [
+      [-2, ["image", "video"]],
+      [-3, ["image"]],
+      [-4, ["image"]],
+    ],
+  );
+  assert.doesNotMatch(
+    JSON.stringify([sent, service.status]),
+    /first\.png|second\.png|folded\.png|ID -1|https?:/,
+  );
+  for (const { thumbnails } of entries) {
+    for (const { mime_type, base64 } of thumbnails) {
+      assert.equal(mime_type, "image/jpeg");
+      assert.equal(Buffer.from(base64, "base64").readUInt16BE(0), 0xffd8);
     }
-  },
-);
+  }
+});
 
 test("media opt-out, missing read grants, cleared cards and muted conversations cause no network reads", async (t) => {
   for (const opts of [{ includeMedia: false }, { reads: [] }, { muted: true }, { cleared: true }]) {
-    const { emit, sent, calls, service } = setup(t, opts);
+    const { emit, sent, calls, service } = await setup(t, opts);
     const mute = () =>
       service.call({
         name: setSettings,
@@ -228,15 +185,15 @@ test("media opt-out, missing read grants, cleared cards and muted conversations 
     assert.equal(calls.length, 0);
     assert.equal(sent.length, opts.muted || opts.cleared ? 0 : 1);
     if (sent.length) {
-      assert.match(sent[0].text, /\[图片\]/);
-      assert.equal(sent[0].rich, undefined);
+      assert.match(items(sent[0])[0].reference, /\[图片\]/);
+      assert.equal(items(sent[0])[0].thumbnails, undefined);
     }
   }
 });
 
-test("preview failures, wrong identities and late results never suppress or change sent mail", async (t) => {
+test("failed, mismatched and late previews preserve the original notification", async (t) => {
   const release = Promise.withResolvers();
-  const { service, emit, sent, calls } = setup(t, {
+  const { service, emit, sent, calls } = await setup(t, {
     reads: ["get_forward_msg", "get_group_info", "get_group_member_info", "download_file_image_stream"],
     read: async ({ action }) => {
       if (action === "get_group_info") return { group_id: 9, group_name: "wrong identity" };
@@ -254,16 +211,18 @@ test("preview failures, wrong identities and late results never suppress or chan
   await service.drain(4000);
   assert.equal(calls.length, service.status.mediaReady ? 4 : 3);
   assert.equal(sent.length, 1);
-  assert.match(sent[0].text, /群 23456.*QQ 34567.*ID -30.*合并转发.*图片/s);
+  assert.equal(sent[0].groups[0].chats[0].title, "群 23456");
+  assert.equal(items(sent[0])[0].sender_id, 34567);
+  assert.match(items(sent[0])[0].reference, /ID -30.*合并转发.*图片/s);
   release.resolve({ messages: [{ sender: { nickname: "late" }, message: "late body" }] });
   await delay(5);
   assert.doesNotMatch(JSON.stringify([service.status, sent]), /private|late body|wrong|error\.png/);
-  assert.equal(sent[0].rich, undefined);
+  assert.equal(items(sent[0])[0].thumbnails, undefined);
 });
 
-test("an abort during media preparation stops work before SMTP submission", ffmpeg, async (t) => {
+test("closing the webhook worker aborts media preparation", ffmpeg, async (t) => {
   const started = Promise.withResolvers();
-  const { service, emit, sent } = setup(t, {
+  const { service, emit, sent } = await setup(t, {
     read: async (_, signal) => {
       started.resolve(signal);
       await new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
@@ -278,99 +237,75 @@ test("an abort during media preparation stops work before SMTP submission", ffmp
   assert.ok(signal.aborted);
   await delay(1);
   assert.equal(sent.length, 0);
-  assert.equal(service.status.delivery.cancelled, 1);
-  assert.equal(service.status.delivery.unknown, 0);
+  assert.equal(service.status.delivery.aborted, 1);
+  assert.equal(service.status.delivery.attempts, 0);
 });
 
 test("no available decoder means no download, no lookup of the cached file and a usable message", async (t) => {
   t.mock.property(process, "env", { PATH: "/no-ffmpeg-here" });
-  const { service, emit, sent, calls } = setup(t);
+  const { service, emit, sent, calls } = await setup(t);
   emit(packet(-700, [file("secret")]));
   await service.drain(300);
   assert.equal(service.status.includeMedia, true);
   assert.equal(service.status.mediaReady, false);
   assert.equal(calls.length, 0);
-  assert.match(sent[0].text, /消息 ID -700.*\[图片\]/);
+  assert.match(items(sent[0])[0].reference, /消息 ID -700.*\[图片\]/);
 });
 
-test(
-  "Telegram fetches only the selected cover and keeps protected photos, file IDs and disabled text out of mail",
-  ffmpeg,
-  async (t) => {
-    const botId = 858381;
-    const ctx = loadConfig(
-      configFile(t, {
-        version: 1,
-        telegram: { botId, polling: true, reads: [] },
-        notifications: {
-          platforms: ["telegram"],
-          includeText: false,
-          includeMedia: true,
-          email: {
-            owner: "owner@example.invalid",
-            dot: "dot@example.invalid",
-            host: "mail.example.invalid",
-            tls: "implicit",
-            port: 465,
-          },
-        },
-      }),
-    );
-    const sent = [],
-      calls = [];
-    const service = new Notifications(
-      ctx,
-      {
-        notificationQueue: () =>
-          new MailQueue(
-            {
-              async send(mail, submit) {
-                submit();
-                sent.push(mail);
-                return { copyFailed: false };
-              },
-              close() {},
-            },
-            undefined,
-            "notifications",
-          ),
+test("Telegram exposes the selected cover and protects spoiler and restricted content", ffmpeg, async (t) => {
+  const botId = 858381;
+  const ctx = loadConfig(
+    configFile(t, {
+      version: 1,
+      telegram: { botId, polling: true, reads: [] },
+      notifications: {
+        platforms: ["telegram"],
+        includeText: false,
+        includeMedia: true,
       },
-      {
-        telegram: {
-          async readPreview(id) {
-            calls.push(id);
-            return png;
-          },
-        },
+    }),
+  );
+  const calls = [];
+  const { service, sent } = await subscribed(t, ctx, {
+    telegram: {
+      async readPreview(id) {
+        calls.push(id);
+        return png;
       },
-    );
-    t.after(() => service.close());
-    const small = { width: 320, height: 180, file_id: "only_cover" };
-    const emit = (id, media) => {
-      const update = {
-        update_id: id,
-        message: {
-          message_id: id,
-          date: 1770000000,
-          from: { id: 1, first_name: "secret-name" },
-          chat: { type: "supergroup", id: -20001, title: "secret-chat" },
-          caption: "secret-caption",
-          ...media,
-        },
-      };
-      service.dispatch(decodeUpdate(update, botId), update);
+    },
+  });
+  const small = { width: 320, height: 180, file_id: "only_cover" };
+  const emit = (id, media) => {
+    const update = {
+      update_id: id,
+      message: {
+        message_id: id,
+        date: 1770000000,
+        from: { id: 1, first_name: "secret-name" },
+        chat: { type: "supergroup", id: -20001, title: "secret-chat" },
+        caption: "secret-caption",
+        ...media,
+      },
     };
-    emit(201, { video: { file_id: "video_source", thumbnail: small } });
-    emit(202, { photo: [{ ...small, file_id: "protected" }], has_protected_content: true });
-    emit(203, { photo: [{ ...small, file_id: "spoiler" }], has_media_spoiler: true });
-    await service.drain(3000);
-    assert.deepEqual(calls, ["only_cover"]);
-    assert.equal(sent[0].rich.images.length, 1);
-    assert.match(sent[0].rich.html, /视频封面 · 消息 ID 201/);
-    assert.match(sent[0].text, /ID 202.*受保护.*ID 203/s);
-    assert.doesNotMatch(
-      JSON.stringify([service.status, sent]),
-      /only_cover|secret-|protected|spoiler|video_source/,
-    );
-  },
-);
+    service.dispatch(decodeUpdate(update, botId), update);
+  };
+  emit(201, { video: { file_id: "video_source", thumbnail: small } });
+  emit(202, { photo: [{ ...small, file_id: "protected" }], has_protected_content: true });
+  emit(203, { photo: [{ ...small, file_id: "spoiler" }], has_media_spoiler: true });
+  await service.drain(3000);
+  assert.deepEqual(calls, ["only_cover"]);
+  const entries = items(sent[0]);
+  assert.deepEqual(
+    entries.map((item) => [item.message_id, item.thumbnails?.[0]?.type]),
+    [
+      [201, "video"],
+      [202, undefined],
+      [203, undefined],
+    ],
+  );
+  assert.match(entries[1].reference, /受保护/);
+  assert.doesNotMatch(
+    JSON.stringify([service.status, sent]),
+    /only_cover|secret-|protected|spoiler|video_source/,
+  );
+});

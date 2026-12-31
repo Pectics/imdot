@@ -8,6 +8,7 @@ import type { TelegramConnection } from "../telegram/connection.js";
 import { thumbnail } from "./thumbnail.js";
 import { excerpt } from "./display.js";
 import type { DigestView } from "./digest.js";
+import { notificationData } from "./event.js";
 import { render } from "./render.js";
 
 export type PreviewSources = {
@@ -60,7 +61,7 @@ function mediaJobs(view: DigestView, config: Config, sources: PreviewSources) {
     for (const chat of group.chats) {
       for (const item of chat.items) {
         const refs = item.media;
-        // Keep signed URLs out of the view retained by the waiting mail queue.
+        // Keep signed URLs only in selected preview jobs.
         delete item.media;
         if (!config.notifications?.includeMedia || !refs) continue;
         for (const [index, ref] of refs.entries()) {
@@ -86,7 +87,7 @@ function mediaJobs(view: DigestView, config: Config, sources: PreviewSources) {
     }
   }
   // Give each message a first preview before filling an album. Mentions
-  // win ties. Completion order never changes attachment order in the mail.
+  // win ties. Keep each album in source order.
   return candidates
     .sort(
       (a, b) =>
@@ -115,10 +116,10 @@ export function prepareDigest(
   }
 
   for (const group of view.groups) {
-    if (group.platform !== "snowluma") continue;
+    if (group.platform !== "snowluma" || !config.notifications?.includeText) continue;
     for (const chat of group.chats) {
       const first = chat.items[0]!;
-      const group_id = first.qq?.group_id;
+      const group_id = "group_id" in chat.target ? chat.target.group_id : undefined;
       if (group_id && !chat.items.some((item) => item.chatName)) {
         lookup(names, { action: "get_group_info", group_id }, (value) => {
           const data = groupInfo.safeParse(value).data;
@@ -139,8 +140,8 @@ export function prepareDigest(
               };
           });
         }
-        const user_id = item.qq?.user_id;
-        if (!user_id || users.has(user_id) || (group_id ? item.author?.name : item.chatName)) continue;
+        const user_id = item.senderId;
+        if (!user_id || users.has(user_id) || (group_id ? item.senderName : item.chatName)) continue;
         users.add(user_id);
         lookup(
           names,
@@ -153,9 +154,9 @@ export function prepareDigest(
             const name = (group_id && excerpt(data.card, 32)) || excerpt(data.nickname, 32);
             if (!name) return;
             for (const peer of chat.items) {
-              if (peer.qq?.user_id !== user_id) continue;
-              if (peer.author) peer.author.name ??= name;
-              else if (!group_id) peer.chatName ??= name;
+              if (peer.senderId !== user_id) continue;
+              if (group_id) peer.senderName ??= name;
+              else peer.chatName ??= name;
             }
           },
         );
@@ -164,13 +165,15 @@ export function prepareDigest(
   }
 
   const jobs = [...forwards, ...media, ...names];
-  if (jobs.length)
-    return async (signal: AbortSignal) => {
-      await run(jobs, signal);
-      const content = render(view);
-      const rendered = content.rich?.images.length ?? 0;
-      stats.rendered += rendered;
-      stats.unavailable += media.length - rendered;
-      return content;
-    };
+  return async (signal: AbortSignal) => {
+    if (jobs.length) await run(jobs, signal);
+    signal.throwIfAborted();
+    const data = notificationData.parse(render(view));
+    let rendered = 0;
+    for (const group of data.groups)
+      for (const chat of group.chats) for (const item of chat.items) rendered += item.thumbnails?.length ?? 0;
+    stats.rendered += rendered;
+    stats.unavailable += media.length - rendered;
+    return data;
+  };
 }

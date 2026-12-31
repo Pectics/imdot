@@ -294,17 +294,7 @@ export function microsoftTransport(ctx: Context, config: MicrosoftConfig) {
             body: JSON.stringify({
               message: {
                 subject: message.subject,
-                body: message.rich
-                  ? { contentType: "HTML", content: message.rich.html }
-                  : { contentType: "Text", content: message.text },
-                attachments: message.rich?.images.map(({ cid, filename, content }) => ({
-                  "@odata.type": "#microsoft.graph.fileAttachment",
-                  name: filename,
-                  contentType: "image/jpeg",
-                  isInline: true,
-                  contentId: cid,
-                  contentBytes: content.toString("base64"),
-                })),
+                body: { contentType: "Text", content: message.text },
                 toRecipients: [{ emailAddress: { address: message.to } }],
               },
               saveToSentItems: true,

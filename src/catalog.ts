@@ -1,5 +1,6 @@
 import type { Config } from "./config.js";
 import { eventDefinitions } from "./events/protocol.js";
+import { notificationEvent } from "./notifications/event.js";
 import { notificationTools } from "./notifications/tools.js";
 import { toolCatalog } from "./snowluma/tools.js";
 import { telegramCatalog } from "./telegram/tools.js";
@@ -14,6 +15,7 @@ export function catalog(config: Config, oauth = false) {
   const events = [
     ...(config.snowluma?.events ? eventDefinitions : []),
     ...(config.telegram?.events ? telegramEventDefinitions : []),
+    ...(config.notifications ? [notificationEvent] : []),
   ];
   const securitySchemes = [{ type: "oauth2", scopes: ["imdot"] }];
   return {

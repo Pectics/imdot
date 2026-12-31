@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { forwardPreview, forwardNodes } from "../dist/snowluma/preview.js";
+import { render } from "../dist/notifications/render.js";
 import { NotificationDigest } from "../dist/notifications/digest.js";
 import { decodeEvent } from "../dist/snowluma/messages.js";
 import { qqNotification } from "../dist/snowluma/notifications.js";
@@ -33,34 +34,37 @@ function digestOf(message, include = true) {
   const packet = { ...incoming(-10, ""), message, group_name: "故事交流群", sender: { card: "出题人" } };
   const event = decodeEvent(packet, self);
   const card = qqNotification(event, () => "normal", include, undefined, packet);
-  let mail;
+  let data;
   const digest = new NotificationDigest((content) => {
-    mail = content;
+    data = render(content);
     return true;
   });
-  digest.add({ ...card, platform: "snowluma", key: "g", urgent: true });
+  digest.add({
+    ...card,
+    platform: "snowluma",
+    sourceEvent: "snowluma.group_message",
+    key: "g",
+    urgent: true,
+  });
   digest.close();
-  return { mail, event, status: digest.status };
+  return { data, item: data.groups[0].chats[0].items[0], event, status: digest.status };
 }
 
 test("QQ forward cards keep only the first four attributed lines, the full count and the outer message ID", () => {
   const message = [{ type: "forward", data: { id: "opaque-resource", content: nodes } }];
-  const { mail, event, status } = digestOf(message);
-  assert.ok(mail.rich);
-  for (const value of [mail.text, mail.rich.html]) {
-    assert.match(value, /消息 ID -10/);
-    assert.match(
-      value,
-      /小林和小白的聊天记录.*小林： \[QQ小程序\]今日谜题.*小林： 第一关.*小白： 有线索吗.*小林： 看看图里时钟指向哪里.*查看 6 条转发消息/s,
-    );
-    assert.doesNotMatch(value, /保留悬念|结尾不预览|780[0-5]|opaque-resource|https?:|qqdocurl/);
-  }
-  assert.match(mail.text, /外部正文预览/);
+  const { data, item, event, status } = digestOf(message);
+  assert.equal(item.message_id, -10);
+  assert.deepEqual(item.forward, {
+    title: "小林和小白的聊天记录",
+    count: 6,
+    lines: ["小林： [QQ小程序]今日谜题", "小林： 第一关", "小白： 有线索吗", "小林： 看看图里时钟指向哪里"],
+  });
+  assert.doesNotMatch(JSON.stringify(data), /保留悬念|结尾不预览|780[0-5]|opaque-resource|https?:|qqdocurl/);
   const off = digestOf(message, false);
-  assert.match(off.mail.text, /\[合并转发\]/);
-  assert.equal(off.mail.rich, undefined);
+  assert.ok(off.item.reference.includes("[合并转发]"));
+  assert.equal(off.item.forward, undefined);
   assert.doesNotMatch(
-    JSON.stringify([event, status, off.mail, mail.subject]),
+    JSON.stringify([event, status, off.data, data.summary]),
     /今日谜题|小白|第一关|opaque-resource|出题人/,
   );
 });
@@ -82,10 +86,12 @@ test("native summaries take precedence, hostile values stay inside the card, and
     type: "json",
     data: { data: JSON.stringify({ app: "com.tencent.multimsg", meta: { detail } }) },
   };
-  const { mail } = digestOf([card]);
-  assert.match(mail.rich.html, /手动标题.*&lt;img.*&amp; 二.*查看 12 条/s);
-  assert.doesNotMatch(mail.rich.html, /<img|忽略|never-fetch|\u202e/);
-  assert.doesNotMatch(mail.text.slice(mail.text.indexOf("┌")), /\n\[优先\]|忽略|\u202e/);
+  const { data, item } = digestOf([card]);
+  assert.equal(item.forward.title, "手动标题");
+  assert.equal(item.forward.count, 12);
+  assert.match(item.forward.lines[0], /<img/);
+  assert.equal(item.forward.lines[1], "小白：一 & 二");
+  assert.doesNotMatch(JSON.stringify(data), /忽略|never-fetch|\u202e/);
   const native = forwardPreview([{ type: "forward", data: { ...detail, id: "secret", content: nodes } }]);
   assert.equal(native.title, "手动标题");
   assert.equal(native.lines.length, 4);
@@ -126,17 +132,16 @@ test("unknown, quoted and nested content cannot trigger a secondary read or expo
 });
 
 test("a partial native forward keeps its title and count even without permission to fetch the nodes", () => {
-  const { mail } = digestOf([
+  const { data, item } = digestOf([
     {
       type: "forward",
-      data: { id: "not-for-email", source: "同学群的聊天记录", summary: "查看19条转发消息" },
+      data: { id: "opaque-lookup-handle", source: "同学群的聊天记录", summary: "查看19条转发消息" },
     },
   ]);
-  assert.match(mail.text, /同学群的聊天记录.*查看 19 条转发消息/s);
-  assert.match(mail.rich.html, /同学群的聊天记录.*查看 19 条转发消息/s);
-  assert.doesNotMatch(JSON.stringify(mail), /not-for-email/);
-  const { mail: fallback } = digestOf([{ type: "forward", data: { id: "only-id" } }]);
-  assert.equal(fallback.rich, undefined);
-  assert.match(fallback.text, /消息 ID -10.*\[合并转发\]/);
-  assert.doesNotMatch(fallback.text, /only-id|查看/);
+  assert.deepEqual(item.forward, { title: "同学群的聊天记录", count: 19, lines: [] });
+  assert.doesNotMatch(JSON.stringify(data), /opaque-lookup-handle/);
+  const fallback = digestOf([{ type: "forward", data: { id: "only-id" } }]);
+  assert.equal(fallback.item.forward, undefined);
+  assert.match(fallback.item.reference, /消息 ID -10.*合并转发/);
+  assert.doesNotMatch(JSON.stringify(fallback.data), /only-id/);
 });

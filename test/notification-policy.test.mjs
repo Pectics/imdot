@@ -37,6 +37,8 @@ test("QQ prioritizes exact mentions, private chats and confirmed replies, withou
   const reply = qqNotification(raw, ordinary, true, sent);
   assert.equal(reply.urgent, true);
   assert.match(reply.reference, /回复本人.*-51.*图片/);
+  assert.equal(reply.replyTo, -51);
+  assert.ok(reply.contentTypes.includes("image"));
   assert.doesNotMatch(JSON.stringify(reply), /PRIVATE/);
   assert.equal(qqNotification(raw, only, true, sent), undefined);
 });
@@ -56,6 +58,8 @@ test("QQ notices use their own target and respect both levels of silence", () =>
   assert.equal(n.urgent, true);
   assert.deepEqual(n.target, { group_id: group });
   assert.match(n.reference, /戳一戳/);
+  assert.equal(n.notice.user_id, peer);
+  assert.equal(n.notice.target_id, self);
   assert.equal(qqNotification(poke, only, true), undefined);
   const other = decodeEvent({ ...packet, target_id: 9988 }, self);
   assert.equal(qqNotification(other, ordinary, true).urgent, false);
@@ -124,12 +128,13 @@ test("QQ group cards override nicknames, preserve IDs and stay outside native pa
     qqNotification(decodeEvent(raw, self), ordinary, include, undefined, raw);
   const card = build(packet);
   assert.equal(card.chatName, "摸鱼协会");
-  assert.deepEqual(card.author, { name: "该群已被封禁", id: "QQ " + peer });
+  assert.equal(card.senderName, "该群已被封禁");
+  assert.equal(card.senderId, peer);
   assert.match(card.title, new RegExp(String(group)));
   assert.match(card.reference, /消息 ID -75/);
   assert.equal(card.sequence, 22);
-  assert.equal(build({ ...packet, sender: { nickname: "小林", card: " \r\n  " } }).author.name, "小林");
-  assert.equal(build({ ...packet, sender: { ...packet.sender, user_id: peer + 1 } }).author.name, undefined);
+  assert.equal(build({ ...packet, sender: { nickname: "小林", card: " \r\n  " } }).senderName, "小林");
+  assert.equal(build({ ...packet, sender: { ...packet.sender, user_id: peer + 1 } }).senderName, undefined);
   const dm = build({ ...incoming(-77, "私聊", true), sender: packet.sender });
   assert.equal(dm.chatName, "小林");
   assert.match(dm.title, new RegExp(String(peer)));
@@ -153,9 +158,12 @@ test("Telegram uses native sender identities, suppressing protected and metadata
     return telegramNotification(decodeUpdate(raw, botId), ordinary, include, false, raw);
   }
   assert.equal(build({}).chatName, "群名");
-  assert.deepEqual(build({}).author, { name: "Alex Lee", id: "发送者 55" });
+  assert.equal(build({}).senderName, "Alex Lee");
+  assert.equal(build({}).senderId, 55);
   const post = build({ sender_chat: { id: -101, title: "频道名" } });
-  assert.deepEqual(post.author, { name: "频道名", id: "代发 -101" });
+  assert.equal(post.senderName, "频道名");
+  assert.equal(post.senderChatId, -101);
+  assert.equal(post.senderId, undefined);
   assert.doesNotMatch(JSON.stringify(post), /Alex|55/);
   for (const value of [build({}, false), build({ has_protected_content: true }), decodeUpdate(update, botId)])
     assert.doesNotMatch(JSON.stringify(value), /群名|Alex|Lee/);

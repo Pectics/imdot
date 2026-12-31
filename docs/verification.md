@@ -4,7 +4,7 @@
 
 ## 无账号复现
 
-以下命令从项目根目录执行。安装和审计需要包仓库网络，测试本身只用本机回环、合成 QQ 数据和临时测试证书。无需启动真实 SnowLuma、给邮箱授权或创建 ChatGPT 插件。
+以下命令从项目根目录执行。安装和审计需要包仓库网络，测试本身只用本机回环、合成平台数据和临时测试证书。无需启动真实 SnowLuma、给邮箱授权或创建 ChatGPT 插件。
 
 ```bash
 node -v
@@ -17,7 +17,7 @@ pnpm test
 pnpm audit
 ```
 
-安装 FFmpeg 后还会验证图片转码、视频首段与末尾索引、三种邮件通道的行内附件。缺少 `ffmpeg` 时，依赖实际转码的测试会跳过。
+安装 FFmpeg 后还会验证图片转码、视频首段与末尾索引、通知中心事件中的 JPEG 和预览隔离。缺少 `ffmpeg` 时，依赖实际转码的测试会跳过。
 
 只验证三条通知路径可单独运行 `pnpm run smoke`。也可先 `pnpm run build`，再执行 `node --test test/native.test.mjs` 等单项。运行期间自动创建的测试目录位于项目根或系统临时目录下，测试结束后清理。测试账号、地址、签名密钥和密码均为合成值。
 
@@ -30,7 +30,7 @@ pnpm audit
 | [QQ 扩展目录](../test/snowluma-catalog.test.mjs) | 核对 SDK 230 个动作名的集合和分类，逐项验证 MCP 输入、独立授权和未接入项。用[隔离的双前端测试](../test/snowluma-e2e.test.mjs)验证申请、防重、临时引用、流式分帧、断线与账号核验 |
 | [SnowLuma 工具](../test/native.test.mjs) | 配合[互动测试](../test/native-interactions.test.mjs)，通过 CLI 和正向 WS 核对原有 64 项工具的动作名和参数映射。覆盖乱序回执、运行时换号、断线重连、实时历史、写操作防重和错误边界 |
 | [Microsoft 邮件](../test/microsoft.test.mjs) | 使用真实 MSAL 与模拟授权服务，覆盖设备码、浏览器回调及 PKCE、缓存加密与刷新、Graph 发件与错误隔离 |
-| [自主通知](../test/notification-e2e.test.mjs) | 两代 MCP、OAuth 校验、跨平台聚合、静音与恢复、重启、三路同时命中及故障隔离。另有[确定性调度测试](../test/notification-digest.test.mjs) |
+| [自主通知](../test/notification-e2e.test.mjs) | 两代 MCP、OAuth 校验、跨平台聚合、静音与恢复、重启、三路同时命中及故障隔离。另有[确定性调度](../test/notification-digest.test.mjs)与[订阅并发、续期和重试](../test/notification-subscriptions.test.mjs)测试 |
 | [聊天预览](../test/notification-cards.test.mjs) | 合并转发前四行、外层 ID、转义、[媒体下载和发件](../test/notification-media.test.mjs)、[图片和视频解码](../test/notification-thumbnail.test.mjs) |
 | [通知集成](../test/integration.test.mjs) | 模拟 SMTP 直接 TLS 和 STARTTLS、HTTPS 签名挑战、订阅刷新与恢复、失败隔离、撤销、双路命中、压力、磁盘写入失败和数据留存边界 |
 | [进程与本地通道](../test/ipc.test.mjs) | 常驻进程异常退出后恢复、同名文件保护、私有目录和符号链接检查 |
@@ -152,6 +152,9 @@ node scripts/verify-readonly.mjs
 
 ### 通知与写入
 
-获得独立授权并准备专用测试目标后，可在 ChatGPT 插件页面扫描工具与事件。扫描只能确认目录可见。若目标 Dot 支持原生订阅，请在该对话中订阅测试会话，观察回调挑战和 [`status` 中的有效订阅数](webhooks.md#排查未收到事件)。单平台查看 `events.subscriptions`，双平台分别查看 `events.snowluma.subscriptions` 和 `events.telegram.subscriptions`。
+获得独立授权并准备专用测试目标后，可在 ChatGPT 插件页面扫描工具与事件。扫描只能确认目录可见。若目标 Dot 支持原生订阅，请观察回调挑战和 [`status` 中的有效订阅数](webhooks.md#排查未收到事件)。
+
+- [通知中心](notifications.md#检查结果)订阅 `imdot.notification`，查看 `notifications.delivery.subscriptions`。用专用测试账号验证聚合、静音、恢复和取消，留意所有选中平台的会话默认可达。
+- 测试细粒度事件时，请在订阅参数中限定测试会话。单平台查看 `events.subscriptions`，双平台分别查看 `events.snowluma.subscriptions` 和 `events.telegram.subscriptions`。
 
 用合成内容验证命中、未命中、取消，以及仅有邮件规则时的行为。分别核实邮件服务商接受、实际到达收件箱、webhook 2xx 和 Dot 处理结果。恢复只读权限并清理订阅。任何写操作结果不明时都不要自动重发。
