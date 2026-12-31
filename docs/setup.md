@@ -97,7 +97,7 @@
 
 ### 通知中心
 
-在核对配置页选择「开启或关闭 Dot 自主通知」，勾选可接收入站消息的平台。保存并重启后，Dot 订阅一次 `imdot.notification` 即可接收默认可达的会话摘要，并能通过工具管理免打扰。回调地址需要符合所有选中平台的 `callbackHosts` 限制。只开通知中心时也可在配置文件中设置 `snowluma.callbackHosts` 或 `telegram.callbackHosts`。详见[配置、升级和订阅](notifications.md#开启和关闭)。
+在核对配置页选择「开启或关闭 Dot 自主通知」，勾选可接收入站消息的平台。保存并重启后，Dot 订阅一次 `imdot.notification` 即可接收来自各会话的单条通知，并能通过工具管理免打扰。回调地址需要符合所有选中平台的 `callbackHosts` 限制。只开通知中心时也可在配置文件中设置 `snowluma.callbackHosts` 或 `telegram.callbackHosts`。详见[配置、升级和订阅](notifications.md#开启和关闭)。
 
 ## 4　Mandatory Email
 

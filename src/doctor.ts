@@ -36,7 +36,7 @@ export async function doctor(ctx: Context, offline: boolean, clientMode: ClientM
     console.log(
       decoderAvailable()
         ? "✓ 自主通知缩略图 · FFmpeg 可用"
-        : "  提示 · 未找到可用的 FFmpeg，通知摘要将保留图片、视频类型标记。",
+        : "  提示 · 未找到可用的 FFmpeg，通知将保留图片、视频类型标记。",
     );
   if (offline) {
     console.log("✓ 离线检查完成，未读取凭据或连接服务。");

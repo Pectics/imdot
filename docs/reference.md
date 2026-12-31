@@ -8,7 +8,7 @@
 
 | 入口 | 名称 | 参数与边界 |
 | --- | --- | --- |
-| 通知中心 | `imdot.notification` | `arguments` 传 `{}`，接收[按平台和会话分组的入站摘要](notifications.md#摘要长什么样) |
+| 通知中心 | `imdot.notification` | `arguments` 传 `{}`，接收[单条入站通知](notifications.md#单条通知示例) |
 | 会话工具 | `imdot_get_notification_settings`、`imdot_set_notification_settings` | [会话免打扰、时长及强制规则覆盖程度](notifications.md#dot-能怎么设置) |
 | QQ 工具 | `snowluma_` 加动作名，点号改为下划线 | [基础工具](native.md) · [扩展工具和申请处理](snowluma-actions.md) |
 | QQ 消息 | `snowluma.group_message`、`snowluma.private_message` | [消息筛选](#qq-消息筛选) |

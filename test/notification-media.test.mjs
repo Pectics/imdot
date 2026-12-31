@@ -130,48 +130,56 @@ test("downloads bind verified public DNS, reject redirects, compression and both
   assert.equal(records.at(-1).options.headers.Range, "bytes=0-1048575");
 });
 
-test("four ordered image and video previews stay bound to visible message IDs", ffmpeg, async (t) => {
-  const { emit, sent, service, calls } = await setup(t, {
-    read: async (query) => {
-      if (query.file_id === "first.png") await delay(80);
-      return { base64: png.toString("base64") };
-    },
-  });
-  emit(packet(-1, [file("folded")]));
-  emit(packet(-2, [file("first"), video({ thumb: "second.png" })]));
-  emit(packet(-3, [file("third")]));
-  emit(packet(-4, [file("fourth"), file("capped")]));
-  assert.equal(calls.length, 0);
-  await service.drain(4000);
-  assert.equal(sent.length, 1);
-  assert.deepEqual(
-    calls.map((x) => x.file_id),
-    ["first.png", "third.png", "fourth.png", "second.png"],
-  );
-  assert.deepEqual(service.status.thumbnails, { rendered: 4, unavailable: 0 });
-  const entries = items(sent[0]);
-  assert.deepEqual(
-    entries.map(({ message_id, thumbnails }) => [message_id, thumbnails.map((t) => t.type)]),
-    [
-      [-2, ["image", "video"]],
-      [-3, ["image"]],
-      [-4, ["image"]],
-    ],
-  );
-  assert.doesNotMatch(
-    JSON.stringify([sent, service.status]),
-    /first\.png|second\.png|folded\.png|ID -1|https?:/,
-  );
-  for (const { thumbnails } of entries) {
-    for (const { mime_type, base64 } of thumbnails) {
-      assert.equal(mime_type, "image/jpeg");
-      assert.equal(Buffer.from(base64, "base64").readUInt16BE(0), 0xffd8);
+test(
+  "each message keeps its own ordered images and video covers within the preview limit",
+  ffmpeg,
+  async (t) => {
+    const { emit, sent, service, calls } = await setup(t, {
+      read: async (query) => {
+        if (query.file_id === "first.png") await delay(80);
+        return { base64: png.toString("base64") };
+      },
+    });
+    emit(
+      packet(-1, [
+        file("first"),
+        video({ thumb: "second.png" }),
+        file("third"),
+        file("fourth"),
+        file("extra"),
+      ]),
+    );
+    emit(packet(-2, [file("another")]));
+    await service.drain(6000);
+    assert.equal(sent.length, 2);
+    assert.deepEqual(calls.map((x) => x.file_id).sort(), [
+      "another.png",
+      "first.png",
+      "fourth.png",
+      "second.png",
+      "third.png",
+    ]);
+    assert.deepEqual(service.status.thumbnails, { rendered: 5, unavailable: 0 });
+    const entries = sent.flatMap(items).sort((a, b) => b.message_id - a.message_id);
+    assert.deepEqual(
+      entries.map(({ message_id, thumbnails }) => [message_id, thumbnails.map((t) => t.type)]),
+      [
+        [-1, ["image", "video", "image", "image"]],
+        [-2, ["image"]],
+      ],
+    );
+    assert.doesNotMatch(JSON.stringify([sent, service.status]), /\.png|https?:/);
+    for (const { thumbnails } of entries) {
+      for (const { mime_type, base64 } of thumbnails) {
+        assert.equal(mime_type, "image/jpeg");
+        assert.equal(Buffer.from(base64, "base64").readUInt16BE(0), 0xffd8);
+      }
     }
-  }
-});
+  },
+);
 
-test("media opt-out, missing read grants, cleared cards and muted conversations cause no network reads", async (t) => {
-  for (const opts of [{ includeMedia: false }, { reads: [] }, { muted: true }, { cleared: true }]) {
+test("media opt-out, missing read grants and muted conversations cause no network reads", async (t) => {
+  for (const opts of [{ includeMedia: false }, { reads: [] }, { muted: true }]) {
     const { emit, sent, calls, service } = await setup(t, opts);
     const mute = () =>
       service.call({
@@ -180,10 +188,9 @@ test("media opt-out, missing read grants, cleared cards and muted conversations 
       });
     if (opts.muted) mute();
     emit(packet(-20, [file("secret")]));
-    if (opts.cleared) mute();
     await service.drain(200);
     assert.equal(calls.length, 0);
-    assert.equal(sent.length, opts.muted || opts.cleared ? 0 : 1);
+    assert.equal(sent.length, opts.muted ? 0 : 1);
     if (sent.length) {
       assert.match(items(sent[0])[0].reference, /\[图片\]/);
       assert.equal(items(sent[0])[0].thumbnails, undefined);
@@ -294,7 +301,8 @@ test("Telegram exposes the selected cover and protects spoiler and restricted co
   emit(203, { photo: [{ ...small, file_id: "spoiler" }], has_media_spoiler: true });
   await service.drain(3000);
   assert.deepEqual(calls, ["only_cover"]);
-  const entries = items(sent[0]);
+  assert.equal(sent.length, 3);
+  const entries = sent.flatMap(items).sort((a, b) => a.message_id - b.message_id);
   assert.deepEqual(
     entries.map((item) => [item.message_id, item.thumbnails?.[0]?.type]),
     [

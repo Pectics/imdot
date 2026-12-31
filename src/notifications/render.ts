@@ -1,80 +1,101 @@
 import { webhookBodyLimit } from "../events/webhook.js";
-import type { DigestView } from "./digest.js";
+import type { TelegramMedia } from "../telegram/notifications.js";
+import type { QQMedia } from "../snowluma/media.js";
+import type { ForwardPreview } from "../snowluma/preview.js";
 import type { NotificationData, NotificationItem } from "./event.js";
+import type { Address } from "./tools.js";
+import { excerpt, line } from "./display.js";
 
-type Item = DigestView["groups"][number]["chats"][number]["items"][number];
+export type Card = {
+  platform: "snowluma" | "telegram";
+  target: Address["target"];
+  sourceEvent: string;
+  senderId?: number;
+  senderChatId?: number;
+  replyTo?: number;
+  updateId?: number;
+  title: string;
+  chatName?: string;
+  senderName?: string;
+  contentTypes?: string[];
+  directTopicId?: number;
+  notice?: NotificationItem["notice"];
+  timestamp: string;
+  timeZone: string;
+  localTime: string;
+  messageId?: number;
+  media?: (QQMedia | TelegramMedia)[];
+  forward?: ForwardPreview;
+  urgent: boolean;
+  mentioned?: boolean;
+  reference: string;
+  preview?: string;
+};
 
-// Project public fields explicitly. Preview lookup IDs, signed URLs, raw
-// packets and the daemon's grouping keys belong only to the live batch.
-export function render(view: DigestView): NotificationData {
-  const items: [Item, NotificationItem][] = [];
+export type PreviewImage = { type: "image" | "video"; content: Buffer };
+
+// Keep the subscribed wire shape. Every envelope describes exactly one arrival.
+// Project public fields explicitly so lookup IDs and signed URLs stay local.
+export function render(card: Card, images: PreviewImage[] = []): NotificationData {
+  const urgent = Number(card.urgent);
+  const item: NotificationItem = {
+    source_event: card.sourceEvent,
+    timestamp: card.timestamp,
+    local_time: card.localTime,
+    message_id: card.messageId,
+    update_id: card.updateId,
+    sender_id: card.senderId,
+    sender_chat_id: card.senderChatId,
+    sender_name: excerpt(card.senderName, 32),
+    content_types: card.contentTypes,
+    direct_messages_topic_id: card.directTopicId,
+    notice: card.notice,
+    reply_to_message_id: card.replyTo,
+    urgent: card.urgent,
+    mentioned: !!card.mentioned,
+    reference: line(card.reference, 512),
+    preview: excerpt(card.preview, 50),
+  };
+  const chat = {
+    target: card.target,
+    title: line(card.title, 256),
+    name: excerpt(card.chatName, 40),
+    total: 1,
+    urgent,
+    items: [item],
+  };
   const data: NotificationData = {
-    summary: view.summary,
-    total: view.total,
-    urgent: view.urgent,
-    folded: view.folded,
-    time_zone: view.timeZone,
-    groups: view.groups.map(({ platform, total, chats }) => ({
-      platform,
-      total,
-      chats: chats.map((chat) => ({
-        target: chat.target,
-        title: chat.title,
-        name: chat.items.findLast((item) => item.chatName)?.chatName,
-        total: chat.total,
-        urgent: chat.urgent,
-        items: chat.items.map((item) => {
-          const entry: NotificationItem = {
-            source_event: item.sourceEvent,
-            timestamp: item.timestamp,
-            local_time: [item.date, item.time, item.zone].join(" "),
-            message_id: item.messageId,
-            update_id: item.updateId,
-            sender_id: item.senderId,
-            sender_chat_id: item.senderChatId,
-            sender_name: item.senderName,
-            content_types: item.contentTypes,
-            direct_messages_topic_id: item.directTopicId,
-            notice: item.notice,
-            reply_to_message_id: item.replyTo,
-            urgent: item.urgent,
-            mentioned: !!item.mentioned,
-            reference: item.reference,
-            preview: item.preview,
-          };
-          items.push([item, entry]);
-          return entry;
-        }),
-      })),
-    })),
+    summary: card.urgent ? "1 条通知 · 1 条优先" : "1 条通知",
+    total: 1,
+    urgent,
+    folded: 0,
+    time_zone: card.timeZone,
+    groups: [{ platform: card.platform, total: 1, chats: [chat] }],
   };
 
-  // Reserve space for the MCP envelope. Preserve actionable IDs and text
-  // before optional cards and JPEGs, counting actual UTF-8 and Base64 bytes.
+  // Reserve room for the MCP envelope. Keep the message and its ID even if
+  // optional forward previews or JPEGs would exceed the request limit.
   let remaining = webhookBodyLimit - 1024 - Buffer.byteLength(JSON.stringify(data));
-  for (const [{ forward }, entry] of items) {
-    if (!forward || !(forward.title || forward.count || forward.lines.length)) continue;
+  const forward = card.forward;
+  if (forward && (forward.title || forward.count || forward.lines.length)) {
     const { title, count, lines } = forward;
-    const card = { title, count, lines };
-    const size = Buffer.byteLength(JSON.stringify({ forward: card }));
+    const size = Buffer.byteLength(JSON.stringify({ forward: { title, count, lines } }));
     if (size <= remaining) {
-      entry.forward = card;
+      item.forward = { title, count, lines };
       remaining -= size;
     }
   }
-  for (const [{ thumbnails }, entry] of items) {
-    for (const image of thumbnails) {
-      if (!image) continue;
-      const thumbnail = {
-        type: image.type,
-        mime_type: "image/jpeg" as const,
-        base64: image.content.toString("base64"),
-      };
-      const size = Buffer.byteLength(JSON.stringify({ thumbnails: [thumbnail] }));
-      if (size <= remaining) {
-        (entry.thumbnails ??= []).push(thumbnail);
-        remaining -= size;
-      }
+  for (const image of images) {
+    if (!image) continue;
+    const thumbnail = {
+      type: image.type,
+      mime_type: "image/jpeg" as const,
+      base64: image.content.toString("base64"),
+    };
+    const size = Buffer.byteLength(JSON.stringify({ thumbnails: [thumbnail] }));
+    if (size <= remaining) {
+      (item.thumbnails ??= []).push(thumbnail);
+      remaining -= size;
     }
   }
   return data;

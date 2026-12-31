@@ -167,12 +167,11 @@ export class NotificationPreferences {
     }
   }
 
-  call(params: unknown, changed?: (address: Address) => void): Record<string, unknown> {
+  call(params: unknown): Record<string, unknown> {
     const request = parseSettings(this.platforms, params);
     const now = Date.now();
     if (request.change) {
       this.save(request.change, now);
-      changed?.(request.change);
       return this.describe(request.change, now);
     }
     if (request.address) return this.describe(request.address, now);

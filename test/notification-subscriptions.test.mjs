@@ -24,7 +24,7 @@ const context = (t, config = base) => loadConfig(configFile(t, config));
 const otherUrl = defaultUrl + "/second";
 const first = "a".repeat(43);
 const second = "b".repeat(43);
-const batchIds = (payload) => items(payload).map((item) => item.message_id);
+const messageIds = (payload) => items(payload).map((item) => item.message_id);
 const ok = { status: 204, body: "" };
 const echo = (body) => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(body).challenge }) });
 function emit(service, id, urgent = false) {
@@ -33,7 +33,7 @@ function emit(service, id, urgent = false) {
   service.dispatch(decodeEvent(packet, self), packet);
 }
 
-test("concurrent renewals share one subscription and retain the pending digest", async (t) => {
+test("concurrent renewals share one subscription and preserve individual requests", async (t) => {
   const { service, challenges, sent } = center(t, context(t));
   const { events } = service;
   const results = await Promise.all(Array.from({ length: 8 }, () => events.change(subscribe(), false)));
@@ -41,18 +41,20 @@ test("concurrent renewals share one subscription and retain the pending digest",
   assert.equal(challenges.length, 1);
   assert.equal(events.status.subscriptions, 1);
   emit(service, 1);
-  assert.equal(service.status.digest.pending, 1);
+  assert.equal(service.status.enqueued, 1);
   const renewal = await events.change(subscribe(defaultUrl, key(8)), false);
   assert.equal(renewal.id, results[0].id);
   emit(service, 2, true);
   await service.drain(1000);
-  assert.equal(sent.length, 1);
-  assert.deepEqual(batchIds(sent[0].body.data), [1, 2]);
-  assert.equal(sent[0].id, sent[0].body.eventId);
-  assert.equal(service.status.digest.batches, 1);
+  assert.deepEqual(
+    sent.map((e) => messageIds(e.body.data)),
+    [[1], [2]],
+  );
+  for (const event of sent) assert.equal(event.id, event.body.eventId);
+  assert.equal(service.status.delivery.accepted, 2);
 });
 
-test("joining and rejoining mid-batch only exposes messages admitted to each generation", async (t) => {
+test("each live endpoint receives only the arrivals during its subscription", async (t) => {
   const { service, sent } = center(t, context(t));
   const { events } = service;
   emit(service, 1);
@@ -60,65 +62,82 @@ test("joining and rejoining mid-batch only exposes messages admitted to each gen
   emit(service, 2);
   await events.change(subscribe(otherUrl), false);
   emit(service, 3);
-  assert.equal(service.status.digest.pending, 3);
+  await settle();
   await events.change(cancel(), true);
-  assert.equal(service.status.digest.pending, 1);
-  assert.equal(service.status.digest.dropped, 2);
+  emit(service, 4);
   await events.change(subscribe(), false);
-  emit(service, 4, true);
+  emit(service, 5, true);
   await service.drain(1000);
-  assert.equal(sent.length, 2);
-  assert.deepEqual(batchIds(sent.find((e) => e.url === otherUrl).body.data), [3, 4]);
-  assert.deepEqual(batchIds(sent.find((e) => e.url === defaultUrl).body.data), [4]);
-  assert.notEqual(sent[0].id, sent[1].id);
+  const ids = (url) => sent.filter((e) => e.url === url).flatMap((e) => messageIds(e.body.data));
+  assert.deepEqual(ids(defaultUrl), [2, 3, 5]);
+  assert.deepEqual(ids(otherUrl), [3, 4, 5]);
+  assert.equal(new Set(sent.map((e) => e.id)).size, 6);
+  assert.equal(service.status.received, 4);
+  assert.equal(service.status.enqueued, 6);
 });
 
-test("preference changes prune all live buffers while keeping other conversations", async (t) => {
+test("shared conversation preferences apply at ingress while admitted requests retain their content", async (t) => {
   const { service, sent } = center(t, context(t));
   await Promise.all([defaultUrl, otherUrl].map((url) => service.events.change(subscribe(url), false)));
   emit(service, 1);
-  const packet = incoming(2, "other group");
-  packet.group_id = group + 1;
-  packet.message.shift();
-  service.dispatch(decodeEvent(packet, self), packet);
-  assert.equal(service.status.digest.pending, 4);
   service.call({
     name: setSettings,
     arguments: { platform: "snowluma", target: { group_id: group }, mode: "muted" },
   });
-  assert.equal(service.status.digest.forgotten, 2);
-  emit(service, 3, true);
+  emit(service, 2, true);
+  const packet = incoming(3, "other group");
+  packet.group_id = group + 1;
+  service.dispatch(decodeEvent(packet, self), packet);
   assert.equal(service.status.muted, 1);
+  assert.equal(service.status.received, 3);
+  assert.equal(service.status.enqueued, 4);
   await service.drain(1000);
-  assert.deepEqual(
-    sent.map(({ body }) => batchIds(body.data)),
-    [[2], [2]],
-  );
+  for (const url of [defaultUrl, otherUrl])
+    assert.deepEqual(
+      sent.filter((e) => e.url === url).flatMap((e) => messageIds(e.body.data)),
+      [1, 3],
+    );
 });
 
-test("grant replacement and expiration separate buffered work from later authorizations", async (t) => {
+test("grant changes and expiry isolate in-flight notification work", async (t) => {
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
   const active = new Set([first, second]);
-  const { service, sent, challenges } = center(t, context(t), { grantActive: (grant) => active.has(grant) });
+  const ctx = context(t, { ...base, snowluma: { ...base.snowluma, reads: ["get_group_info"] } });
+  const gate = Promise.withResolvers();
+  const signals = [];
+  const { service, sent, challenges } = center(t, ctx, {
+    grantActive: (g) => active.has(g),
+    sources: {
+      qq: {
+        readPreview: async (_, signal) => {
+          signals.push(signal);
+          return gate.promise;
+        },
+      },
+    },
+  });
   const { events } = service;
   const sub = await events.change(subscribe(), false, first);
   emit(service, 1);
   const replacement = await events.change({ ...subscribe(), ttlMs: 1000 }, false, second);
   assert.equal(sub.id, replacement.id);
-  assert.equal(service.status.digest.pending, 0);
+  assert.equal(signals[0].aborted, true);
   assert.equal(challenges.length, 2);
   emit(service, 2);
   now += 1001;
   emit(service, 3, true);
   assert.equal(events.status.subscriptions, 0);
   await events.change(subscribe(), false, second);
+  assert.equal(signals[1].aborted, true);
   emit(service, 4);
   active.delete(second);
+  gate.resolve();
   await service.drain(1000);
   assert.equal(sent.length, 0);
-  assert.equal(service.status.digest.dropped, 2);
-  assert.equal(service.status.digest.rejected, 1);
+  assert.equal(service.status.received, 3);
+  assert.equal(events.status.aborted, 2);
+  assert.equal(events.status.skipped, 3);
   assert.equal(events.status.suspended, 1);
 });
 
@@ -141,7 +160,7 @@ test("cancellation wins over verification, queued renewals and a late challenge 
   await stopped;
   emit(service, 1, true);
   assert.equal(events.status.subscriptions, 0);
-  assert.equal(service.status.digest.received, 0);
+  assert.equal(service.status.received, 0);
 });
 
 test("unsubscribe aborts in-flight enrichment and a fresh subscription starts cleanly", async (t) => {
@@ -171,7 +190,7 @@ test("unsubscribe aborts in-flight enrichment and a fresh subscription starts cl
   service.dispatch(decodeEvent(packet, self), packet);
   await service.drain(1000);
   assert.equal(sent.length, 1);
-  assert.deepEqual(batchIds(sent[0].body.data), [2]);
+  assert.deepEqual(messageIds(sent[0].body.data), [2]);
   assert.doesNotMatch(sent[0].raw, /late lookup|incoming-1/);
 });
 
@@ -343,24 +362,24 @@ test("platform rules and notification subscriptions have disjoint matchers and s
     received.map((e) => e.name),
     ["telegram.message"],
   );
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].body.name, name);
+  assert.equal(sent.length, 2);
+  assert.ok(sent.every((e) => e.body.name === name));
   assert.deepEqual(
-    batchIds(sent[0].body.data).sort((a, b) => a - b),
+    sent.flatMap((e) => messageIds(e.body.data)).sort((a, b) => a - b),
     [2, 289],
   );
   assert.equal(readdirSync(ctx.dir).filter((file) => file.startsWith("subscriptions-")).length, 3);
 });
 
-test("distinct QQ arrivals keep their original message ID and share one digest", async (t) => {
-  const { service, payloads } = center(t, context(t));
+test("distinct QQ arrivals with the same message ID receive distinct event IDs", async (t) => {
+  const { service, payloads, sent } = center(t, context(t));
   await service.events.change(subscribe(), false);
   emit(service, 23);
   emit(service, 23);
   await service.drain(1000);
-  assert.equal(payloads.length, 1);
-  assert.equal(payloads[0].total, 2);
-  assert.deepEqual(batchIds(payloads[0]), [23, 23]);
+  assert.equal(payloads.length, 2);
+  assert.deepEqual(payloads.map(messageIds), [[23], [23]]);
+  assert.notEqual(sent[0].id, sent[1].id);
 });
 
 test("one online platform can subscribe while inactive or mismatched sources stay isolated", async (t) => {

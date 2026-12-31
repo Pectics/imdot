@@ -160,7 +160,6 @@ export function qqNotification(
     ...base,
     senderName: groupId === undefined ? undefined : name,
     contentTypes: d.segment_types,
-    sequence: d.message_seq,
     senderId: d.user_id,
     replyTo: d.reply_to,
     media:

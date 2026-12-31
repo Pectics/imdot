@@ -297,7 +297,7 @@ async function firstSetup(q: Questions, draft: Draft) {
 }
 
 const notificationScope =
-  "  Dot 订阅 imdot.notification 接收会话摘要。免打扰仅影响通知中心，强制邮件和平台事件独立投递。";
+  "  Dot 订阅 imdot.notification 接收单条通知。免打扰仅影响通知中心，强制邮件和平台事件独立投递。";
 
 function mailPrivacy(email: EmailConfig) {
   const preview = email.includeText ? "已开启 · 邮件含聊天内容片段" : "关闭 · 邮件仍含来源、时间等信息";
@@ -397,7 +397,7 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
         console.log("  正文预览包含昵称、会话名称和合并转发卡片的前 4 行。");
       console.log(
         "  自主通知缩略图  " +
-          (config.notifications.includeMedia ? "已开启 · 每批最多 4 张" : "关闭") +
+          (config.notifications.includeMedia ? "已开启 · 每条最多 4 张" : "关闭") +
           " · 显示时区 " +
           (config.notifications.timeZone ?? defaultTimeZone),
       );
@@ -447,17 +447,17 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
         ...(config.notifications
           ? [
               {
-                value: "digestPreview" as const,
+                value: "notificationPreview" as const,
                 name: "设置自主通知正文预览",
                 description: "控制昵称、会话名称、聊天片段和转发卡片。强制邮件保持原有设置。",
               },
               {
-                value: "digestMedia" as const,
+                value: "notificationMedia" as const,
                 name: "设置自主通知图片和视频缩略图",
                 description: "在通知中心事件中附带小图，需安装 FFmpeg。",
               },
               {
-                value: "digestTimeZone" as const,
+                value: "notificationTimeZone" as const,
                 name: "设置自主通知显示时区",
               },
             ]
@@ -537,14 +537,14 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
       case "notifications":
         await setupNotifications(q, draft);
         break;
-      case "digestMedia": {
+      case "notificationMedia": {
         const settings = config.notifications!;
         console.log("  从启用的平台读取图片和视频预览，转成小图附在 imdot.notification 中。");
         console.log("  缩略图可能含有文字。回调接收方可保存副本。");
         settings.includeMedia = await q.yes("附带图片缩略图和视频封面？", settings.includeMedia ?? false);
         break;
       }
-      case "digestTimeZone": {
+      case "notificationTimeZone": {
         const settings = config.notifications!;
         settings.timeZone = await q.ask(
           "自主通知显示时区",
@@ -554,7 +554,7 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
         );
         break;
       }
-      case "digestPreview": {
+      case "notificationPreview": {
         const settings = config.notifications!;
         const value = await q.choose(
           "自主通知正文预览",

@@ -113,7 +113,7 @@ test("首次接入仅开启 QQ 通知中心并独立选择预览", async (t) => 
   assert.match(log, /正文预览.*关闭/);
   assert.doesNotMatch(log + readFileSync(file, "utf8"), /fixture-only|local-only-token/);
 
-  const edited = await save("digestPreview", "on");
+  const edited = await save("notificationPreview", "on");
   assert.deepEqual(edited.notifications, { platforms: ["snowluma"], includeText: true });
   assert.equal(edited.mandatory, undefined);
   assert.match(output.join("\n"), /正文预览.*已开启/);
@@ -257,7 +257,7 @@ test("换号仅取消对应自主通知，同一机器人的凭据更新保留�
 test("通知预览和强制邮件预览由各自的设置控制", async (t) => {
   const original = { ...mandatory, email: { ...email, includeText: false } };
   const { save, output } = session(t, { mandatory: original, notifications: { platforms: both } });
-  const enabled = await save("digestPreview", "on");
+  const enabled = await save("notificationPreview", "on");
   assert.deepEqual(enabled.mandatory, original);
   assert.deepEqual(enabled.notifications, { platforms: both, includeText: true });
   assert.match(output.join("\n"), /自主通知正文预览.*已开启.*50 字/);
@@ -268,7 +268,7 @@ test("通知预览和强制邮件预览由各自的设置控制", async (t) => {
     platforms: ["snowluma"],
     includeText: true,
   });
-  const disabled = await save("digestPreview", "off");
+  const disabled = await save("notificationPreview", "off");
   assert.equal(disabled.notifications.includeText, false);
 });
 
@@ -304,9 +304,9 @@ test("QQ 申请授权可按分类打开，默认读取和原有通知设置完�
 
 test("缩略图单独开启，时区与预览设置在修改邮箱和重建强制规则时保留", async (t) => {
   const { save, output } = session(t, { mandatory, notifications: { platforms: both, includeText: false } });
-  const initial = await save("digestMedia", null);
+  const initial = await save("notificationMedia", null);
   assert.equal(initial.notifications.includeMedia, false);
-  const enabled = await save("digestMedia", true, "digestTimeZone", "Asia/Tokyo");
+  const enabled = await save("notificationMedia", true, "notificationTimeZone", "Asia/Tokyo");
   assert.equal(enabled.notifications.includeMedia, true);
   assert.equal(enabled.notifications.timeZone, "Asia/Tokyo");
   assert.match(output.join("\n"), /缩略图可能含有文字.*保存副本/);
@@ -326,7 +326,7 @@ test("缩略图单独开启，时区与预览设置在修改邮箱和重建强�
     "",
     "important",
     false,
-    "digestMedia",
+    "notificationMedia",
     false,
   );
   assert.deepEqual(disabled.mandatory, mandatory);

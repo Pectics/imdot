@@ -12,11 +12,9 @@ import type { Post } from "../events/webhook.js";
 import { OwnGroupMessages, qqNotification } from "../snowluma/notifications.js";
 import { mentionsBot, telegramNotification } from "../telegram/notifications.js";
 import { decoderAvailable } from "./thumbnail.js";
-import { defaultTimeZone } from "./display.js";
-import { digestCapacity, digestCounters, NotificationDigest } from "./digest.js";
-import { prepareDigest, type PreviewSources } from "./prepare.js";
+import { defaultTimeZone, notificationTime } from "./display.js";
+import { prepareNotification, type PreviewSources } from "./prepare.js";
 import { NotificationPreferences } from "./preferences.js";
-import type { Address } from "./tools.js";
 
 type DeliveryOptions = {
   online: (platform: NotificationPlatform) => boolean;
@@ -45,12 +43,14 @@ function scopeFor({ config }: Context) {
   return { notificationOwner, callbackHosts };
 }
 
-// Each live subscription generation owns its cross-platform digest and quota.
-// Conversation preferences are shared by the configured accounts.
+// Conversation preferences are shared by the configured accounts and checked
+// once at ingress. Every eligible subscription gets a separate webhook job.
 export class Notifications {
   private readonly settings: NotificationPreferences;
-  private readonly digests = new Map<symbol, NotificationDigest>();
-  private readonly counts = digestCounters();
+  private readonly timeZone: string;
+  private readonly localTime: ReturnType<typeof notificationTime>;
+  private received = 0;
+  private enqueued = 0;
   readonly events: McpEvents;
   private readonly sent = new OwnGroupMessages();
   private readonly includeText: boolean;
@@ -63,19 +63,15 @@ export class Notifications {
     private readonly options: DeliveryOptions,
   ) {
     const scope = scopeFor(ctx);
+    this.timeZone = ctx.config.notifications?.timeZone ?? defaultTimeZone;
+    this.localTime = notificationTime(this.timeZone);
     this.settings = new NotificationPreferences(ctx);
     this.includeText = ctx.config.notifications?.includeText === true;
     this.mediaReady = ctx.config.notifications?.includeMedia === true && decoderAvailable();
     try {
       this.events = new McpEvents(
         ctx.dir,
-        {
-          ...scope,
-          retire: (generation) => {
-            this.digests.get(generation)?.close();
-            this.digests.delete(generation);
-          },
-        },
+        scope,
         () => ctx.config.notifications!.platforms.some((platform) => options.online(platform)),
         options.post,
         options.grantActive,
@@ -91,45 +87,21 @@ export class Notifications {
   }
 
   get status() {
-    const digest = {
-      ...this.counts,
-      pending: 0,
-      pendingUrgent: 0,
-      conversations: 0,
-      capacity: digestCapacity,
-    };
-    for (const buffer of this.digests.values()) {
-      const { pending, pendingUrgent, conversations } = buffer.status;
-      digest.pending += pending;
-      digest.pendingUrgent += pendingUrgent;
-      digest.conversations += conversations;
-    }
     return {
       includeText: this.includeText,
       includeMedia: this.ctx.config.notifications?.includeMedia === true,
       mediaReady: this.mediaReady,
-      timeZone: this.ctx.config.notifications?.timeZone ?? defaultTimeZone,
+      timeZone: this.timeZone,
       thumbnails: { ...this.thumbnails },
       muted: this.muted,
-      digest,
+      received: this.received,
+      enqueued: this.enqueued,
       delivery: this.events.status,
     };
   }
 
   call(params: unknown) {
-    return this.settings.call(params, (changed) => {
-      // Telegram topics can override their parent. Recheck each buffered
-      // address against the effective settings before the next batch.
-      for (const digest of this.digests.values()) {
-        for (const key of digest.pendingKeys) {
-          const [platform, target] = JSON.parse(key);
-          if (platform !== changed.platform) continue;
-          const candidate: Address = { platform, target };
-          const mode = this.settings.mode(candidate);
-          if (mode !== "normal") digest.forget(platform, key, mode === "mentions_only");
-        }
-      }
-    });
+    return this.settings.call(params);
   }
 
   dispatch(event: IncomingEvent, update?: unknown, username?: string) {
@@ -140,6 +112,7 @@ export class Notifications {
       return;
     const targets = [...this.events.notificationTargets()];
     if (!targets.length) return;
+    this.received++;
     const card =
       "telegram" in event
         ? telegramNotification(
@@ -162,37 +135,29 @@ export class Notifications {
       this.muted++;
       return;
     }
-    const key = JSON.stringify([platform, card.target]);
-    const content = { ...card, platform, key, sourceEvent: sourceName(event) } as const;
+    const content = {
+      ...card,
+      platform,
+      sourceEvent: sourceName(event),
+      timeZone: this.timeZone,
+      localTime: this.localTime(card.timestamp),
+    } as const;
+    const prepare = prepareNotification(
+      content,
+      this.ctx.config,
+      this.options.sources ?? {},
+      this.thumbnails,
+    );
     for (const target of targets) {
-      let digest = this.digests.get(target.generation);
-      if (!digest) {
-        digest = new NotificationDigest(
-          (view) =>
-            this.events.enqueueNotification(
-              target,
-              prepareDigest(view, this.ctx.config, this.options.sources ?? {}, this.thumbnails),
-            ),
-          undefined,
-          notifications.timeZone,
-          this.counts,
-        );
-        this.digests.set(target.generation, digest);
-      }
-      digest.add(content);
+      if (this.events.enqueueNotification(target, prepare)) this.enqueued++;
     }
   }
 
-  async drain(timeoutMs: number) {
-    const end = performance.now() + timeoutMs;
-    this.events.stopAccepting();
-    await Promise.all([...this.digests.values()].map((digest) => digest.drain(timeoutMs)));
-    await this.events.drain(Math.max(0, end - performance.now()));
+  drain(timeoutMs: number) {
+    return this.events.drain(timeoutMs);
   }
 
   close() {
-    for (const digest of this.digests.values()) digest.close();
-    this.digests.clear();
     this.events.close();
     this.settings.close();
   }

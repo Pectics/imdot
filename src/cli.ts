@@ -148,7 +148,7 @@ async function main() {
     case "status": {
       const report = await rpc(ctx, "status");
       const live = report.notifications;
-      if (ctx.config.notifications && live && typeof live === "object" && "digest" in live) {
+      if (ctx.config.notifications && live && typeof live === "object" && "delivery" in live) {
         const media = "includeMedia" in live && live.includeMedia === true;
         if (media && "mediaReady" in live && !live.mediaReady)
           console.error("自主通知缩略图不可用，请安装 FFmpeg 后重启常驻进程。");

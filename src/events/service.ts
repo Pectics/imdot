@@ -26,7 +26,6 @@ type Target = { id: string; generation: symbol };
 type NotificationScope = {
   notificationOwner: string;
   callbackHosts?: string[];
-  retire(generation: symbol): void;
 };
 type Prepare = (signal: AbortSignal) => Promise<NotificationData>;
 type Failure = "queue_full" | "internal" | "http" | ReturnType<typeof callbackReason>;
@@ -132,17 +131,12 @@ export class McpEvents {
     return this.grantExpiry(grant) > Date.now();
   }
 
-  private retire(generation: symbol) {
-    this.queue.cancel(generation);
-    if ("notificationOwner" in this.config) this.config.retire(generation);
-  }
-
   private mute(id: string) {
     const revision = this.revisions.get(id);
     if (!revision) return;
     this.revisions.delete(id);
     this.removals.add(id);
-    this.retire(revision.generation);
+    this.queue.cancel(revision.generation);
   }
 
   private prune() {
@@ -222,7 +216,7 @@ export class McpEvents {
       // 仅同一授权的连续续期可继承队列和旧签名。
       const generation = sameGrant && revision ? revision.generation : Symbol();
       this.revisions.set(id, { generation, blocked: false, subscribeSeq: change.seq });
-      if (revision && revision.generation !== generation) this.retire(revision.generation);
+      if (revision && revision.generation !== generation) this.queue.cancel(revision.generation);
       return { id, refreshBefore: new Date(expires).toISOString(), cursor: null, truncated };
     };
     const pending = prior ? prior.pending.then(mutate, mutate) : mutate();
@@ -262,7 +256,7 @@ export class McpEvents {
   }
 
   // Snapshot eligible recipients at ingress. A generation survives same-grant
-  // renewals, while cancellation and grant replacement retire all buffered work.
+  // renewals, while cancellation and grant replacement cancel outstanding deliveries.
   *notificationTargets(): Generator<Target> {
     if (this.stopping || typeof this.owner !== "string" || !this.authorized()) return;
     for (const row of this.store.values()) {
@@ -371,7 +365,7 @@ export class McpEvents {
     this.fail(reason, status);
   }
 
-  stopAccepting() {
+  private stopAccepting() {
     if (this.stopping) return;
     this.stopping = true;
     for (const { controller } of this.mutations.values()) controller.abort();

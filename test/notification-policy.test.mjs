@@ -132,7 +132,6 @@ test("QQ group cards override nicknames, preserve IDs and stay outside native pa
   assert.equal(card.senderId, peer);
   assert.match(card.title, new RegExp(String(group)));
   assert.match(card.reference, /消息 ID -75/);
-  assert.equal(card.sequence, 22);
   assert.equal(build({ ...packet, sender: { nickname: "小林", card: " \r\n  " } }).senderName, "小林");
   assert.equal(build({ ...packet, sender: { ...packet.sender, user_id: peer + 1 } }).senderName, undefined);
   const dm = build({ ...incoming(-77, "私聊", true), sender: packet.sender });

@@ -1,6 +1,6 @@
 # Telegram 消息与频道事件
 
-先启用 `telegram.polling`。所有者可以用 `mandatory.rules` 配置强制邮件，在 [`notifications.platforms`](notifications.md) 中加入 `telegram` 以提供通知中心摘要。订阅下表中的精细事件还需启用 `telegram.events`。三条路径可同时处理一条更新。
+先启用 `telegram.polling`。所有者可以用 `mandatory.rules` 配置强制邮件，在 [`notifications.platforms`](notifications.md) 中加入 `telegram` 以提供通知中心事件。订阅下表中的精细事件还需启用 `telegram.events`。三条路径可同时处理一条更新。
 
 事件只覆盖机器人实际收到的 [Bot API Update](https://core.telegram.org/bots/api#update)。群内能收到哪些消息受机器人权限和 [Privacy Mode](https://core.telegram.org/bots/features#privacy-mode) 影响。排查漏报时，先核对机器人的群或频道成员身份、群隐私模式和接入端的更新类型，再检查筛选条件。
 

@@ -36,7 +36,7 @@ async function fixture(
     bot = false,
     oauth = false,
     includeText = true,
-    digestPreview = includeText,
+    notificationPreview = includeText,
     includeMedia,
     reads = [],
   } = {},
@@ -63,7 +63,7 @@ async function fixture(
         }
       : {}),
     notifications: {
-      includeText: digestPreview,
+      includeText: notificationPreview,
       includeMedia,
       platforms: bot ? ["snowluma", "telegram"] : ["snowluma"],
     },
@@ -107,7 +107,7 @@ async function fixture(
   return { cert, ctx, file, config, port, mail, snow, status, start, listen };
 }
 
-test("one inbound message independently matches a digest, a filtered platform event and Mandatory mail", async (t) => {
+test("one inbound message independently matches a notification, a filtered platform event and Mandatory mail", async (t) => {
   const f = await fixture(t, { owner: true, events: true });
   const hook = await webhook(t, f.cert.tls);
   const service = await f.start();
@@ -182,7 +182,7 @@ test("one inbound message independently matches a digest, a filtered platform ev
   assert.equal(f.mail.mails.length, 2);
   assert.equal(center.events.length, 1);
   assert.equal(hook.events.length, 2);
-  assert.equal((await f.status()).notifications.digest.pending, 0);
+  assert.equal((await f.status()).notifications.delivery.pending, 0);
   assert.ok(
     (await client.callTool(command(setSettings, { ...address, mode: "normal", mandatory: false }))).isError,
   );
@@ -266,7 +266,7 @@ test("OAuth over HTTP scopes notification delivery and conversation preferences"
   f.snow.send(incoming(-413, "suspended"));
   await until(async () => (await f.status()).incoming === 3, "post-revocation message");
   assert.equal((await f.status()).notifications.delivery.suspended, 1);
-  assert.equal((await f.status()).notifications.digest.pending, 0);
+  assert.equal((await f.status()).notifications.delivery.pending, 0);
   assert.equal(hook.events.length, 1);
   assert.equal((await post(f.port, "tools/call", command(getSettings, {}), auth)).status, 401);
   assert.equal((await service.stop()).code, 0);
@@ -276,7 +276,60 @@ test("OAuth over HTTP scopes notification delivery and conversation preferences"
   );
 });
 
-test("QQ and Telegram share one digest, grouped by platform on graceful shutdown", async (t) => {
+test("a restored notification subscription sends 54 same-chat arrivals as 54 signed requests", async (t) => {
+  const f = await fixture(t);
+  const first = await f.start();
+  const { hook, id } = await f.listen();
+  assert.equal((await first.stop()).code, 0);
+  const active = await f.start();
+  assert.equal((await f.status()).notifications.delivery.subscriptions, 1);
+  const arrivals = Array.from({ length: 54 }, (_, i) => ({
+    id: -800 - i,
+    urgent: i % 5 === 2,
+    text: "arrival-" + i,
+  }));
+  for (const { id, urgent, text } of arrivals) f.snow.send((urgent ? incoming : ordinary)(id, text));
+  await until(
+    async () => (await f.status()).notifications.delivery.accepted === arrivals.length,
+    "all individual notifications",
+    15000,
+  );
+  assert.equal(hook.challenges.length, 1);
+  assert.equal(hook.events.length, 54);
+  assert.equal(new Set(hook.events.map((e) => e.body.eventId)).size, 54);
+  const received = new Map();
+  for (const event of hook.events) {
+    verifySigned(event, id, key(7));
+    const { data } = event.body;
+    assert.equal(event.body.name, name);
+    assert.equal(data.total, 1);
+    assert.equal(data.folded, 0);
+    assert.equal(data.groups.length, 1);
+    const [g] = data.groups;
+    assert.equal(g.total, 1);
+    assert.equal(g.chats.length, 1);
+    assert.equal(g.chats[0].total, 1);
+    assert.equal(g.chats[0].items.length, 1);
+    const [item] = items(data);
+    assert.equal(data.urgent, Number(item.urgent));
+    assert.equal(g.chats[0].urgent, data.urgent);
+    received.set(item.message_id, { id: item.message_id, urgent: item.urgent, text: item.preview });
+  }
+  assert.deepEqual(
+    arrivals.map(({ id }) => received.get(id)),
+    arrivals,
+  );
+  const { notifications: n } = await f.status();
+  assert.equal(n.received, 54);
+  assert.equal(n.enqueued, 54);
+  assert.equal(n.delivery.attempts, 54);
+  assert.equal(n.delivery.retries, 0);
+  assert.equal(n.delivery.dropped, 0);
+  assert.equal(n.delivery.pending, 0);
+  assert.equal((await active.stop()).code, 0);
+});
+
+test("one restored subscription delivers QQ and Telegram updates separately across a restart", async (t) => {
   const f = await fixture(t, { bot: true });
   const update = {
     update_id: 1,
@@ -296,22 +349,21 @@ test("QQ and Telegram share one digest, grouped by platform on graceful shutdown
   await until(async () => (await f.status()).incoming === 2, "two platforms");
   assert.equal((await service.stop()).code, 0);
   assert.equal(f.mail.mails.length, 0);
-  assert.equal(hook.events.length, 1);
-  const { data } = hook.events[0].body;
-  assert.equal(data.total, 2);
-  assert.deepEqual(data.groups.map((g) => g.platform).sort(), ["snowluma", "telegram"]);
-  assert.deepEqual(
-    items(data)
-      .map((i) => i.preview)
-      .sort(),
-    ["qq-item", "telegram-item"],
-  );
-  const telegram = data.groups.find((g) => g.platform === "telegram").chats[0];
+  assert.equal(hook.events.length, 2);
+  const groups = hook.events.map(({ body }) => {
+    assert.equal(body.data.total, 1);
+    assert.equal(body.data.folded, 0);
+    assert.equal(body.data.groups.length, 1);
+    return body.data.groups[0];
+  });
+  assert.deepEqual(groups.map((g) => g.platform).sort(), ["snowluma", "telegram"]);
+  assert.deepEqual(groups.map((g) => g.chats[0].items[0].preview).sort(), ["qq-item", "telegram-item"]);
+  const telegram = groups.find((g) => g.platform === "telegram").chats[0];
   assert.deepEqual(telegram.target, { chat_id: chatId });
   assert.equal(telegram.items[0].update_id, 1);
 });
 
-test("an unreadable preference store never sends a default-all digest or breaks owner mail", async (t) => {
+test("an unreadable preference store never sends a notification or breaks owner mail", async (t) => {
   const f = await fixture(t, { owner: true });
   mkdirSync(f.ctx.dir, { mode: 0o700 });
   writeFileSync(join(f.ctx.dir, "notifications.sqlite"), "broken", { mode: 0o600 });
@@ -327,7 +379,7 @@ test("an unreadable preference store never sends a default-all digest or breaks 
   assert.match(mailText(f.mail.mails[0]), /owner-only/);
 });
 
-test("MCP 2026-07-28 fetches live topic settings and clears pending QQ previews after mute", async (t) => {
+test("MCP 2026-07-28 receives independent notifications and applies mute at intake", async (t) => {
   const f = await fixture(t, { bot: true });
   const service = await f.start();
   const hook = await webhook(t, f.cert.tls);
@@ -378,21 +430,24 @@ test("MCP 2026-07-28 fetches live topic settings and clears pending QQ previews 
   assert.equal(value.name, name);
   assert.equal(items(value.data)[0].message_id, -663);
   assert.equal(items(value.data)[0].preview, "first DM");
-  f.snow.send(ordinary(-664, "buffered"));
-  await until(async () => (await f.status()).notifications.digest.pending === 1, "buffered while throttled");
+  f.snow.send(ordinary(-664, "second delivery"));
+  await until(async () => (await f.status()).notifications.delivery.accepted === 2, "ordinary after DM");
   await invoke(setSettings, { ...address, mode: "muted" });
+  f.snow.send(ordinary(-665, "muted"));
+  await until(async () => (await f.status()).notifications.muted === 1, "muted at intake");
   const state = await f.status();
-  assert.equal(state.notifications.digest.pending, 0);
-  assert.equal(state.notifications.digest.forgotten, 1);
+  assert.equal(state.notifications.delivery.pending, 0);
+  assert.equal(state.notifications.enqueued, 2);
+  assert.equal(items(hook.events[1].body.data)[0].message_id, -664);
   await subscription.cancel();
   assert.equal((await f.status()).notifications.delivery.subscriptions, 0);
   await client.close();
   assert.equal((await service.stop()).code, 0);
-  assert.equal(hook.events.length, 1);
+  assert.equal(hook.events.length, 2);
   assert.equal(f.mail.mails.length, 0);
 });
 
-test("Telegram parent mute rechecks pending topics; a direct mention in an override remains eligible", async (t) => {
+test("Telegram topic overrides admit direct mentions while the parent chat is muted", async (t) => {
   const config = {
     version: 1,
     telegram: { botId, polling: true },
@@ -416,13 +471,10 @@ test("Telegram parent mute rechecks pending topics; a direct mention in an overr
     };
     service.dispatch(decodeUpdate(update, botId), update, "dot_test_bot");
   };
+  service.call(command(setSettings, { ...topic, mode: "mentions_only" }));
+  service.call(command(setSettings, { ...chat, mode: "muted" }));
   emit(1, 51, false);
   emit(2, 52, false);
-  assert.equal(service.status.digest.pending, 2);
-  service.call(command(setSettings, { ...topic, mode: "mentions_only" }));
-  assert.equal(service.status.digest.pending, 1);
-  service.call(command(setSettings, { ...chat, mode: "muted" }));
-  assert.equal(service.status.digest.pending, 0);
   emit(3, 51, true);
   emit(4, 52, true);
   await service.drain(100);
@@ -430,31 +482,34 @@ test("Telegram parent mute rechecks pending topics; a direct mention in an overr
   assert.deepEqual(sent[0].groups[0].chats[0].target, topic.target);
   assert.equal(items(sent[0])[0].mentioned, true);
   assert.doesNotMatch(JSON.stringify(sent), /private-item|话题 51/);
-  assert.equal(service.status.muted, 1);
+  assert.equal(service.status.muted, 3);
 });
 
-for (const digestPreview of [true, false]) {
-  test("notification previews can differ from Mandatory mail · digest " + digestPreview, async (t) => {
-    const f = await fixture(t, { owner: true, includeText: !digestPreview, digestPreview });
-    const service = await f.start();
-    const { hook } = await f.listen();
-    const prefix = "测试".repeat(24) + "🌙好";
-    const end = "余下内容留在原消息";
-    f.snow.send(incoming(-636, prefix + end));
-    await until(async () => {
-      const s = await f.status();
-      return s.mandatory.accepted === 1 && s.notifications.delivery.accepted === 1;
-    }, "both preview decisions");
-    assert.equal((await f.status()).notifications.includeText, digestPreview);
-    assert.equal(f.mail.mails.length, 1);
-    const owner = mailText(f.mail.mails[0]);
-    const [item] = items(hook.events[0].body.data);
-    assert.equal(item.message_id, -636);
-    assert.equal(item.preview, digestPreview ? prefix + "…" : undefined);
-    assert.equal(hook.events[0].raw.includes(end), false);
-    assert.equal(owner.includes(prefix + end), !digestPreview);
-    assert.doesNotMatch(JSON.stringify([service.capture, await f.status()]), /测试测试|余下内容/);
-  });
+for (const notificationPreview of [true, false]) {
+  test(
+    "notification previews can differ from Mandatory mail · notification " + notificationPreview,
+    async (t) => {
+      const f = await fixture(t, { owner: true, includeText: !notificationPreview, notificationPreview });
+      const service = await f.start();
+      const { hook } = await f.listen();
+      const prefix = "测试".repeat(24) + "🌙好";
+      const end = "余下内容留在原消息";
+      f.snow.send(incoming(-636, prefix + end));
+      await until(async () => {
+        const s = await f.status();
+        return s.mandatory.accepted === 1 && s.notifications.delivery.accepted === 1;
+      }, "both preview decisions");
+      assert.equal((await f.status()).notifications.includeText, notificationPreview);
+      assert.equal(f.mail.mails.length, 1);
+      const owner = mailText(f.mail.mails[0]);
+      const [item] = items(hook.events[0].body.data);
+      assert.equal(item.message_id, -636);
+      assert.equal(item.preview, notificationPreview ? prefix + "…" : undefined);
+      assert.equal(hook.events[0].raw.includes(end), false);
+      assert.equal(owner.includes(prefix + end), !notificationPreview);
+      assert.doesNotMatch(JSON.stringify([service.capture, await f.status()]), /测试测试|余下内容/);
+    },
+  );
 }
 
 test("preview permission changes bind a new daemon and subscription scope", async (t) => {
@@ -567,7 +622,7 @@ test("live QQ lookups enrich a notification with public forward fields", async (
   });
   await until(
     async () => (await f.status()).notifications.delivery.accepted === 1 && f.mail.mails.length === 1,
-    "forward digest",
+    "forward notification",
   );
   const chat = hook.events[0].body.data.groups[0].chats[0];
   assert.equal(chat.name, "临时读到的群名");
@@ -653,7 +708,7 @@ test("the callback receives a bounded JPEG from isolated SnowLuma cache frames",
   });
   await until(
     async () => (await f.status()).notifications.delivery.accepted === 1 && f.mail.mails.length === 1,
-    "media digest",
+    "media notification",
   );
   const state = await f.status();
   assert.equal(state.notifications.includeMedia, true);
@@ -722,8 +777,8 @@ test("unsubscribed notifications leave inbound content and preview resources unt
   });
   await until(async () => (await f.status()).incoming === 1, "inbound event");
   const state = (await f.status()).notifications;
-  assert.equal(state.digest.received, 0);
-  assert.equal(state.digest.pending, 0);
+  assert.equal(state.received, 0);
+  assert.equal(state.delivery.pending, 0);
   assert.equal(state.delivery.attempts, 0);
   assert.ok(f.snow.calls.every(({ action }) => ["get_status", "get_login_info"].includes(action)));
   await f.listen(undefined, hook);

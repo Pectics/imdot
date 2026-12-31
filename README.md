@@ -22,7 +22,7 @@
 
 | &nbsp;路&nbsp;径&nbsp; | [这条 QQ 消息](examples/qq-event.json)的去向 |
 | --- | --- |
-| **摘要** | Dot 订阅一次 [`imdot.notification`](docs/notifications.md)，两边的消息按会话汇总。这条 @ 会优先提醒。 |
+| **通知** | Dot 订阅一次 [`imdot.notification`](docs/notifications.md)，两个平台的消息逐条投递。这条 @ 带有直接提及和优先标记。 |
 | **任务** | 只订阅含「紧急」的群消息时，任务会跳过这条。可按 [QQ](docs/reference.md#qq-消息筛选) 或 [Telegram](docs/telegram-events.md) 的原生字段筛选。 |
 | **邮件** | 如果你为读书会里的直接提及设了[强制邮件规则](docs/delivery.md)，即使 Dot 静音或取消订阅，imdot 也会尝试发信。 |
 
@@ -62,7 +62,7 @@ pnpm run setup
 - **[QQ · SnowLuma](docs/native.md)**　准备正向 WebSocket 地址、登录 QQ 号和令牌。可选消息与历史查询、[好友申请、群管理和媒体操作](docs/snowluma-actions.md)，还支持[撤回、戳一戳等 8 类通知](docs/notices.md)。
 - **[Telegram · Bot API](docs/telegram.md)**　使用 BotFather 签发的令牌。可查成员、回复话题、表态和编辑消息。**接收更新会独占长轮询**，请先确认机器人由 imdot 接管。
 
-想接收摘要，可在核对页选择「开启或关闭 Dot 自主通知」。所选平台的现有和新增会话默认可达。Dot 可用[会话工具](docs/notifications.md#dot-能怎么设置)设置限时免打扰，到期自动恢复。正文和图片预览默认关闭。
+想逐条接收消息，可在核对页选择「开启或关闭 Dot 自主通知」。所选平台的现有和新增会话默认可达。Dot 可用[会话工具](docs/notifications.md#dot-能怎么设置)设置限时免打扰，到期自动恢复。正文和图片预览默认关闭。
 
 ### 2. 启动并连接客户端
 
@@ -78,9 +78,9 @@ pnpm start
 
 ### 3. 收到第一条通知
 
-在支持 MCP Events 的客户端刷新工具和事件目录，订阅 `imdot.notification`，参数留空或传 `{}`。请用另一个获准的测试账号发来一条消息，核对 Dot 收到的[摘要](docs/notifications.md#摘要长什么样)里的平台、会话和消息 ID。
+在支持 MCP Events 的客户端刷新工具和事件目录，订阅 `imdot.notification`，参数留空或传 `{}`。请用另一个获准的测试账号发来一条消息，核对 Dot 收到的[通知](docs/notifications.md#单条通知示例)里的平台、会话和消息 ID。
 
-运行 `pnpm run status`，查看 `notifications.delivery` 下的 `subscriptions`（有效订阅）和 `accepted`（回调受理批次）。是否唤醒 Dot 请在客户端确认。[查看订阅诊断](docs/webhooks.md#订阅诊断)
+运行 `pnpm run status`，查看 `notifications.delivery` 下的 `subscriptions`（有效订阅）和 `accepted`（回调受理数）。是否唤醒 Dot 请在客户端确认。[查看订阅诊断](docs/webhooks.md#订阅诊断)
 
 ## 你的权限和数据
 
