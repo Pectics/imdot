@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setImmediate as settle } from "node:timers/promises";
 import { PublicError } from "../dist/errors.js";
+import { SubscriptionDiagnostics } from "../dist/events/diagnostics.js";
 import { McpEvents } from "../dist/events/service.js";
 import { signedHeaders } from "../dist/events/webhook.js";
 import { decodeUpdate } from "../dist/telegram/events.js";
@@ -82,6 +83,52 @@ function clock(t) {
   };
 }
 
+function tracked(service) {
+  const history = new SubscriptionDiagnostics();
+  const change = (params, cancel = false, grant) =>
+    history.track(cancel ? "events/unsubscribe" : "events/subscribe", undefined, (trace) =>
+      service.change(params, cancel, grant, trace),
+    );
+  return { history, change };
+}
+
+test("订阅诊断只保留固定分类与有限历史，区分挑战 HTTP 状态、响应格式及传输错误", async (t) => {
+  clock(t);
+  const f = fixture(t);
+  const { change, history } = tracked(f.open());
+  const detail = "PRIVATE_CALLBACK_DETAIL";
+  for (const [status, reason] of [
+    [403, "http_status"],
+    [200, "invalid_json"],
+  ]) {
+    f.verify = () => ({ status, body: detail });
+    await assert.rejects(change(subscribe()), { code: -32015, reason: "challenge_failed" });
+    const last = history.status.recent.at(-1);
+    assert.equal(last.challenge.status, status);
+    assert.equal(last.challenge.detail, reason);
+    assert.equal(last.effect, "unchanged");
+  }
+  f.verify = () => {
+    throw new PublicError(detail, -32015, detail);
+  };
+  await assert.rejects(change(subscribe()), { reason: "connection_failed" });
+  const failed = history.status.recent.at(-1);
+  assert.equal(failed.challenge.phase, "transport");
+  assert.equal(failed.reason, "connection_failed");
+  f.online = false;
+  for (let i = 0; i < 20; i++) await assert.rejects(change(subscribe()), /尚未就绪/);
+  const { recent, subscribe: counts } = history.status;
+  assert.equal(recent.length, 16);
+  assert.equal(recent.at(-1).reason, "platform_offline");
+  assert.equal(recent.at(-1).challenge.outcome, "not_started");
+  assert.deepEqual(counts, { pending: 0, succeeded: 0, failed: 23 });
+  assert.equal(f.logs.length, 1);
+  assert.doesNotMatch(
+    JSON.stringify([history.status, failed, f.logs]),
+    /PRIVATE_|private-path|whsec_|example.invalid/,
+  );
+});
+
 test("退避释放并发，重试沿用同一事件并按最新密钥双签，顺利排空后不再接收新事件", async (t) => {
   const tick = clock(t);
   const f = fixture(t);
@@ -128,17 +175,27 @@ test("验证中取消同时阻止已排队的刷新，共用挑战的其他订�
   const gate = Promise.withResolvers();
   f.verify = () => gate.promise;
   const service = f.open();
-  const stale = service.change(subscribe(), false);
-  const queued = service.change(subscribe(2), false);
-  const other = service.change({ ...subscribe(), arguments: {} }, false);
+  const { history, change } = tracked(service);
+  const stale = change(subscribe());
+  const queued = change(subscribe(2));
+  const other = change({ ...subscribe(), arguments: {} });
+  assert.equal(history.status.subscribe.pending, 3);
   const cancelled = Promise.all([assert.rejects(stale), assert.rejects(queued)]);
-  await service.change(cancel, true);
+  await change(cancel, true);
   await cancelled;
   assert.equal(f.challenges.length, 1);
   assert.equal(f.challenges[0].signal.aborted, false);
   assert.equal(service.status.subscriptions, 0);
   gate.resolve(echo(f.challenges[0]));
   await other;
+  const entry = (seq) => history.status.recent.find((entry) => entry.seq === seq);
+  assert.equal(entry(1).challenge.outcome, "cancelled");
+  assert.equal(entry(1).challenge.status, undefined);
+  assert.equal(entry(2).challenge.outcome, "not_started");
+  assert.equal(entry(2).reason, "cancelled");
+  assert.equal(entry(3).challenge.outcome, "shared");
+  assert.equal(entry(4).effect, "cancelled_pending");
+  assert.equal(history.status.subscribe.pending, 0);
   assert.equal(service.status.subscriptions, 1);
   assert.equal(f.rows()[0].rule.user_id, undefined);
   await service.change(subscribe(3), false);
@@ -303,8 +360,13 @@ test("换授权保持订阅 ID，但中止旧请求、排队项与重试，不�
   const tick = clock(t);
   const f = fixture(t);
   const service = f.open((grant) => [first, second].includes(grant));
-  const { id } = await service.change(subscribe(), false, first);
-  await service.change(subscribe(2), false, first);
+  const { history, change } = tracked(service);
+  const { id } = await change(subscribe(), false, first);
+  await change(subscribe(2), false, first);
+  const renewal = history.status.recent.at(-1);
+  assert.equal(renewal.challenge.outcome, "cached");
+  assert.equal(renewal.effect, "renewed");
+  assert.equal(renewal.previousSubscribe, 1);
   f.send = () => ({ status: 503 });
   service.dispatch(message());
   await settle();
@@ -313,7 +375,13 @@ test("换授权保持订阅 ID，但中止旧请求、排队项与重试，不�
   f.send = () => gate.promise;
   for (let i = 2; i <= 8; i++) service.dispatch(message(i));
   assert.equal(service.status.pending, 8);
-  const refresh = await service.change(subscribe(3), false, second);
+  const refresh = await change(subscribe(3), false, second);
+  const replacement = history.status.recent.at(-1);
+  assert.equal(replacement.challenge.outcome, "passed");
+  assert.equal(replacement.previousSubscribe, undefined);
+  assert.equal(replacement.effect, "created");
+  for (const value of [first, second, id, callback.url, key(1), key(2), key(3)])
+    assert.ok(!JSON.stringify([history.status, f.logs]).includes(value));
   assert.equal(refresh.id, id);
   assert.equal(f.challenges.length, 2);
   assert.equal(service.status.skipped, 8);
@@ -342,11 +410,16 @@ test("验证和投递均有十秒总时限，忽略迟到响应，尝试三次�
   const service = f.open();
   const gate = Promise.withResolvers();
   f.verify = () => gate.promise;
-  const challenge = assert.rejects(service.change(subscribe(), false), { code: -32015, reason: "timeout" });
+  const { history, change } = tracked(service);
+  const challenge = assert.rejects(change(subscribe()), { code: -32015, reason: "timeout" });
   await tick(9999);
   assert.equal(f.challenges[0].signal.aborted, false);
   await tick(1);
   await challenge;
+  const last = history.status.recent.at(-1);
+  assert.equal(last.challenge.outcome, "timeout");
+  assert.equal(last.reason, "timeout");
+  assert.equal(last.effect, "unchanged");
   assert.equal(f.challenges[0].signal.aborted, true);
   assert.equal(service.status.subscriptions, 0);
   f.verify = echo;

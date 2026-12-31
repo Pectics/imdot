@@ -7,6 +7,7 @@ import https from "node:https";
 const originalLookup = dns.lookup;
 dns.lookup = async (name, options) => {
   if (name === "callback.imdot.test") return [{ address: "93.184.216.34", family: 4 }];
+  if (name === "unresolved.imdot.test") throw new Error("PRIVATE_RESOLVER_FAILURE");
   if (name === "mixed.imdot.test")
     return [
       { address: "93.184.216.34", family: 4 },
@@ -19,7 +20,7 @@ dns.lookup = async (name, options) => {
 const originalRequest = https.request;
 https.request = (url, options, receive) => {
   if (
-    !["callback.imdot.test", "mixed.imdot.test"].includes(url.hostname) ||
+    !["callback.imdot.test", "mixed.imdot.test", "unresolved.imdot.test"].includes(url.hostname) ||
     options.agent !== false ||
     !options.rejectUnauthorized ||
     !options.lookup

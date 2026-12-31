@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { invalid } from "../errors.js";
+import { invalid, PublicError } from "../errors.js";
 import { parseTelegramRule, telegramEventDefinitions, type TelegramRule } from "../telegram/events.js";
 import {
   groupData,
@@ -11,6 +11,7 @@ import {
   type Rule,
 } from "../snowluma/filters.js";
 import { eventDefinition } from "./definition.js";
+import { SubscriptionError } from "./diagnostics.js";
 
 const groupName = "snowluma.group_message";
 const privateName = "snowluma.private_message";
@@ -93,9 +94,28 @@ export function subscriptionId(owner: number, url: string, rule: SubscriptionRul
 
 export function parseSubscription(params: unknown, cancel = false) {
   const parsed = (cancel ? unsubscribe : subscribe).safeParse(params);
-  if (!parsed.success) return invalid("请检查事件名、筛选条件、ttlMs 及 webhook 参数。");
+  if (!parsed.success) {
+    // Use only fixed categories. Zod paths, unknown keys and issue text can contain caller input.
+    const [field, part] = parsed.error.issues[0]?.path ?? [];
+    const category =
+      field === "name"
+        ? "invalid_name"
+        : field === "delivery"
+          ? part === "secret"
+            ? "invalid_secret"
+            : "invalid_delivery"
+          : "invalid_options";
+    throw new SubscriptionError(category, "请检查事件名、筛选条件、ttlMs 及 webhook 参数。", -32602);
+  }
   const data = parsed.data;
-  const rule = parseFilter(data.name, data.arguments);
+  let rule: SubscriptionRule;
+  try {
+    rule = parseFilter(data.name, data.arguments);
+  } catch (error) {
+    if (error instanceof PublicError && error.code === -32602)
+      throw new SubscriptionError("invalid_filter", error.message, error.code);
+    throw error;
+  }
   const { delivery } = data;
   const secret = "secret" in delivery && typeof delivery.secret === "string" ? delivery.secret : undefined;
   const ttlMs = "ttlMs" in data && typeof data.ttlMs === "number" ? data.ttlMs : 86_400_000;

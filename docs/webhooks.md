@@ -29,6 +29,28 @@ OAuth 订阅只额外保存授权记录 ID。daemon 在订阅验证前后、匹�
 
 每个平台账号有独立的内存队列。不同订阅轮流获得发送机会，总并发上限为 8，同一回调地址最多占 4 个。退避中的任务释放并发位。待发送和退避合计上限 1024，另有最多 8 个在途请求。满载时，如果新任务所属订阅的积压明显较少，会从积压最多的订阅中丢弃一个等待项，否则丢弃新任务。两种情况均计入 `dropped` 和 `failed`。并发和重试可能改变到达顺序。
 
+## 订阅诊断
+
+在服务所在机器运行 `pnpm run status`。合并启动时，`httpRequests["events/subscribe"]` 和 `httpRequests["events/unsubscribe"]` 各自记录最近一次完成的已鉴权 HTTP 请求。`lastStatus` 是 HTTP 状态码，`lastRpc.outcome` 从实际返回的 JSON-RPC 响应读取，取值为 `success`、`error` 或 `unknown`（没有可识别的响应）。HTTP 200 仍可能有 `lastRpc.code` 和 `lastRpc.reason`。
+
+`subscriptionChanges` 汇总常驻进程收到的变更，适用于合并启动、独立前端和 stdio。`subscribe` 和 `unsubscribe` 分别统计进行中的 `pending`、成功的 `succeeded` 和失败的 `failed`。`recent` 按完成顺序保留最近 16 条，`at` 为完成时间，`durationMs` 为处理耗时。合并启动时用 `httpSeq` 关联同一次 HTTP 请求。SDK 在分派前拒绝请求时，只有 HTTP 记录。
+
+| 观察结果 | 含义 |
+| --- | --- |
+| `outcome: "success"`，`effect` 为 `created` 或 `renewed` | 新订阅或续期已写盘。仅挑战通过还无法确认保存成功 |
+| 取消的 `effect` 为 `removed` | 已删除持久化记录。`previousSubscribe` 指向同一授权下最近一次成功订阅或续期的 `seq`。重启后恢复的记录可能没有这个序号 |
+| 取消的 `effect` 为 `not_found` 或 `cancelled_pending` | 前者没有匹配项，重复取消仍返回成功。后者中止了尚未写盘的变更 |
+| `outcome: "error"`，`effect` 为 `unchanged` 或 `removal_pending` | 前者没有提交本次变更。后者已停发，删除尚未写盘，需检查 `events.pendingRemovals` |
+| `code` 为 `-32602` | 看 `reason` 区分事件名、筛选条件、投递参数、签名密钥格式、其他选项及未启用的平台 |
+| `code` 为 `-32015` | 对照 `reason` 和 `challenge`，定位 URL 校验、地址策略、连接、超时或挑战应答问题 |
+| `reason` 为 `grant_inactive`、`platform_offline`、`store_unavailable`、`store_limit` 或 `store_write_failed` | 分别检查授权、平台连接、订阅文件可读性、账号及容量限制、目录权限及剩余空间 |
+
+`challenge.outcome` 为 `not_started` 时尚未进入回调验证，取消请求为 `not_required`。验证成功分为新挑战 `passed`、共享在途挑战 `shared` 和复用验证缓存 `cached`。其余结果为 `failed`、`timeout`、`cancelled` 或并发已满的 `busy`。
+
+失败时，`challenge.phase` 表示最后观察到的阶段。依次可能是域名解析及地址检查 `dns`、建立连接 `tcp`、TLS 握手 `tls`、发送请求并等待响应头 `request`、读取响应 `response`、核对挑战值 `challenge`。无法进一步定位的传输问题标为 `transport`。收到回调响应后可查看 `challenge.status`，以及 `detail` 中的 `http_status`、`body_too_large`、`invalid_json` 或 `mismatch`。这些字段描述服务端观察到的阶段，无法单独判定远端任务服务失败的原因。
+
+序号、计数和历史随常驻进程重启清零。每种操作按成功和失败分别限频，5 秒内最多向 stderr 写一条摘要。诊断仅供本机所有者查看，不随 MCP 响应返回。摘要不含订阅 ID、回调地址、授权标识、签名密钥、请求和响应正文、用户参数或原始异常。
+
 ## 排查未收到事件
 
 执行 `pnpm run status`。仅配置一个平台时查看 `events`，同时配置两个平台时分别查看 `events.snowluma` 和 `events.telegram`。先确认平台连接正常，再查看以下字段。计数自本次 daemon 启动起累计。

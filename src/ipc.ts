@@ -12,6 +12,8 @@ const method = z.enum(["status", "tools/call", "events/subscribe", "events/unsub
 const call = z.strictObject({
   method,
   params: z.unknown(),
+  // Only the combined HTTP front end assigns a local sequence. Keep it outside MCP params.
+  httpSeq: z.int().positive().optional(),
   grant: z
     .string()
     .regex(/^[\w-]{43}$/)
@@ -121,6 +123,7 @@ export async function rpc(
   method: RemoteCall["method"],
   params: unknown = {},
   grant?: string,
+  httpSeq?: number,
 ): Promise<Result> {
   try {
     assertPrivateDirectory(ctx.dir);
@@ -140,7 +143,7 @@ export async function rpc(
     // A deadline can fire after the response headers were received.
     req.on("error", () => {});
     const response = once(req, "response");
-    req.end(JSON.stringify({ method, params, grant }));
+    req.end(JSON.stringify({ method, params, grant, httpSeq }));
     const [res] = await response;
     const data = envelope.parse(await readJson(res, 8 * 1024 * 1024));
     if ("result" in data) return data.result;

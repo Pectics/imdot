@@ -4,6 +4,7 @@ import { PublicError, log, safeError } from "../errors.js";
 import type { TelegramConfig } from "../telegram/config.js";
 
 import { matchesEvent, type IncomingEvent } from "./routing.js";
+import { SubscriptionChange, SubscriptionError } from "./diagnostics.js";
 import { eventName, parseSubscription, subscriptionId } from "./protocol.js";
 import { WebhookQueue } from "./queue.js";
 import { grantId, SubscriptionStore } from "./store.js";
@@ -19,7 +20,7 @@ import {
 const maxRetries = 2;
 const rotationWindow = 300_000;
 type Mutation = { controller: AbortController; pending: Promise<unknown> };
-type Revision = { generation: symbol; blocked: boolean };
+type Revision = { generation: symbol; blocked: boolean; subscribeSeq?: number };
 type Failure = "queue_full" | "internal" | "http" | ReturnType<typeof callbackReason>;
 
 export class McpEvents {
@@ -148,36 +149,43 @@ export class McpEvents {
     }
   }
 
-  async change(params: unknown, cancel: boolean, grant?: string) {
-    if (this.stopping) throw new PublicError("MCP Events 正在停止。");
+  async change(params: unknown, cancel: boolean, grant?: string, change = new SubscriptionChange()) {
+    if (this.stopping) throw new SubscriptionError("stopping", "MCP Events 正在停止。");
     const { url, rule, secret, ttlMs, truncated } = parseSubscription(params, cancel);
     const isBot = "botId" in this.config;
-    if (isBot !== "telegram" in rule) throw new PublicError("此平台未启用该事件。", -32602);
+    if (isBot !== "telegram" in rule)
+      throw new SubscriptionError("not_enabled", "此平台未启用该事件。", -32602);
     const id = subscriptionId(this.owner, url, rule);
     if (grant !== undefined && (!grantId.safeParse(grant).success || !this.granted(grant)))
-      throw new PublicError("OAuth 授权无效，请重新授权。");
+      throw new SubscriptionError("grant_inactive", "OAuth 授权无效，请重新授权。");
     const prior = this.mutations.get(id);
     if (cancel) {
       // 取消不排在网络验证之后，也不能让之前排队的刷新在取消后重新写入。
+      const row = this.store.active(id);
+      if (row && row.grant === grant) change.previousSubscribe = this.revisions.get(id)?.subscribeSeq;
       prior?.controller.abort();
       this.mutations.delete(id);
       this.mute(id);
+      const removing = this.removals.has(id);
+      if (removing) change.effect = "removal_pending";
       this.prune();
+      change.effect = removing ? "removed" : prior ? "cancelled_pending" : "not_found";
       return {};
     }
 
     const controller = prior?.controller ?? new AbortController();
     const { signal } = controller;
     const mutate = async (): Promise<Record<string, unknown>> => {
-      if (signal.aborted) throw new PublicError("订阅变更已取消。");
-      if (!this.authorized() || !secret) throw new PublicError("平台账号尚未就绪，无法订阅。");
-      if (!this.granted(grant)) throw new PublicError("OAuth 授权无效，请重新授权。");
+      if (signal.aborted) throw new SubscriptionError("cancelled", "订阅变更已取消。");
+      if (!this.authorized() || !secret)
+        throw new SubscriptionError("platform_offline", "平台账号尚未就绪，无法订阅。");
+      if (!this.granted(grant)) throw new SubscriptionError("grant_inactive", "OAuth 授权无效，请重新授权。");
       callbackUrl(url, this.config.callbackHosts);
       const destination = { id, url, secret };
-      await this.verify.verify(this.owner, destination, signal, grant);
-      if (signal.aborted) throw new PublicError("订阅变更已取消。");
-      if (!this.authorized()) throw new PublicError("平台连接已断开，请重新订阅。");
-      if (!this.granted(grant)) throw new PublicError("OAuth 授权无效，请重新授权。");
+      await this.verify.verify(this.owner, destination, signal, grant, change.challenge);
+      if (signal.aborted) throw new SubscriptionError("cancelled", "订阅变更已取消。");
+      if (!this.authorized()) throw new SubscriptionError("platform_offline", "平台连接已断开，请重新订阅。");
+      if (!this.granted(grant)) throw new SubscriptionError("grant_inactive", "OAuth 授权无效，请重新授权。");
       this.prune();
       const now = Date.now();
       const old = this.store.active(id, now);
@@ -189,11 +197,14 @@ export class McpEvents {
           : old.previous
         : undefined;
       const expires = Math.min(now + ttlMs, this.grantExpiry(grant));
-      if (expires <= now) throw new PublicError("OAuth 授权已失效，请重新授权。");
+      if (expires <= now) throw new SubscriptionError("grant_inactive", "OAuth 授权已失效，请重新授权。");
       this.store.set({ ...destination, owner: this.owner, grant, rule, expires, previous });
+      // Claim persistence only after the store's atomic replacement has succeeded.
+      change.effect = sameGrant ? "renewed" : "created";
+      if (sameGrant) change.previousSubscribe = revision?.subscribeSeq;
       // 仅同一授权的连续续期可继承队列和旧签名。
       const generation = sameGrant && revision ? revision.generation : Symbol();
-      this.revisions.set(id, { generation, blocked: false });
+      this.revisions.set(id, { generation, blocked: false, subscribeSeq: change.seq });
       if (revision && revision.generation !== generation) this.queue.cancel(revision.generation);
       return { id, refreshBefore: new Date(expires).toISOString(), cursor: null, truncated };
     };

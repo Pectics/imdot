@@ -17,6 +17,7 @@ import { PublicError } from "../errors.js";
 import { telegramRuleSchema } from "../telegram/events.js";
 import { qqId, ruleSchema } from "../snowluma/filters.js";
 import { signingSecret, subscriptionId } from "./protocol.js";
+import { SubscriptionError } from "./diagnostics.js";
 
 export const grantId = z.string().regex(/^[\w-]{43}$/);
 const stored = z.strictObject({
@@ -103,7 +104,7 @@ export class SubscriptionStore {
       this.telegram !== "telegram" in row.rule ||
       (!this.records.has(row.id) && this.records.size >= MAX)
     ) {
-      throw new PublicError("订阅账号不符或订阅已满（最多 128 条）。");
+      throw new SubscriptionError("store_limit", "订阅账号不符或订阅已满（最多 128 条）。");
     }
     this.commit(new Map(this.records).set(row.id, row));
   }
@@ -146,7 +147,7 @@ export class SubscriptionStore {
       } catch {
         /* The temp file may not exist. */
       }
-      throw new PublicError("写入订阅失败，请检查磁盘空间和 .imdot 权限。");
+      throw new SubscriptionError("store_write_failed", "写入订阅失败，请检查磁盘空间和 .imdot 权限。");
     }
   }
 }

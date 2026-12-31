@@ -213,6 +213,23 @@ test("invalid subscription, callback verification failure, DNS restrictions and 
     assert.ok(!JSON.stringify(reply).includes(key(1)));
   }
   assert.equal(hook.challenges.length, 0);
+  const diagnostics = (await status(t, file)).subscriptionChanges;
+  assert.deepEqual(
+    diagnostics.recent.map((change) => change.reason),
+    [
+      "invalid_name",
+      "invalid_filter",
+      "invalid_filter",
+      "invalid_options",
+      "invalid_secret",
+      "invalid_url",
+      "blocked_address",
+      "blocked_address",
+    ],
+  );
+  assert.ok(diagnostics.recent.slice(0, -1).every((change) => change.challenge.outcome === "not_started"));
+  assert.equal(diagnostics.recent.at(-1).challenge.phase, "dns");
+  assert.ok(diagnostics.recent.every((change) => !("httpSeq" in change)));
   hook.badChallenge = true;
   const failed = await subscribe();
   assert.equal(failed.error.code, -32015);
@@ -228,6 +245,28 @@ test("invalid subscription, callback verification failure, DNS restrictions and 
   await until(() => mail.mails.length === 1, "email still independent");
   assert.equal((await status(t, file)).events.subscriptions, 0);
   assert.equal(hook.events.length, 0);
+});
+
+test("流量仅经本地测试套接字，订阅诊断区分 DNS、TCP 连接与 TLS 证书失败", async (t) => {
+  const { hook, file, params, subscribe } = await fixture(t, { noEmail: true });
+  const untrusted = await webhook(t, localTls(t).tls);
+  const closed = new URL(hook.url);
+  closed.port = String(await freePort());
+  for (const [url, phase] of [
+    [hook.url.replace("callback.", "unresolved."), "dns"],
+    [closed.href, "tcp"],
+    [untrusted.url, "tls"],
+  ]) {
+    const response = await subscribe({ ...params, delivery: { ...params.delivery, url } });
+    assert.equal(response.error.code, -32015);
+    assert.equal(response.error.data.reason, "connection_failed");
+    const failed = (await status(t, file)).subscriptionChanges.recent.at(-1);
+    assert.equal(failed.reason, "connection_failed");
+    assert.equal(failed.effect, "unchanged");
+    assert.deepEqual(failed.challenge, { outcome: "failed", phase });
+    assert.doesNotMatch(JSON.stringify(failed), /imdot\.test|secret-url|whsec_|PRIVATE_|CERT_|ECONN/);
+  }
+  assert.equal(untrusted.challenges.length, 0);
 });
 
 test("an unreadable subscription store does not stop Mandatory Email", async (t) => {
@@ -347,6 +386,13 @@ test("with storage unavailable, 410 keeps delivery active and unsubscribe silenc
     // Deterministically fail the store's atomic replacement, also when running as root.
     renameSync(store, original);
     mkdirSync(store);
+    assert.equal((await subscribe()).error.code, -32603);
+    const attempted = await status(t, file);
+    const refresh = attempted.subscriptionChanges.recent.at(-1);
+    assert.equal(refresh.reason, "store_write_failed");
+    assert.equal(refresh.challenge.outcome, "cached");
+    assert.equal(refresh.effect, "unchanged");
+    assert.equal(attempted.events.subscriptions, 1);
     if (after410) {
       hook.responses.push(410);
       snow.send(incoming(-301, "event"));
@@ -364,6 +410,10 @@ test("with storage unavailable, 410 keeps delivery active and unsubscribe silenc
     const result = await post(port, "events/unsubscribe", unsub);
     assert.match(result.body.error.message, /写入订阅失败/);
     const muted = await status(t, file);
+    const failure = muted.subscriptionChanges.recent.at(-1);
+    assert.equal(failure.reason, "store_write_failed");
+    assert.equal(failure.effect, "removal_pending");
+    assert.equal(failure.previousSubscribe, attempted.subscriptionChanges.recent.at(-2).seq);
     assert.equal(muted.events.subscriptions, 0);
     assert.equal(muted.events.pendingRemovals, 1);
     assert.match(muted.events.problem, /写入订阅失败/);
@@ -376,9 +426,10 @@ test("with storage unavailable, 410 keeps delivery active and unsubscribe silenc
     rmdirSync(store);
     renameSync(original, store);
     assert.deepEqual((await post(port, "events/unsubscribe", unsub)).body.result, {});
-    const recovered = (await status(t, file)).events;
-    assert.equal(recovered.pendingRemovals, 0);
-    assert.equal(recovered.problem, undefined);
+    const recovered = await status(t, file);
+    assert.equal(recovered.subscriptionChanges.recent.at(-1).effect, "removed");
+    assert.equal(recovered.events.pendingRemovals, 0);
+    assert.equal(recovered.events.problem, undefined);
     assert.deepEqual(JSON.parse(readFileSync(store, "utf8")), []);
   }
 });

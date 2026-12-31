@@ -8,9 +8,11 @@ import { clientId } from "../dist/oauth/server.js";
 import { Grants } from "../dist/oauth/store.js";
 import { openPrivateDb } from "../dist/private-db.js";
 import { decodeMessage } from "../dist/snowluma/messages.js";
-import { key } from "./notifications.mjs";
-import { daemonReady, incoming, self, snowFixture } from "./snowluma.mjs";
-import { child, configFile, freePort, headers, httpFrontend, post } from "./support.mjs";
+import { rpc } from "../dist/ipc.js";
+import { key, webhook } from "./notifications.mjs";
+import { daemonReady, env, incoming, self, snowFixture, status } from "./snowluma.mjs";
+import { child, configFile, freePort, headers, httpFrontend, post, until } from "./support.mjs";
+import { localTls } from "./tls.mjs";
 
 const publicOrigin = "https://dot.example.invalid";
 const verifier = "v".repeat(43);
@@ -29,6 +31,155 @@ function issue(grants, offline = true) {
   assert.ok(id);
   return { tokens, id };
 }
+
+test("OAuth HTTP 订阅诊断区分协议错误、挑战失败、实际写盘和后续取消，不泄露用户数据", async (t) => {
+  const snow = await snowFixture(t);
+  const cert = localTls(t);
+  const hook = await webhook(t, cert.tls);
+  const port = await freePort();
+  const mcp = { transport: "http", publicOrigin, port };
+  const file = configFile(t, { version: 1, mcp, snowluma: snow.config });
+  const ctx = loadConfig(file);
+  const { tokens, id } = issue(openGrants(t, file));
+  const service = child(t, "start", file, [], {
+    ...env,
+    NODE_OPTIONS: cert.client + " --import=" + new URL("./loopback-hook.mjs", import.meta.url).href,
+  });
+  await until(
+    () => service.capture.stderr.includes("daemon 已启动") || service.proc.exitCode !== null,
+    "start",
+  );
+  assert.equal(service.proc.exitCode, null, service.capture.stderr);
+  const state = () => rpc(ctx, "status");
+  await until(async () => (await state()).ready, "SnowLuma");
+
+  const subscribe = "events/subscribe";
+  const unsubscribe = "events/unsubscribe";
+  const cancel = {
+    name: "snowluma.private_message",
+    arguments: { contains: "SECRET_FILTER_TEXT", user_id: 918273645 },
+    delivery: { url: hook.url + "?key=SECRET_QUERY" },
+  };
+  const request = { ...cancel, delivery: { ...cancel.delivery, mode: "webhook", secret: key(1) } };
+  const call = (method, params, extra = {}) =>
+    post(port, method, params, {
+      headers: { ...headers, Authorization: "Bearer " + tokens.access_token, ...extra },
+      body: JSON.stringify({ jsonrpc: "2.0", method, params, id: "PRIVATE_RPC_ID" }),
+    });
+  assert.equal((await call(subscribe, request, { Authorization: "Bearer invalid" })).status, 401);
+  assert.equal((await state()).httpRequests[subscribe].received, 0);
+  const rejected = await call(subscribe, request, { "Content-Type": "text/plain" });
+  assert.equal(rejected.status, 415);
+  const early = await state();
+  assert.equal(early.httpRequests[subscribe].lastRpc.outcome, "error");
+  assert.equal(early.httpRequests[subscribe].lastRpc.code, rejected.body.error.code);
+  assert.deepEqual(early.subscriptionChanges.recent, []);
+
+  const invalid = await call(subscribe, {
+    ...request,
+    delivery: { ...request.delivery, secret: "SECRET_WRONG" },
+  });
+  assert.equal(invalid.status, 200);
+  assert.equal(invalid.body.error.code, -32602);
+  assert.equal(invalid.body.error.data, undefined);
+  const invalidCancel = await call(unsubscribe, request);
+  assert.equal(invalidCancel.status, 200);
+  assert.equal(invalidCancel.body.error.code, -32602);
+  const invalidState = await state();
+  assert.equal(invalidState.httpRequests[unsubscribe].lastRpc.reason, "invalid_params");
+  assert.equal(invalidState.subscriptionChanges.recent.at(-1).reason, "invalid_delivery");
+  const missing = await call(unsubscribe, cancel);
+  assert.deepEqual(missing.body.result, {});
+  hook.badChallenge = true;
+  const failed = await call(subscribe, request);
+  assert.equal(failed.status, 200);
+  assert.equal(failed.body.error.code, -32015);
+  const failures = await state();
+  const [bad, , absent, mismatch] = failures.subscriptionChanges.recent;
+  assert.equal(bad.reason, "invalid_secret");
+  assert.equal(bad.challenge.outcome, "not_started");
+  assert.equal(absent.effect, "not_found");
+  assert.equal(mismatch.effect, "unchanged");
+  assert.deepEqual(mismatch.challenge, {
+    outcome: "failed",
+    phase: "challenge",
+    status: 200,
+    detail: "mismatch",
+  });
+  assert.deepEqual(failures.httpRequests[subscribe].lastRpc, {
+    httpSeq: mismatch.httpSeq,
+    outcome: "error",
+    code: -32015,
+    reason: "challenge_failed",
+  });
+  assert.equal(failures.events.subscriptions, 0);
+
+  hook.badChallenge = false;
+  const modern = (method, params, name = params.name) =>
+    call(
+      method,
+      {
+        ...params,
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientInfo": { name: "SECRET_CLIENT", version: "1" },
+          "io.modelcontextprotocol/clientCapabilities": {},
+        },
+      },
+      { "Mcp-Method": method, "Mcp-Name": name, "MCP-Protocol-Version": "2026-07-28" },
+    );
+  assert.equal((await modern(subscribe, request, "SECRET_MISMATCH")).status, 400);
+  const rejectedHeader = await state();
+  assert.equal(rejectedHeader.httpRequests[subscribe].lastRpc.reason, "header_mismatch");
+  assert.deepEqual(rejectedHeader.subscriptionChanges, failures.subscriptionChanges);
+  const saved = await modern(subscribe, request);
+  assert.ok(saved.body.result.id);
+  assert.equal((await state()).events.subscriptions, 1);
+  assert.ok((await modern(unsubscribe, cancel)).body.result);
+  const report = await status(t, file);
+  const { recent } = report.subscriptionChanges;
+  const [created, removed] = recent.slice(-2);
+  assert.deepEqual(created.challenge, { outcome: "passed", status: 200 });
+  assert.equal(created.effect, "created");
+  assert.equal(removed.effect, "removed");
+  assert.equal(removed.previousSubscribe, created.seq);
+  assert.equal(removed.challenge.outcome, "not_required");
+  assert.equal(report.events.subscriptions, 0);
+  assert.deepEqual(report.subscriptionChanges.subscribe, { succeeded: 1, failed: 2, pending: 0 });
+  assert.deepEqual(report.subscriptionChanges.unsubscribe, { succeeded: 2, failed: 1, pending: 0 });
+  for (const entry of [created, removed]) {
+    assert.equal(entry.outcome, "success");
+    assert.ok(Date.parse(entry.at) && entry.durationMs >= 0);
+    assert.deepEqual(report.httpRequests[entry.method].lastRpc, {
+      httpSeq: entry.httpSeq,
+      outcome: "success",
+    });
+    assert.equal(report.httpRequests[entry.method].lastStatus, 200);
+  }
+  assert.equal(hook.events.length, 0);
+  assert.equal(hook.challenges.length, 2);
+  assert.match(service.capture.stderr, /MCP Events · .*"effect":"created"/);
+  const diagnostic = JSON.stringify([early, failures, rejectedHeader, report, service.capture]);
+  for (const secret of [
+    tokens.access_token,
+    tokens.refresh_token,
+    id,
+    saved.body.result.id,
+    key(1),
+    hook.url,
+    "secret-url-do-not-log",
+    "SECRET_",
+    "918273645",
+    "PRIVATE_RPC_ID",
+    ...hook.challenges.map((entry) => entry.body.challenge),
+  ]) {
+    assert.ok(!diagnostic.includes(secret));
+  }
+  assert.doesNotMatch(
+    JSON.stringify([saved, failed, missing]),
+    /httpSeq|previousSubscribe|subscriptionChanges/,
+  );
+});
 
 test("授权统计区分访问令牌与长期授权，按权限和有效期隔离续期计数", (t) => {
   const config = { version: 1, mcp: { transport: "http", publicOrigin } };

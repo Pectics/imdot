@@ -108,7 +108,9 @@ pnpm run doctor --remote --client-mode cimd
 
 ### 检查事件订阅
 
-按 [OpenAI 的 MCP Events 指南](https://developers.openai.com/plugins/build/mcp-events#test-in-chatgpt)刷新插件工具，在有权使用 imdot 的云端会话或 Dot 中测试。使用 `pnpm start` 合并启动时，`pnpm run status` 的 `httpRequests` 记录已鉴权请求的次数、最近时间和 HTTP 状态，不记录参数。对比刷新和订阅前后的 `events/list`、`events/subscribe`、`events/unsubscribe`。目录可能被缓存，HTTP 200 也可能包含协议错误。通过 `events.subscriptions` 确认有有效订阅，再验证匹配的消息能否唤醒对话。
+按 [OpenAI 的 MCP Events 指南](https://developers.openai.com/plugins/build/mcp-events#test-in-chatgpt)刷新插件工具，在有权使用 imdot 的云端会话或 Dot 中测试。使用 `pnpm start` 合并启动时，运行 `pnpm run status`，查看 `httpRequests` 下的 `events/list`、`events/subscribe`、`events/unsubscribe`。目录可能被缓存，HTTP 200 也可能包含协议错误。
+
+订阅和取消分别看 `lastRpc.outcome`，用 `lastRpc.httpSeq` 在 [`subscriptionChanges.recent`](webhooks.md#订阅诊断) 中找到同一次请求。若订阅记录为 `created`，随后取消记录为 `removed` 且 `previousSubscribe` 指向该订阅的 `seq`，说明订阅已保存又被取消。若订阅返回 `error`，先看 `code`、`reason` 和 `challenge`。通过 `events.subscriptions` 确认有有效订阅，再验证匹配的消息能否唤醒对话。
 
 如果当前客户端无法创建自定义事件订阅，可选择[自主邮件通知](notifications.md)。两个管理工具不要求客户端具备原生订阅能力。启用或关闭该功能、更改自主通知平台集合或更换收件 Dot 时，远程授权范围会变化，需要重新配对并刷新工具。已绑定旧授权的原生事件会暂停，需核实并按需重新订阅。
 

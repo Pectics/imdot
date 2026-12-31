@@ -15,6 +15,7 @@ import { Notifications } from "./notifications/service.js";
 import { getSettings, setSettings } from "./notifications/tools.js";
 import { MandatoryEmail } from "./email.js";
 import { McpEvents } from "./events/service.js";
+import { isChangeMethod, SubscriptionDiagnostics, SubscriptionError } from "./events/diagnostics.js";
 import type { Grants } from "./oauth/store.js";
 
 const named = z.object({ name: z.string() });
@@ -29,6 +30,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
   let drainQQ: boolean | undefined;
   let drainBot: boolean | undefined;
   const calls = new Calls();
+  const changes = new SubscriptionDiagnostics();
   const discovery = http ? new HttpDiscovery() : undefined;
   let incoming = 0;
   let stopHttp: (() => Promise<void>) | undefined;
@@ -71,7 +73,22 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
   }
 
   // Acquire the private socket before opening credentials, connecting or polling.
-  const server = await listenIpc(ctx, async ({ method, params, grant }) => {
+  const server = await listenIpc(ctx, async ({ method, params, grant, httpSeq }) => {
+    if (isChangeMethod(method)) {
+      return changes.track(method, httpSeq, async (change) => {
+        if (stopping) throw new SubscriptionError("stopping", "常驻进程正在停止，请稍后重试。");
+        if (grant && !granted(grant)) throw new SubscriptionError("grant_inactive", "OAuth 授权已失效。");
+        const parsed = named.safeParse(params);
+        if (!parsed.success) throw new SubscriptionError("invalid_name", "请指定工具或事件名。", -32602);
+        const tg = parsed.data.name.startsWith("telegram.");
+        change.platform = tg ? "telegram" : "snowluma";
+        const events = tg ? botEvents : qqEvents;
+        const problem = tg ? botEventsProblem : qqEventsProblem;
+        if (problem) throw new SubscriptionError("store_unavailable", problem.message, problem.code);
+        if (!events) throw new SubscriptionError("not_enabled", "此平台未启用 MCP Events。", -32602);
+        return events.change(params, method === "events/unsubscribe", grant, change);
+      });
+    }
     if (stopping) throw new PublicError("常驻进程正在停止，请稍后重试。");
     if (method === "status") {
       const snowStatus = qqEvents?.status ?? (qqEventsProblem ? { problem: qqEventsProblem.message } : null);
@@ -113,6 +130,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
         incoming,
         calls: calls.status,
         httpRequests: discovery?.requests,
+        subscriptionChanges: changes.status,
         mandatory: mailStatus,
         notifications: notices ?? offline(notificationProblem),
         // Retain the v1 single-adapter status shape.
@@ -128,24 +146,16 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
     const parsed = named.safeParse(params);
     if (!parsed.success) throw new PublicError("请指定工具或事件名。", -32602);
     const { name } = parsed.data;
-    if (method === "tools/call") {
-      if (name === getSettings || name === setSettings) {
-        if (notificationProblem) throw notificationProblem;
-        const service = notifications;
-        if (service) return calls.track(async () => service.call(params), !!grant);
-      }
-      if (name.startsWith("snowluma_") && qqTools) return calls.track(() => qqTools!.call(params), !!grant);
-      if (name.startsWith("telegram_") && botTools) return calls.track(() => botTools!.call(params), !!grant);
-      if (name.startsWith("snowluma_") && qqProblem) throw qqProblem;
-      if (name.startsWith("telegram_") && botProblem) throw botProblem;
-      throw new PublicError("未启用此工具。", -32602);
+    if (name === getSettings || name === setSettings) {
+      if (notificationProblem) throw notificationProblem;
+      const service = notifications;
+      if (service) return calls.track(async () => service.call(params), !!grant);
     }
-    const tg = name.startsWith("telegram.");
-    const events = tg ? botEvents : qqEvents;
-    const problem = tg ? botEventsProblem : qqEventsProblem;
-    if (problem) throw problem;
-    if (!events) throw new PublicError("此平台未启用 MCP Events。", -32602);
-    return events.change(params, method === "events/unsubscribe", grant);
+    if (name.startsWith("snowluma_") && qqTools) return calls.track(() => qqTools!.call(params), !!grant);
+    if (name.startsWith("telegram_") && botTools) return calls.track(() => botTools!.call(params), !!grant);
+    if (name.startsWith("snowluma_") && qqProblem) throw qqProblem;
+    if (name.startsWith("telegram_") && botProblem) throw botProblem;
+    throw new PublicError("未启用此工具。", -32602);
   });
 
   const guard = new WriteGuard(ctx);

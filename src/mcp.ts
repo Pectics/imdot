@@ -5,6 +5,7 @@ import { EVENTS_EXTENSION_ID } from "@modelcontextprotocol/core/ext/events";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import {
   createMcpHandler,
+  isJSONRPCResultResponse,
   isLegacyRequest,
   ProtocolError,
   Server,
@@ -14,6 +15,7 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import { secret, type Context } from "./config.js";
 import { log, PublicError, safeError } from "./errors.js";
+import { isChangeMethod, rpcFailure, type RpcOutcome } from "./events/diagnostics.js";
 import { MAX_REQUEST, readJson, rpc } from "./ipc.js";
 import { version } from "./version.js";
 import { catalog } from "./catalog.js";
@@ -29,24 +31,58 @@ const discoveryMethods = [
   "events/subscribe",
   "events/unsubscribe",
 ] as const;
+type HttpOutcome = RpcOutcome & { httpSeq: number };
+type DiscoveryCounter = { received: number; lastAt?: string; lastStatus?: number; lastRpc?: HttpOutcome };
+
 export class HttpDiscovery {
-  readonly requests = Object.fromEntries(
-    discoveryMethods.map((name) => [
-      name,
-      { received: 0, lastAt: undefined as string | undefined, lastStatus: undefined as number | undefined },
-    ]),
+  private sequence = 0;
+  readonly requests: Record<string, DiscoveryCounter> = Object.fromEntries(
+    discoveryMethods.map((name) => [name, { received: 0 }]),
   );
 
-  completed(method: unknown, status: number) {
+  nextChange() {
+    return ++this.sequence;
+  }
+
+  completed(method: unknown, status: number, lastRpc?: HttpOutcome) {
     if (typeof method !== "string" || !Object.hasOwn(this.requests, method)) return;
     const counter = this.requests[method]!;
     counter.received++;
     counter.lastAt = new Date().toISOString();
     counter.lastStatus = status;
+    if (isChangeMethod(method)) counter.lastRpc = lastRpc;
   }
 }
 
-function serverFor(ctx: Context, era: "modern" | "legacy", grant?: string) {
+// Legacy transport errors can have id: null, which the modern SDK response guard rejects.
+// Ignore the ID, message and any other caller-controlled fields.
+const rpcError = z.object({
+  jsonrpc: z.literal("2.0"),
+  error: z.object({ code: z.int(), data: z.unknown().optional() }),
+});
+
+// Inspect only the two JSON subscription responses. SDK rejections can bypass the daemon entirely.
+async function subscriptionResponse(response: Response): Promise<RpcOutcome> {
+  if (response.headers.get("content-type")?.startsWith("application/json")) {
+    try {
+      const body: unknown = await response.clone().json();
+      const parsed = rpcError.safeParse(body);
+      if (parsed.success) {
+        const { code, data } = parsed.data.error;
+        return rpcFailure(
+          code,
+          data && typeof data === "object" && "reason" in data ? data.reason : undefined,
+        );
+      }
+      if (isJSONRPCResultResponse(body)) return { outcome: "success" };
+    } catch {
+      // Diagnostics cannot replace or consume the client's actual response.
+    }
+  }
+  return { outcome: "unknown" };
+}
+
+function serverFor(ctx: Context, era: "modern" | "legacy", grant?: string, httpSeq?: number) {
   const { tools, events } = catalog(ctx.config, !!grant);
   // ChatGPT looks for capabilities.events in both eras. The standard Events
   // client also looks under extensions in a modern discovery response.
@@ -87,7 +123,7 @@ function serverFor(ctx: Context, era: "modern" | "legacy", grant?: string) {
     for (const method of ["events/subscribe", "events/unsubscribe"] as const) {
       server.setRequestHandler(method, { params: z.unknown() }, async (params) => {
         try {
-          return await rpc(ctx, method, params, grant);
+          return await rpc(ctx, method, params, grant, httpSeq);
         } catch (error) {
           const { code, message, reason } = safeError(error);
           throw new ProtocolError(code, message, reason ? { reason } : undefined);
@@ -146,6 +182,8 @@ export async function startMcp(
       ) {
         return reject(res, 403, -32600, "请求主机或认证头无效。");
       }
+      let httpSeq: number | undefined;
+      let result: RpcOutcome = { outcome: "unknown" };
       try {
         if (req.url !== "/mcp") {
           if (auth) return await auth.handle(req, res);
@@ -168,8 +206,19 @@ export async function startMcp(
           return reject(res, 400, -32600, "需要单条 JSON-RPC 消息。");
         if (discovery && "method" in body) {
           const method = body.method;
-          res.once("finish", () => discovery.completed(method, res.statusCode));
+          if (isChangeMethod(method)) httpSeq = discovery.nextChange();
+          res.once("finish", () =>
+            discovery.completed(
+              method,
+              res.statusCode,
+              httpSeq === undefined ? undefined : { httpSeq, ...result },
+            ),
+          );
         }
+        const inspect = async (response: Response) => {
+          if (httpSeq !== undefined) result = await subscriptionResponse(response);
+          return response;
+        };
         // The SDK classifies both header and body claims. Keep single-JSON
         // responses for older clients, including the existing events API.
         // Each HTTP exchange closes over its own verified grant only.
@@ -180,15 +229,15 @@ export async function startMcp(
                 sessionIdGenerator: undefined,
                 enableJsonResponse: true,
               });
-              const mcp = serverFor(ctx, "legacy", grant);
+              const mcp = serverFor(ctx, "legacy", grant, httpSeq);
               try {
                 await mcp.connect(transport);
-                return await transport.handleRequest(request, { parsedBody: body });
+                return await inspect(await transport.handleRequest(request, { parsedBody: body }));
               } finally {
                 await mcp.close();
               }
             }
-            const modern = createMcpHandler(() => serverFor(ctx, "modern", grant), {
+            const modern = createMcpHandler(() => serverFor(ctx, "modern", grant, httpSeq), {
               legacy: "reject",
               logger: {},
               responseMode: "json",
@@ -196,7 +245,7 @@ export async function startMcp(
               maxRequestBodySize: MAX_REQUEST,
             });
             try {
-              return await modern.fetch(request, { parsedBody: body });
+              return await inspect(await modern.fetch(request, { parsedBody: body }));
             } finally {
               await modern.close();
             }
@@ -205,6 +254,7 @@ export async function startMcp(
         await handle(req, res, body);
       } catch (error) {
         const { code, message, reason } = safeError(error);
+        if (!res.headersSent && httpSeq !== undefined) result = rpcFailure(code, reason);
         reject(res, reason === "size" ? 413 : code === -32700 ? 400 : 500, code, message);
       }
     },
