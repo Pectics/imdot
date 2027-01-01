@@ -151,7 +151,7 @@ test(
     );
     emit(packet(-2, [file("another")]));
     await service.drain(6000);
-    assert.equal(sent.length, 2);
+    assert.equal(sent.length, 1);
     assert.deepEqual(calls.map((x) => x.file_id).sort(), [
       "another.png",
       "first.png",
@@ -301,7 +301,7 @@ test("Telegram exposes the selected cover and protects spoiler and restricted co
   emit(203, { photo: [{ ...small, file_id: "spoiler" }], has_media_spoiler: true });
   await service.drain(3000);
   assert.deepEqual(calls, ["only_cover"]);
-  assert.equal(sent.length, 3);
+  assert.equal(sent.length, 1);
   const entries = sent.flatMap(items).sort((a, b) => a.message_id - b.message_id);
   assert.deepEqual(
     entries.map((item) => [item.message_id, item.thumbnails?.[0]?.type]),

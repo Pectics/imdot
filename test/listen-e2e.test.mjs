@@ -69,7 +69,7 @@ test("HTTP MCP: quiet listen ends normally without subscription changes or renew
   assert.equal(calls.pending, 0);
 });
 
-test("MCP: first native wake, independent live routes, one result, ACK and subsequent listen", async (t) => {
+test("MCP: first native wake, independent live routes, buffered ACK and subsequent listen", async (t) => {
   const f = await fixture(t, { owner: true, events: true });
   const service = await f.start();
   const client = await modern(t, f);
@@ -102,7 +102,8 @@ test("MCP: first native wake, independent live routes, one result, ACK and subse
   await until(() => hook.events.length === 2, "other conversation stays native");
   await pending(f);
   f.snow.send(incoming(-702, "continuation"));
-  f.snow.send(incoming(-703, "no waiter for burst"));
+  f.snow.send(incoming(-703, "burst part one"));
+  f.snow.send(incoming(-704, "burst part two"));
   const hit = await wait;
   assert.equal(hit.status, "event");
   assert.equal(hit.message_id, -702);
@@ -111,12 +112,17 @@ test("MCP: first native wake, independent live routes, one result, ACK and subse
   assert.notEqual(hit.event_id, chat.items[0].event_id);
   await until(async () => {
     const s = await f.status();
-    return s.mandatory.accepted === 3 && s.events.accepted === 3 && s.notifications.delivery.accepted === 3;
+    return (
+      s.mandatory.accepted === 4 &&
+      s.events.accepted === 4 &&
+      s.notifications.delivery.accepted === 2 &&
+      s.notifications.listen.buffered === 2
+    );
   }, "independent mail and native task");
-  assert.equal(f.mail.mails.length, 3);
+  assert.equal(f.mail.mails.length, 4);
   assert.deepEqual(
     hook.events.map((e) => items(e.body.data)[0].message_id),
-    [-700, -701, -703],
+    [-700, -701],
   );
   verifySigned(
     task.events.find((e) => e.body.data.message_id === -702),
@@ -124,11 +130,13 @@ test("MCP: first native wake, independent live routes, one result, ACK and subse
     key(4),
   );
   const stdio = await connect(t, f.file);
-  const next = call(stdio, listen(groupId, { ack: hit.receipt }));
-  await pending(f);
-  f.snow.send(incoming(-704, "another"));
-  const second = await next;
-  assert.equal(second.message_id, -704);
+  const second = await call(stdio, listen(groupId, { ack: hit.receipt, ack_timeout_seconds: 12 }));
+  assert.deepEqual(
+    second.items.map((v) => v.message_id),
+    [-703, -704],
+  );
+  assert.equal(second.has_more, false);
+  assert.ok(Math.abs(Date.parse(second.ack_deadline) - Date.parse(second.ended_at) - 12000) < 500);
   assert.deepEqual(second.acknowledged, {
     status: "acked",
     event_id: hit.event_id,
@@ -145,10 +153,10 @@ test("MCP: first native wake, independent live routes, one result, ACK and subse
   assert.equal(status.notifications.listen.waiting, 0);
   assert.equal(status.notifications.listen.timeouts, 0);
   assert.equal(status.notifications.listen.pending, 0);
-  assert.equal(status.notifications.listen.acked, 2);
+  assert.equal(status.notifications.listen.acked, 3);
   assert.doesNotMatch(JSON.stringify([status, service.capture]), /continuation|rcpt_|snowluma:group:/);
   assert.equal((await service.stop()).code, 0);
-  assert.equal(hook.events.length, 3);
+  assert.equal(hook.events.length, 2);
 });
 
 test("HTTP abort frees its slot; daemon shutdown interrupts a wait and drains a different unacked result", async (t) => {
@@ -210,8 +218,15 @@ test("OAuth MCP: separate grants, revocation, no preview leak, crash restores on
     return result.structuredContent;
   }
   const one = await receive(-710);
-  const two = await receive(-711);
-  await until(() => b.hook.events.length === 2, "other grant receives both");
+  const waiting = invoke(left, listen(groupId));
+  await pending(f);
+  f.snow.send(incoming(-711, "forbidden-preview"));
+  const two = (await waiting).structuredContent;
+  f.snow.send(incoming(-713, "buffered", true));
+  await until(
+    () => b.hook.events.flatMap((e) => items(e.body.data)).length === 3,
+    "other grant receives all",
+  );
   assert.equal(a.hook.events.length, 0);
   assert.equal(items(b.hook.events[0].body.data)[0].event_id, one.event_id);
   assert.equal((await invoke(right, ack(one))).isError, true);
@@ -224,6 +239,10 @@ test("OAuth MCP: separate grants, revocation, no preview leak, crash restores on
   const restarted = await f.start();
   await until(() => a.hook.events.length === 1, "recover prior gap");
   assert.equal(items(a.hook.events[0].body.data)[0].event_id, one.event_id);
+  assert.deepEqual(
+    items(a.hook.events[0].body.data).map((i) => i.message_id),
+    [-710, -713],
+  );
   verifySigned(a.hook.events[0], a.id, key(7));
   assert.equal((await invoke(left, ack(one))).structuredContent.status, "expired");
   assert.equal((await invoke(left, ack(two))).structuredContent.status, "acked");
@@ -232,7 +251,10 @@ test("OAuth MCP: separate grants, revocation, no preview leak, crash restores on
   grants.revoke(left.headers.Authorization.slice(7));
   f.snow.send(incoming(-712, "forbidden-preview", true));
   assert.equal((await next).isError, true);
-  await until(() => b.hook.events.length === 3, "independent grant after revocation");
+  await until(
+    () => b.hook.events.flatMap((e) => items(e.body.data)).length === 4,
+    "independent grant after revocation",
+  );
   assert.equal((await restarted.stop()).code, 0);
   assert.equal(a.hook.events.length, 1);
 });
@@ -263,18 +285,19 @@ test("Telegram polling batch reaches the exact topic through MCP, preserving eve
   await until(() => hook.events.length === 1, "first topic");
   const chat = hook.events[0].body.data.groups[0].chats[0];
   assert.equal(chat.conversation_id, "telegram:group:" + chatId + ":thread:11");
-  const waiter = call(client, listen(chat.conversation_id));
+  const waiter = call(client, listen(chat.conversation_id, { ack_timeout_seconds: 3 }));
   await pending(f);
   send([update(1, 11), update(4, 11), update(2, 12), update(3, 11), update(3, 11)]);
   const result = await waiter;
   assert.equal(result.message_id, 3);
   assert.equal(result.preview, "topic-3");
   assert.equal(result.update_id, 3);
-  await until(() => hook.events.length === 3, "unleased arrivals");
-  const received = () => hook.events.map((e) => items(e.body.data)[0].update_id).sort();
-  assert.deepEqual(received(), [1, 2, 4]);
+  const received = () => hook.events.flatMap((e) => items(e.body.data).map((i) => i.update_id)).sort();
+  await until(() => received().length === 2, "other topic");
+  assert.deepEqual(received(), [1, 2]);
+  assert.equal((await f.status()).notifications.listen.buffered, 1);
   if (process.env.IMDOT_TEST_LEASE_EXPIRY === "1") {
-    await until(() => hook.events.length === 4, "ACK lease expires", 35000);
+    await until(() => received().length === 4, "ACK lease expires", 6000);
     const observed = new Date().toISOString();
     t.diagnostic(
       JSON.stringify({
@@ -291,7 +314,10 @@ test("Telegram polling batch reaches the exact topic through MCP, preserving eve
   assert.deepEqual(received(), [1, 2, 3, 4]);
   const fallback = hook.events.find((e) => items(e.body.data)[0].update_id === 3);
   verifySigned(fallback, id, key(7));
-  assert.equal(fallback.body.eventId, result.event_id);
+  assert.deepEqual(
+    items(fallback.body.data).map((i) => i.update_id),
+    [3, 4],
+  );
   assert.equal(items(fallback.body.data)[0].event_id, result.event_id);
   assert.doesNotMatch(fallback.raw, /rcpt_/);
 });

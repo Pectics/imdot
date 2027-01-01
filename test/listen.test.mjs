@@ -7,7 +7,8 @@ import { DatabaseSync } from "node:sqlite";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import { catalog } from "../dist/catalog.js";
 import { parseConfig, loadConfig } from "../dist/config.js";
-import { parseListen, listenName, leaseMs } from "../dist/notifications/listen-tools.js";
+import { parseListen, listenName, maxWaitSeconds } from "../dist/notifications/listen-tools.js";
+import { debounceMs } from "../dist/notifications/batch.js";
 import { setSettings } from "../dist/notifications/tools.js";
 import { decodeEvent } from "../dist/snowluma/messages.js";
 import { decodeUpdate } from "../dist/telegram/events.js";
@@ -17,6 +18,7 @@ import { incoming, self, group, peer } from "./snowluma.mjs";
 import { configFile } from "./support.mjs";
 import { botId, chatId } from "./telegram-fixture.mjs";
 
+const leaseMs = maxWaitSeconds * 1000;
 const config = {
   version: 1,
   snowluma: { selfId: self, url: "ws://127.0.0.1:9", reads: [], events: false },
@@ -32,7 +34,7 @@ const call = (name, args) => ({ name, arguments: args });
 const listen = (conversation_id = groupId, extra = {}) => call(listenName, { conversation_id, ...extra });
 const ack = ({ conversation_id, receipt }) => listen(conversation_id, { ack: receipt, timeout_seconds: 0 });
 const emptySignal = () => new AbortController().signal;
-const msgIds = (sent) => sent.map((r) => items(r.body.data)[0].message_id);
+const msgIds = (sent) => sent.flatMap((r) => items(r.body.data).map((i) => i.message_id));
 const ok = { status: 204, body: "" };
 const verify = (raw) => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(raw).challenge }) });
 
@@ -77,6 +79,9 @@ test("one listen tool validates waits and final ACKs identically in MCP and the 
     check(listen(id, { subscription_id: "sub_" + "A".repeat(43) }), true);
     check(listen(id, { timeout_seconds: 0, ack: receipt, subscription_id: "sub_" + "A".repeat(43) }), false);
     check(listen(id, { timeout_seconds: 0, receipt }), false);
+    check(listen(id, { timeout_seconds: 1, ack_timeout_seconds: 120 }), true);
+    check(listen(id, { timeout_seconds: 0, ack: receipt, ack_timeout_seconds: 1 }), false);
+    for (const value of [-1, 0, 1.5, "15", null]) check(listen(id, { ack_timeout_seconds: value }), false);
     check(ack({ conversation_id: id, receipt }), true);
     for (const value of [0, -1, 91, 1.1, "90", null]) check(listen(id, { timeout_seconds: value }), false);
     for (const extra of [
@@ -137,47 +142,86 @@ function start(t, options = {}, ctx = loadConfig(configFile(t, config))) {
   return { ...f, ctx, events: service.events, emit, telegram, invoke };
 }
 
-test("only the first arrival is leased, independent ACKs cannot close an earlier gap or retract a native job", async (t) => {
+test("the caller sets the ACK deadline at return; an unconfirmed burst falls back in order", async (t) => {
   const tick = mockTime(t);
   const f = start(t);
   await f.events.change(subscribe(), false);
   f.emit(1);
-  const waiting = f.invoke(listen());
+  const waiting = f.invoke(listen(groupId, { timeout_seconds: 5, ack_timeout_seconds: 2 }));
+  await tick(4500);
   f.emit(2);
-  f.emit(3);
   const hit = await waiting;
+  assert.equal(Date.parse(hit.ack_deadline), Date.now() + 2000);
   assert.equal(hit.message_id, 2);
-  assert.equal(Date.parse(hit.ack_deadline), Date.now() + leaseMs);
-  const repeat = f.invoke(listen());
+  assert.equal(hit.items[0].event_id, hit.event_id);
+  await tick(1999);
+  f.emit(3);
   f.emit(2);
-  const next = await repeat;
-  assert.notEqual(hit.event_id, next.event_id);
-  assert.notEqual(hit.receipt, next.receipt);
-  assert.equal((await f.invoke(ack(next))).status, "acked");
-  assert.equal((await f.invoke(ack(next))).status, "acked");
+  assert.equal(f.service.status.listen.buffered, 2);
+  await assert.rejects(f.invoke(listen()), /待确认/);
   await assert.rejects(f.invoke(ack({ ...hit, receipt: "rcpt_" + "a".repeat(43) })));
   await assert.rejects(f.invoke(ack({ ...hit, conversation_id: dmId })));
-  await tick(leaseMs - 1);
-  assert.deepEqual(msgIds(f.sent), [1, 3]);
+  assert.deepEqual(msgIds(f.sent), [1]);
   await tick(1);
-  assert.deepEqual(msgIds(f.sent), [1, 3, 2]);
-  assert.equal(f.sent[2].id, hit.event_id);
-  assert.equal(items(f.sent[2].body.data)[0].event_id, hit.event_id);
   const late = await f.invoke(ack(hit));
-  assert.deepEqual(late, { conversation_id: groupId, status: "expired", event_id: hit.event_id });
+  assert.deepEqual(late, { status: "expired", event_id: hit.event_id, conversation_id: groupId });
   assert.deepEqual(await f.invoke(ack(hit)), late);
+  await tick(debounceMs);
+  assert.deepEqual(msgIds(f.sent), [1, 2, 3, 2]);
+  const batch = items(f.sent[1].body.data);
+  assert.equal(batch.length, 3);
+  assert.equal(batch[0].event_id, hit.event_id);
+  assert.notEqual(batch[2].event_id, hit.event_id);
+  assert.equal(f.service.status.listen.pending, 0);
+});
+
+test("ACK and continue immediately returns the exact backlog; final and stale ACKs cannot confirm the tail", async (t) => {
+  const tick = mockTime(t);
+  const f = start(t);
+  await f.events.change(subscribe(), false);
+  const first = f.invoke(listen(groupId, { timeout_seconds: 7 }));
+  f.emit(41);
+  const hit = await first;
+  assert.equal(Date.parse(hit.ack_deadline), Date.now() + 7000);
+  f.emit(42);
+  f.emit(43);
+  const next = await f.invoke(
+    listen(groupId, { ack: hit.receipt, timeout_seconds: 1, ack_timeout_seconds: 120 }),
+  );
+  assert.equal(next.acknowledged.event_id, hit.event_id);
+  assert.equal(Date.parse(next.ack_deadline), Date.now() + 120000);
+  assert.equal(next.has_more, false);
+  assert.deepEqual(
+    next.items.map((x) => x.message_id),
+    [42, 43],
+  );
+  assert.equal(f.service.status.listen.held, 2);
+  f.emit(44);
+  f.emit(45);
+  assert.equal((await f.invoke(ack(hit))).status, "acked");
+  await assert.rejects(f.invoke(listen(groupId, { ack: hit.receipt })), /待确认/);
+  await tick(leaseMs);
+  await tick(debounceMs);
+  assert.equal(f.sent.length, 0);
+  const done = await f.invoke(ack(next));
+  assert.deepEqual(await f.invoke(ack(next)), done);
+  assert.equal(done.status, "acked");
+  assert.equal(f.service.status.listen.acked, 3);
+  await tick(debounceMs);
+  assert.deepEqual(msgIds(f.sent), [44, 45]);
   assert.equal(f.service.status.listen.pending, 0);
 });
 
 test("a final ACK works offline and leaves an existing wait untouched", async (t) => {
+  const tick = mockTime(t);
   let online = true;
   const f = start(t, { online: () => online });
   await f.events.change(subscribe(), false);
   const initial = f.invoke(listen());
   f.emit(41);
   const hit = await initial;
-  const waiting = f.invoke(listen());
-  await assert.rejects(f.invoke(listen(groupId, { ack: hit.receipt })), /已有相同等待/);
+  const waiting = f.invoke(listen(dmId));
+  await assert.rejects(f.invoke(listen(dmId)), /已有相同等待/);
   assert.equal(f.service.status.listen.held, 1);
   online = false;
   await assert.rejects(f.invoke(listen(dmId)), /尚未就绪/);
@@ -188,12 +232,12 @@ test("a final ACK works offline and leaves an existing wait untouched", async (t
   assert.equal(f.service.status.listen.acked, 1);
   assert.equal(f.service.status.listen.timeouts, 0);
   online = true;
-  f.emit(42);
+  f.emit(42, "direct", true);
   const next = await waiting;
   assert.equal(next.message_id, 42);
   await f.invoke(ack(next));
   f.emit(43);
-  await settle();
+  await tick(debounceMs);
   assert.deepEqual(msgIds(f.sent), [43]);
 });
 
@@ -228,6 +272,7 @@ test("a piggybacked ACK commits once even when the next listen times out or is c
   assert.equal(f.service.status.listen.timeouts, 1);
   assert.equal(f.service.status.listen.waiting, 0);
   await tick(leaseMs);
+  await tick(debounceMs);
   assert.equal(f.sent.length, 0);
 });
 
@@ -276,7 +321,7 @@ test("two topics and a DM hold independent calls; muted, non-mention and protect
   const result = await topicWait;
   assert.equal(result.update_id, 10);
   await f.invoke(ack(result));
-  await settle();
+  await tick(debounceMs);
   assert.deepEqual(msgIds(f.sent), [9]);
   assert.equal(f.sent[0].body.data.groups[0].chats[0].conversation_id, tg + ":direct:23");
 });
@@ -299,6 +344,7 @@ test("two subscriptions of one grant require explicit routing; other grants get 
   await assert.rejects(f.invoke(ack(l)));
   assert.equal((await f.invoke(ack(l), first)).status, "acked");
   await tick(leaseMs);
+  await tick(debounceMs);
   assert.deepEqual(f.sent.map((x) => x.url).sort(), [otherUrl, otherUrl + "2"]);
   assert.ok(f.sent.every((x) => items(x.body.data)[0].event_id === l.event_id));
   assert.equal((await f.invoke(ack(r), second)).status, "expired");
@@ -312,14 +358,14 @@ test("renewal preserves a waiter, replacement does not inherit it or its outbox 
   await f.events.change(subscribe(defaultUrl, secret(9)), false, first);
   f.emit(12);
   const prior = await waiting;
-  const stale = f.invoke(listen(), first);
+  const stale = f.invoke(listen(dmId), first);
   const cancelled = assert.rejects(stale, /失效/);
   await f.events.change(cancel(), true, first);
   await f.events.change(subscribe(), false, first);
   await tick(500);
   await cancelled;
   f.emit(13);
-  await settle();
+  await tick(debounceMs);
   assert.deepEqual(msgIds(f.sent), [13]);
   const next = f.invoke(listen(), first);
   f.emit(14);
@@ -329,11 +375,12 @@ test("renewal preserves a waiter, replacement does not inherit it or its outbox 
   f.service.close();
   const g = start(t, { grantActive: () => true }, f.ctx);
   await tick(leaseMs);
+  await tick(debounceMs);
   assert.equal(g.sent.length, 0);
   assert.equal(g.service.status.listen.pending, 0);
   assert.equal((await g.invoke(ack(prior), first)).status, "expired");
   g.emit(15);
-  await settle();
+  await tick(debounceMs);
   assert.deepEqual(msgIds(g.sent), [15]);
 });
 
@@ -379,6 +426,7 @@ test("durable outbox replays an uncertain native outcome with the same signed pa
   f.emit(17);
   const hit = await wait;
   await tick(leaseMs);
+  await tick(debounceMs);
   assert.equal(attempt.id, hit.event_id);
   f.service.close();
   let online = false;
@@ -388,6 +436,7 @@ test("durable outbox replays an uncertain native outcome with the same signed pa
   assert.equal((await g.invoke(ack(hit))).status, "expired");
   online = true;
   await tick(500);
+  await tick(debounceMs);
   assert.equal(g.sent.length, 1);
   assert.deepEqual({ id: g.sent[0].id, raw: g.sent[0].raw }, attempt);
   const again = g.invoke(listen());
@@ -401,11 +450,13 @@ test("durable outbox replays an uncertain native outcome with the same signed pa
   const replaced = start(t, {}, loadConfig(f.ctx.file));
   await replaced.events.change(subscribe(), false);
   await tick(leaseMs);
+  await tick(debounceMs);
   assert.equal(replaced.sent.length, 0);
   await assert.rejects(replaced.invoke(ack(old)));
   replaced.service.close();
   const restored = start(t, {}, f.ctx);
   await tick(leaseMs);
+  await tick(debounceMs);
   assert.equal(restored.sent.length, 0);
 });
 
@@ -420,7 +471,7 @@ test("storage failures never grant a phantom receipt or silence the ordinary rou
   const wait = f.invoke(listen());
   f.emit(19);
   await assert.rejects(wait, /监听暂不可用/);
-  await settle();
+  await tick(debounceMs);
   assert.deepEqual(msgIds(f.sent), [19]);
   db.exec("DROP TRIGGER full");
   const second = f.invoke(listen());
@@ -429,6 +480,7 @@ test("storage failures never grant a phantom receipt or silence the ordinary rou
   db.exec("CREATE TRIGGER full BEFORE UPDATE ON receipts BEGIN SELECT RAISE(FAIL,'private error'); END");
   await assert.rejects(f.invoke(ack(hit)), /监听暂不可用/);
   await tick(leaseMs);
+  await tick(debounceMs);
   assert.deepEqual(msgIds(f.sent), [19, 20]);
   await tick(2000);
   assert.deepEqual(msgIds(f.sent), [19, 20]);
@@ -441,12 +493,12 @@ test("storage failures never grant a phantom receipt or silence the ordinary rou
   const broken = start(t, {}, f.ctx);
   await assert.rejects(broken.invoke(listen()), /监听暂不可用/);
   broken.emit(21);
-  await settle();
+  await tick(debounceMs);
   assert.deepEqual(msgIds(broken.sent), [21]);
   assert.equal(broken.service.status.listen.available, false);
 });
 
-test("outbox and waiter capacity are bounded; an overflow event stays on the ordinary path", async (t) => {
+test("waiter slots are bounded independently of the number of buffered items", async (t) => {
   const f = start(t);
   await f.events.change(subscribe(), false);
   const controller = new AbortController();
@@ -457,21 +509,21 @@ test("outbox and waiter capacity are bounded; an overflow event stays on the ord
   controller.abort();
   await Promise.all(waits);
   assert.equal(f.service.status.listen.waiting, 0);
-  const size = f.service.status.listen.capacity;
-  const receipts = [];
-  for (let i = 1; i <= size; i++) {
-    const wait = f.invoke(listen());
-    f.emit(i);
-    receipts.push(await wait);
-  }
-  const overflow = f.invoke(listen());
-  f.emit(size + 1);
-  await assert.rejects(overflow, /容量/);
-  await settle();
-  assert.deepEqual(msgIds(f.sent), [size + 1]);
-  assert.equal(f.service.status.listen.pending, size);
-  for (const hit of receipts) await f.invoke(ack(hit));
+  const wait = f.invoke(listen());
+  f.emit(1);
+  const hit = await wait;
+  for (let n = 2; n <= 161; n++) f.emit(n);
+  assert.equal(f.service.status.listen.buffered, 160);
+  const batch = await f.invoke(listen(groupId, { ack: hit.receipt }));
+  assert.equal(batch.items.length, 160);
+  assert.equal(batch.has_more, false);
+  assert.deepEqual(
+    batch.items.map((x) => x.message_id),
+    Array.from({ length: 160 }, (_, i) => i + 2),
+  );
+  await f.invoke(ack(batch));
   assert.equal(f.service.status.listen.pending, 0);
+  assert.equal(f.sent.length, 0);
 });
 
 test("a temporarily unreadable grant stops sending without destroying a previously leased fallback", async (t) => {
@@ -493,6 +545,7 @@ test("a temporarily unreadable grant stops sending without destroying a previous
   assert.equal(f.service.status.listen.pending, 1);
   unavailable = false;
   await tick(500);
+  await tick(debounceMs);
   assert.deepEqual(msgIds(f.sent), [22]);
   assert.equal(f.sent[0].id, hit.event_id);
   assert.equal(f.service.status.listen.pending, 0);
@@ -524,6 +577,7 @@ test("a shortened renewal releases the fallback before expiry, a cancelled subsc
   const hit = await wait;
   await f.events.change({ ...subscribe(), ttlMs: 2000 }, false);
   await tick(1000);
+  await tick(debounceMs);
   assert.deepEqual(msgIds(f.sent), [23]);
   assert.equal(reads, 0);
   assert.equal((await f.invoke(ack(hit))).status, "expired");
@@ -533,6 +587,7 @@ test("a shortened renewal releases the fallback before expiry, a cancelled subsc
   await other;
   await f.events.change(cancel(), true);
   await tick(leaseMs);
+  await tick(debounceMs);
   assert.deepEqual(msgIds(f.sent), [23]);
   assert.equal(f.service.status.listen.retired, 1);
 });
@@ -552,18 +607,17 @@ test("a saturated queue defers a durable fallback without consuming a slot or lo
   const wait = f.invoke(listen());
   f.emit(25);
   const hit = await wait;
-  await tick(leaseMs - 500);
-  const size = f.events.status.capacity + 4;
-  for (let n = 0; n < size; n++) f.emit(n + 100);
-  await tick(500);
+  const saved = t.mock.method(f.events, "enqueueNotification", () => false);
+  await tick(leaseMs);
   assert.equal(f.events.status.dropped, 0);
   assert.equal(f.service.status.listen.pending, 1);
   assert.equal((await f.invoke(ack(hit))).status, "expired");
+  assert.equal(delivered.length, 0);
+  saved.mock.restore();
   gate.resolve(ok);
-  await settle();
-  assert.equal(delivered.length, size);
   await tick(500);
-  assert.equal(delivered.length, size + 1);
+  await tick(debounceMs);
+  assert.equal(delivered.length, 1);
   assert.equal(delivered.at(-1), hit.event_id);
   assert.equal(f.service.status.listen.pending, 0);
 });
@@ -582,8 +636,8 @@ test("receipt cleanup bounds tombstones without evicting pending entries; privat
   const insert = db.prepare("INSERT INTO receipts VALUES(?,?,?,?,NULL,'acked')");
   for (let i = 0; i < 2048; i++) insert.run("fixture" + i, seed.owner, seed.event_id, Date.now() + 500);
   db.exec("COMMIT");
-  const next = f.invoke(listen());
-  f.emit(27);
+  const next = f.invoke(listen(dmId));
+  f.emit(27, "separate", true);
   await f.invoke(ack(await next));
   assert.equal(db.prepare("SELECT count(*) n FROM receipts WHERE payload IS NULL").get().n, 2048);
   assert.equal(db.prepare("SELECT count(*) n FROM receipts WHERE payload IS NOT NULL").get().n, 1);
@@ -597,7 +651,7 @@ test("receipt cleanup bounds tombstones without evicting pending entries; privat
   const broken = start(t, {}, f.ctx);
   assert.equal(broken.service.status.listen.available, false);
   broken.emit(28);
-  await settle();
+  await tick(debounceMs);
   assert.deepEqual(msgIds(broken.sent), [28]);
   assert.equal(readFileSync(path, "utf8"), "corrupt");
 });
@@ -634,6 +688,7 @@ test("only an unacknowledged live result needs optional preview lookups, never p
   assert.doesNotMatch(JSON.stringify(second), /private-forward-ref/);
   assert.doesNotMatch(readFileSync(join(ctx.dir, "listen.sqlite"), "latin1"), /private-forward-ref/);
   await tick(leaseMs);
+  await tick(debounceMs);
   assert.deepEqual(reads, [{ action: "get_forward_msg", id: "private-forward-ref" }]);
   assert.equal(f.sent.length, 1);
   const [item] = items(f.sent[0].body.data);
@@ -662,6 +717,7 @@ test("pre-listen subscription files load as their original instance; a fresh one
   upgraded.service.close();
   const restored = start(t, {}, ctx);
   await tick(500);
+  await tick(debounceMs);
   assert.equal(restored.sent[0].id, hit.event_id);
   const next = restored.invoke(listen());
   restored.emit(32);
@@ -691,6 +747,7 @@ test("late ACK during retry cannot displace an already released fallback; failed
   f.emit(33);
   const hit = await wait;
   await tick(leaseMs);
+  await tick(debounceMs);
   assert.equal(f.events.status.waiting, 1);
   await f.events.change(subscribe(defaultUrl, secret(9)), false);
   assert.equal((await f.invoke(ack(hit))).status, "expired");

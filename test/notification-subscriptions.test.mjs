@@ -33,7 +33,7 @@ function emit(service, id, urgent = false) {
   service.dispatch(decodeEvent(packet, self), packet);
 }
 
-test("concurrent renewals share one subscription and preserve individual requests", async (t) => {
+test("concurrent renewals share one subscription and preserve the pending hook window", async (t) => {
   const { service, challenges, sent } = center(t, context(t));
   const { events } = service;
   const results = await Promise.all(Array.from({ length: 8 }, () => events.change(subscribe(), false)));
@@ -48,10 +48,10 @@ test("concurrent renewals share one subscription and preserve individual request
   await service.drain(1000);
   assert.deepEqual(
     sent.map((e) => messageIds(e.body.data)),
-    [[1], [2]],
+    [[1, 2]],
   );
   for (const event of sent) assert.equal(event.id, event.body.eventId);
-  assert.equal(service.status.delivery.accepted, 2);
+  assert.equal(service.status.delivery.accepted, 1);
 });
 
 test("each live endpoint receives only the arrivals during its subscription", async (t) => {
@@ -62,7 +62,7 @@ test("each live endpoint receives only the arrivals during its subscription", as
   emit(service, 2);
   await events.change(subscribe(otherUrl), false);
   emit(service, 3);
-  await settle();
+  await until(() => sent.flatMap((e) => items(e.body.data)).length === 3, "both hooks before cancel");
   await events.change(cancel(), true);
   emit(service, 4);
   await events.change(subscribe(), false);
@@ -71,7 +71,7 @@ test("each live endpoint receives only the arrivals during its subscription", as
   const ids = (url) => sent.filter((e) => e.url === url).flatMap((e) => messageIds(e.body.data));
   assert.deepEqual(ids(defaultUrl), [2, 3, 5]);
   assert.deepEqual(ids(otherUrl), [3, 4, 5]);
-  assert.equal(new Set(sent.map((e) => e.id)).size, 6);
+  assert.equal(new Set(sent.map((e) => e.id)).size, sent.length);
   assert.equal(service.status.received, 4);
   assert.equal(service.status.enqueued, 6);
 });
@@ -120,11 +120,13 @@ test("grant changes and expiry isolate in-flight notification work", async (t) =
   const { events } = service;
   const sub = await events.change(subscribe(), false, first);
   emit(service, 1);
+  await until(() => signals.length === 1, "initial lookup");
   const replacement = await events.change({ ...subscribe(), ttlMs: 1000 }, false, second);
   assert.equal(sub.id, replacement.id);
   assert.equal(signals[0].aborted, true);
   assert.equal(challenges.length, 2);
   emit(service, 2);
+  await until(() => signals.length === 2, "replacement lookup");
   now += 1001;
   emit(service, 3, true);
   assert.equal(events.status.subscriptions, 0);
@@ -362,7 +364,8 @@ test("platform rules and notification subscriptions have disjoint matchers and s
     received.map((e) => e.name),
     ["telegram.message"],
   );
-  assert.equal(sent.length, 2);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].body.data.groups.length, 2);
   assert.ok(sent.every((e) => e.body.name === name));
   assert.deepEqual(
     sent.flatMap((e) => messageIds(e.body.data)).sort((a, b) => a - b),
@@ -377,9 +380,10 @@ test("distinct QQ arrivals with the same message ID receive distinct event IDs",
   emit(service, 23);
   emit(service, 23);
   await service.drain(1000);
-  assert.equal(payloads.length, 2);
-  assert.deepEqual(payloads.map(messageIds), [[23], [23]]);
-  assert.notEqual(sent[0].id, sent[1].id);
+  assert.equal(payloads.length, 1);
+  assert.deepEqual(payloads.map(messageIds), [[23, 23]]);
+  const [one, two] = items(sent[0].body.data);
+  assert.notEqual(one.event_id, two.event_id);
 });
 
 test("one online platform can subscribe while inactive or mismatched sources stay isolated", async (t) => {
