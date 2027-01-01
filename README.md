@@ -47,7 +47,7 @@ pnpm run match -c examples/chatgpt.json < examples/qq-event.json
 pnpm run catalog -c examples/dot-notifications.json
 ```
 
-`match` 按[样例配置](examples/chatgpt.json)试算，直接提及命中邮件规则（`mandatory.wouldSend` 为 `true`），关键词任务跳过（`events.wouldMatch` 为 `false`）。`catalog` 列出双平台共用的通知事件、两个偏好工具以及监听和确认工具。整个过程只使用本地数据。
+`match` 按[样例配置](examples/chatgpt.json)试算，直接提及命中邮件规则（`mandatory.wouldSend` 为 `true`），关键词任务跳过（`events.wouldMatch` 为 `false`）。`catalog` 列出双平台共用的通知事件、两个偏好工具，以及兼顾等待和确认的 `imdot_listen`。整个过程只使用本地数据。
 
 </details>
 
