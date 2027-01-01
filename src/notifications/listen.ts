@@ -24,7 +24,6 @@ type Deferred = {
   // Live-only enrichment is optional; recovery uses the durable projection.
   prepare?: ReturnType<typeof prepareNotification>;
   queued?: boolean;
-  delivered?: boolean;
 };
 
 type Lease = { key: string; rows: Deferred[]; count: number; until: number; due: number };
@@ -43,6 +42,7 @@ export class ConversationListener {
   private readonly sessions = new Map<string, Lease>();
   private readonly receipts = new Map<string, Lease>();
   private readonly pending = new Map<string, Deferred>();
+  private readonly delivered = new Set<string>();
   private readonly store?: ListenOutbox;
   private readonly timer?: NodeJS.Timeout;
   private stopping = false;
@@ -323,20 +323,27 @@ export class ConversationListener {
     return { result: { conversation_id: id, ...result }, remaining: [] };
   }
 
+  // Settle a whole POST in one disk transaction. A failed cleanup is
+  // retried locally without sending the already accepted items again.
   private retire(row: Deferred) {
-    row.delivered = true;
+    if (!this.delivered.size) queueMicrotask(() => this.cleanup());
+    this.delivered.add(row.key);
+  }
+
+  private cleanup() {
+    if (!this.delivered.size || !this.store) return;
     try {
-      this.store!.settle(row.key, "expired", Date.now());
-      this.pending.delete(row.key);
+      this.store.expire(this.delivered, Date.now());
+      for (const key of this.delivered) this.pending.delete(key);
+      this.delivered.clear();
     } catch {
-      // Do not immediately POST again on a local cleanup error. On crash an
-      // uncertain outcome may replay with the same event and webhook IDs.
       this.storageError();
     }
   }
 
   private sweep(force = false) {
     if (!this.store) return;
+    this.cleanup();
     const now = Date.now();
     if (now >= this.nextPrune) {
       this.nextPrune = now + 60_000;
@@ -371,11 +378,7 @@ export class ConversationListener {
       for (const row of this.detach(lease)) this.pending.set(row.key, row);
     }
     for (const row of this.pending.values()) {
-      if (row.queued) continue;
-      if (row.delivered) {
-        this.retire(row);
-        continue;
-      }
+      if (row.queued || this.delivered.has(row.key)) continue;
       const { subscription, binding, data, delivery } = row.entry;
       const target = current(subscription);
       if (target === null && now < row.expires) continue;
@@ -421,6 +424,8 @@ export class ConversationListener {
 
   close() {
     this.stopWaiting();
+    this.cleanup();
+    this.delivered.clear();
     this.store?.close();
   }
 }

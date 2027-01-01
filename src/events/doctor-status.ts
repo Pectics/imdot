@@ -68,6 +68,7 @@ const listen = z.object({
   available: z.boolean(),
   waiting: count,
   held: count,
+  buffered: count.optional(),
   pending: count,
   acked: count,
   fallback: count,
@@ -423,6 +424,7 @@ export function diagnoseStatus(input: unknown, report: Report) {
         "·",
         `imdot_listen · 等待 ${listener.waiting} · 待确认 ${listener.held} · 未结算 ${listener.pending} · 已确认 ${listener.acked} · 兜底入队 ${listener.fallback}`,
       );
+      if (listener.buffered) report("·", `待下次监听提取 ${listener.buffered} 条，确认退出或逾期后转回调。`);
       if (listener.held || listener.acked)
         report("·", "等待 ACK 或已确认的通知不会立即增加回调受理数。未确认时，请核对到期后的兜底投递。");
       if (listener.failures)

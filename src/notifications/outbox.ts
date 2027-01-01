@@ -116,21 +116,33 @@ export class ListenOutbox {
     const first = rows[0]!.key;
     if (count === 1) return this.settle(first, "acked", now);
     const remove = this.db.prepare("DELETE FROM receipts WHERE digest=? AND owner=? AND status='pending'");
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.transaction(() => {
       for (let i = 1; i < count; i++) {
         if (remove.run(rows[i]!.key, this.scope).changes !== 1) throw new Error();
       }
-      const id = this.settle(first, "acked", now);
+      return this.settle(first, "acked", now);
+    });
+  }
+
+  expire(keys: Set<string>, now: number) {
+    this.transaction(() => {
+      for (const key of keys) this.settle(key, "expired", now);
+    });
+  }
+
+  private transaction<T>(run: () => T) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = run();
       this.db.exec("COMMIT");
-      return id;
+      return result;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw error;
     }
   }
 
-  settle(key: string, status: "acked" | "expired", now: number) {
+  private settle(key: string, status: "acked" | "expired", now: number) {
     const row = this.db
       .prepare(
         "UPDATE receipts SET status=?,payload=NULL,expires=? WHERE digest=? AND owner=? AND status='pending' RETURNING event_id",
