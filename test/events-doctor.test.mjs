@@ -5,7 +5,9 @@ import { dirname, join } from "node:path";
 import { loadConfig } from "../dist/config.js";
 import { diagnoseStatus } from "../dist/events/doctor-status.js";
 import { listenIpc } from "../dist/ipc.js";
-import { child, configFile } from "./support.mjs";
+import { fixture } from "./notification-server.mjs";
+import { incoming, group } from "./snowluma.mjs";
+import { child, configFile, post, until } from "./support.mjs";
 import timeout from "./fixtures/events-status.json" with { type: "json" };
 
 const hook = {
@@ -330,4 +332,61 @@ test("missing entry, renewable access, other configuration, blocked and suspende
   assert.match(output, /pendingRemovals 归零再重启/);
   assert.match(output, /imdot.notification 投递异常.*HTTP 503/);
   assert.doesNotMatch(output, /PRIVATE/);
+});
+
+test("doctor observes an active MCP listen and its ACK without consuming the event or changing discovery", async (t) => {
+  const f = await fixture(t);
+  await f.start();
+  const { hook: receiver } = await f.listen();
+  const conversation_id = "snowluma:group:" + group;
+  const waiting = post(f.port, "tools/call", { name: "imdot_listen", arguments: { conversation_id } });
+  await until(async () => (await f.status()).notifications.listen.waiting === 1, "wait registered");
+  const inspect = async () => {
+    const before = await f.status();
+    const res = await child(t, "doctor", f.file, ["--events"], { ...hook, IMDOT_FIXTURE_IPC: "1" }).done;
+    assert.equal(res.code, 0, res.stderr + res.stdout);
+    const after = await f.status();
+    assert.deepEqual(after.httpRequests, before.httpRequests);
+    assert.deepEqual(after.subscriptionChanges, before.subscriptionChanges);
+    assert.deepEqual(after.notifications.listen, before.notifications.listen);
+    assert.doesNotMatch(res.stdout + res.stderr, /rcpt_|snowluma:group:|sub_|PRIVATE_|whsec_|secret-url/);
+    return res.stdout;
+  };
+  assert.match(await inspect(), /imdot_listen · 等待 1 · 待确认 0/);
+  f.snow.send(incoming(-68, "PRIVATE_MESSAGE"));
+  const result = (await waiting).body.result.structuredContent;
+  assert.equal(result.message_id, -68);
+  assert.match(await inspect(), /待确认 1 · 未结算 1 · 已确认 0/);
+  const confirmed = await post(f.port, "tools/call", {
+    name: "imdot_ack",
+    arguments: { conversation_id, receipt: result.receipt },
+  });
+  assert.equal(confirmed.body.result.structuredContent.status, "acked");
+  assert.match(await inspect(), /待确认 0 · 未结算 0 · 已确认 1/);
+  assert.equal(receiver.events.length, 0);
+  assert.equal(receiver.challenges.length, 1);
+});
+
+test("unavailable listen storage is diagnosed separately from the native delivery queue", () => {
+  const data = {
+    ready: false,
+    notifications: {
+      delivery: { subscriptions: 1, accepted: 2 },
+      listen: {
+        available: false,
+        waiting: 0,
+        held: 0,
+        pending: 0,
+        acked: 0,
+        fallback: 0,
+        failures: 1,
+        receipt: "PRIVATE_TOKEN",
+        problem: "PRIVATE_REASON",
+      },
+    },
+  };
+  const result = findings(data);
+  assert.match(result, /imdot.notification · 当前有效订阅 1 · 累计受理 2/);
+  assert.match(result, /✗ imdot_listen.*listen.sqlite/);
+  assert.doesNotMatch(result, /PRIVATE/);
 });

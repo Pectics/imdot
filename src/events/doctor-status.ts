@@ -62,6 +62,17 @@ const queue = z.object({
   problem,
   lastFailure: z.object({ reason: z.string(), status: httpStatus }).optional(),
 });
+// Keep the legacy snapshot shape valid. Inspect only aggregate listener
+// state, never receipts, message data, credentials or conversation keys.
+const listen = z.object({
+  available: z.boolean(),
+  waiting: count,
+  held: count,
+  pending: count,
+  acked: count,
+  fallback: count,
+  failures: count,
+});
 const platform = z.object({ state: z.enum(["ready", "connecting", "offline"]).optional().catch(undefined) });
 const snapshot = z.object({
   ready: z.boolean(),
@@ -104,7 +115,7 @@ const snapshot = z.object({
     })
     .optional(),
   events: queue.extend({ snowluma: queue.nullish(), telegram: queue.nullish() }).nullish(),
-  notifications: z.object({ delivery: queue.optional(), problem }).optional(),
+  notifications: z.object({ delivery: queue.optional(), listen: listen.optional(), problem }).optional(),
 });
 type Status = z.infer<typeof snapshot>;
 type Counter = z.infer<typeof counter>;
@@ -400,6 +411,24 @@ export function diagnoseStatus(input: unknown, report: Report) {
   // Older status snapshots have a mail queue at the same path.
   if (notifications?.delivery?.subscriptions !== undefined)
     delivery("imdot.notification", notifications.delivery, report);
+  const listener = notifications?.listen;
+  if (listener) {
+    if (!listener.available)
+      report(
+        "✗",
+        "imdot_listen 存储不可用。请检查 .imdot/listen.sqlite 的权限、完整性和磁盘空间。普通通知仍独立投递。",
+      );
+    else {
+      report(
+        "·",
+        `imdot_listen · 等待 ${listener.waiting} · 待确认 ${listener.held} · 未结算 ${listener.pending} · 已确认 ${listener.acked} · 兜底入队 ${listener.fallback}`,
+      );
+      if (listener.held || listener.acked)
+        report("·", "等待 ACK 或已确认的通知不会立即增加回调受理数。未确认时，请核对到期后的兜底投递。");
+      if (listener.failures)
+        report("·", `监听存储累计异常 ${listener.failures} 次。请检查磁盘空间、权限和近期日志。`);
+    }
+  }
   if (notifications?.problem) report("✗", "通知中心不可用。请检查偏好与订阅存储。");
   report(
     "·",

@@ -18,6 +18,7 @@ import { log, PublicError, safeError } from "./errors.js";
 import { isChangeMethod, rpcFailure, type RpcOutcome } from "./events/diagnostics.js";
 import { MAX_REQUEST, readJson, rpc } from "./ipc.js";
 import { version } from "./version.js";
+import { maxWaitSeconds, listenName } from "./notifications/listen-tools.js";
 import { catalog } from "./catalog.js";
 
 // Aggregate only a fixed set of method names. These counters cover requests
@@ -82,7 +83,10 @@ async function rpcResponse(response: Response): Promise<RpcOutcome> {
   return { outcome: "unknown" };
 }
 
-function serverFor(ctx: Context, era: "modern" | "legacy", grant?: string, httpSeq?: number) {
+type HttpExchange = { grant?: string; httpSeq?: number; signal: AbortSignal };
+
+function serverFor(ctx: Context, era: "modern" | "legacy", exchange?: HttpExchange) {
+  const { grant, httpSeq, signal } = exchange ?? {};
   const { tools, events } = catalog(ctx.config, !!grant);
   // ChatGPT looks for capabilities.events in both eras. The standard Events
   // client also looks under extensions in a modern discovery response.
@@ -100,7 +104,7 @@ function serverFor(ctx: Context, era: "modern" | "legacy", grant?: string, httpS
     },
   );
   server.setRequestHandler("tools/list", () => ({ tools }));
-  server.setRequestHandler("tools/call", async ({ params }) => {
+  server.setRequestHandler("tools/call", async ({ params }, { mcpReq }) => {
     if (!tools.some((t) => t.name === params.name)) throw new ProtocolError(-32602, "未启用此工具。");
     try {
       const result = await rpc(
@@ -108,6 +112,13 @@ function serverFor(ctx: Context, era: "modern" | "legacy", grant?: string, httpS
         "tools/call",
         { name: params.name, arguments: params.arguments ?? {} },
         grant,
+        undefined,
+        params.name === listenName
+          ? {
+              signal: signal ? AbortSignal.any([signal, mcpReq.signal]) : mcpReq.signal,
+              timeoutMs: maxWaitSeconds * 1000 + 5000,
+            }
+          : undefined,
       );
       return {
         content: [{ type: "text" as const, text: JSON.stringify(result) }],
@@ -159,15 +170,14 @@ async function dispatch(
   request: Request,
   body: object,
   inspect: (response: Response) => Promise<Response>,
-  grant?: string,
-  httpSeq?: number,
+  exchange?: HttpExchange,
 ) {
   if (await isLegacyRequest(request, body)) {
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
     });
-    const mcp = serverFor(ctx, "legacy", grant, httpSeq);
+    const mcp = serverFor(ctx, "legacy", exchange);
     try {
       await mcp.connect(transport);
       return await inspect(await transport.handleRequest(request, { parsedBody: body }));
@@ -175,7 +185,7 @@ async function dispatch(
       await mcp.close();
     }
   }
-  const modern = createMcpHandler(() => serverFor(ctx, "modern", grant, httpSeq), {
+  const modern = createMcpHandler(() => serverFor(ctx, "modern", exchange), {
     legacy: "reject",
     logger: {},
     responseMode: "json",
@@ -298,8 +308,14 @@ export async function startMcp(
           if (observeRpc) result = await rpcResponse(response);
           return response;
         };
+        // Keep the authenticated identity, diagnostic sequence and cancellation
+        // signal scoped to this HTTP exchange, including across SDK selection.
+        const disconnect = new AbortController();
+        if (res.destroyed) disconnect.abort();
+        else res.once("close", () => disconnect.abort());
         const handle = toNodeHandler({
-          fetch: (request) => dispatch(ctx, request, body, inspect, grant, httpSeq),
+          fetch: (request) =>
+            dispatch(ctx, request, body, inspect, { grant, httpSeq, signal: disconnect.signal }),
         });
         await handle(req, res, body);
       } catch (error) {

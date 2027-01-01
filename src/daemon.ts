@@ -11,6 +11,7 @@ import type { IncomingEvent } from "./events/routing.js";
 import { TelegramConnection } from "./telegram/connection.js";
 import { TelegramTools } from "./telegram/tools.js";
 import { decodeUpdate } from "./telegram/events.js";
+import { listenName, ackName } from "./notifications/listen-tools.js";
 import { notificationName } from "./notifications/event.js";
 import { Notifications } from "./notifications/service.js";
 import { getSettings, setSettings } from "./notifications/tools.js";
@@ -73,7 +74,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
   }
 
   // Acquire the private socket before opening credentials, connecting or polling.
-  const server = await listenIpc(ctx, async ({ method, params, grant, httpSeq }) => {
+  const server = await listenIpc(ctx, async ({ method, params, grant, httpSeq }, signal) => {
     if (isChangeMethod(method)) {
       return changes.track(method, httpSeq, async (change) => {
         if (stopping) throw new SubscriptionError("stopping", "常驻进程正在停止，请稍后重试。");
@@ -110,7 +111,8 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
         (!snowluma || qq?.online === true) &&
         (!telegram || bot?.online === true) &&
         (!mandatory || mailStatus?.available === true) &&
-        (!ctx.config.notifications || notices?.delivery.pendingRemovals === 0) &&
+        (!ctx.config.notifications ||
+          (notices?.delivery.pendingRemovals === 0 && notices.listen.available)) &&
         (!snowluma?.events ||
           (snowStatus && "pendingRemovals" in snowStatus && !snowStatus.pendingRemovals)) &&
         (!telegram?.events ||
@@ -147,10 +149,14 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
     const parsed = named.safeParse(params);
     if (!parsed.success) throw new PublicError("请指定工具或事件名。", -32602);
     const { name } = parsed.data;
-    if (name === getSettings || name === setSettings) {
+    if (name === getSettings || name === setSettings || name === listenName || name === ackName) {
       if (notificationProblem) throw notificationProblem;
       const service = notifications;
-      if (service) return calls.track(async () => service.call(params), !!grant);
+      if (service) {
+        if (name === listenName || name === ackName)
+          return calls.track(() => service.listener.call(params, grant, signal), !!grant);
+        return calls.track(async () => service.call(params), !!grant);
+      }
     }
     if (name.startsWith("snowluma_") && qqTools) return calls.track(() => qqTools!.call(params), !!grant);
     if (name.startsWith("telegram_") && botTools) return calls.track(() => botTools!.call(params), !!grant);
@@ -163,6 +169,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
   const stop = async () => {
     if (stopping) return;
     stopping = true;
+    notifications?.listener.stopWaiting();
     const closing = stopHttp?.();
     await calls.drain(5000);
     drainQQ = !!qq?.online;
@@ -255,7 +262,10 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
           sources: { qq, telegram: bot },
           online: (platform) =>
             platform === "telegram" ? (drainBot ?? !!bot?.online) : (drainQQ ?? !!qq?.online),
-          grantActive: granted,
+          grantActive: (id) => {
+            if (!grants && authProblem) throw authProblem;
+            return granted(id);
+          },
         });
       } catch (error) {
         notificationProblem = safeError(error);

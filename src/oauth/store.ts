@@ -409,7 +409,7 @@ export function ownerCommand(ctx: Context, command: "pair" | "revoke") {
     }
     if (ctx.config.notifications)
       console.log(
-        "  允许订阅 imdot.notification 并管理会话免打扰 · " +
+        "  允许订阅 imdot.notification 并管理会话免打扰、等待和确认单条通知 · " +
           ctx.config.notifications.platforms.join("、") +
           " · 正文预览" +
           (ctx.config.notifications.includeText ? "开启" : "关闭") +

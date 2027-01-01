@@ -7,6 +7,7 @@ import { invalid, PublicError } from "../errors.js";
 import { writes, actionLabels, type readLabels } from "./actions.js";
 import { extendedActions, granted, missingPrerequisite, toolName } from "./extended/index.js";
 import type { Options } from "./extended/spec.js";
+import { conversationResult } from "./conversations.js";
 import { qqId } from "./filters.js";
 import {
   resourceId,
@@ -155,7 +156,7 @@ const tools = [
     "兼容工具。SnowLuma 2.4.2 固定返回空数组，无从判定是否存在最近会话。请按会话查历史。",
     {},
   ),
-  tool("get_friend_list", "查看好友、昵称、备注和上游可见的资料。", profiles),
+  tool("get_friend_list", "查看好友、昵称、备注和上游可见的资料，含私聊 conversation_id。", profiles),
   tool("get_friends_with_category", "按好友分组列出 categoryId、categoryName 和 buddyList。", profiles),
   tool("get_stranger_info", "按 QQ 号核对昵称、备注和上游可见的用户资料。", user),
   tool("nc_get_user_status", "查询指定用户的在线状态码 status 和扩展状态 ext_status。", user),
@@ -165,7 +166,7 @@ const tools = [
     count: z.int().min(1).max(500).optional().describe("最多返回 1–500 项收藏"),
   }),
 
-  tool("get_group_list", "列出当前账号加入的 QQ 群。", cache),
+  tool("get_group_list", "列出当前账号加入的 QQ 群，含 conversation_id。", cache),
   tool("get_group_info", "按群号查询群基本资料。", { ...group, ...cache }),
   tool("get_group_info_ex", "读取群扩展资料，保留 SnowLuma 的原生扩展字段。", { ...group, ...cache }),
   tool("get_group_detail_info", "查询群详情，具体可见字段取决于账号和上游版本。", { ...group, ...cache }),
@@ -193,10 +194,13 @@ const tools = [
     },
     { keys: ["id", "message_id"] },
   ),
-  tool("get_group_msg_history", "从上游查询可见的群历史，继续翻页时注意包含锚点。", { ...group, ...history }),
+  tool("get_group_msg_history", "从上游查询可见的群历史，含 conversation_id。继续翻页时注意包含锚点。", {
+    ...group,
+    ...history,
+  }),
   tool(
     "get_friend_msg_history",
-    "查询好友私聊历史。auto_reply 为 true 表示 QQ 自动回复，旧消息可能缺少该字段。",
+    "查询好友私聊历史，含 conversation_id。auto_reply 为 true 表示 QQ 自动回复，旧消息可能缺少该字段。",
     { ...user, ...history },
   ),
   tool("get_ptt_text", "按语音消息 ID 获取上游转写的 text，无需文件或 URL。", message),
@@ -396,7 +400,8 @@ export class SnowLumaTools {
       data.messages = asSelf(data.messages, this.config.selfId!);
     }
     const { action, receipt } = entry;
-    if (!receipt) return this.invoke(action, data);
+    if (!receipt)
+      return conversationResult(action, data, await this.invoke(action, data), this.config.selfId);
     const result = await this.receipts.execute(
       typeof key === "string" ? key : undefined,
       action,

@@ -8,7 +8,7 @@ import { prepareDir } from "./ipc.js";
 // directory is owner-only and checked independently of the file's mode.
 export function openPrivateDb(
   ctx: Context,
-  name: "authorization.sqlite" | "writes.sqlite" | "notifications.sqlite",
+  name: "authorization.sqlite" | "writes.sqlite" | "notifications.sqlite" | "listen.sqlite",
   schema: string,
 ) {
   prepareDir(ctx);

@@ -60,9 +60,9 @@ test("settings tools are conditional, strict per adapter, and agree with the adv
     );
     assert.deepEqual(
       tools.map((t) => t.name),
-      [getSettings, setSettings],
+      [getSettings, setSettings, "imdot_listen", "imdot_ack"],
     );
-    for (const tool of tools) {
+    for (const tool of tools.slice(0, 2)) {
       const read = tool.name === getSettings;
       const schema = tool.inputSchema;
       assert.equal(schema.type, "object");
@@ -148,7 +148,12 @@ test("preferences disclose only owner coverage, preserve native IDs, and honor d
   set(p, topic, "mentions_only", 2);
   assert.equal(p.mode(topic), "mentions_only");
   assert.equal(get(p, { platform: "telegram" }).overrides.length, 2);
-  assert.equal(get(p).overrides.length, 4);
+  assert.deepEqual(
+    get(p)
+      .overrides.map((o) => o.conversation_id)
+      .sort(),
+    ["snowluma:dm:77", "snowluma:group:77", "telegram:group:-77", "telegram:group:-77:thread:12"],
+  );
   assert.doesNotMatch(JSON.stringify(get(p)), /private|230|example|contains|owner@/);
   now += 2000;
   assert.equal(p.mode(topic), "muted");

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -107,4 +107,9 @@ if (process.env.IMDOT_TEST_TELEGRAM === "1" || process.argv[1]?.endsWith("/cli.j
   const state = fixture();
   state.updates = JSON.parse(process.env.IMDOT_TEST_TELEGRAM_UPDATES ?? "[]");
   state.webhook = process.env.IMDOT_TEST_TELEGRAM_WEBHOOK ?? "";
+  const queue = process.env.IMDOT_TEST_TELEGRAM_QUEUE;
+  if (queue)
+    state.respond = (method) => {
+      if (method === "getUpdates") state.updates = JSON.parse(readFileSync(queue, "utf8"));
+    };
 }

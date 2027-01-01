@@ -76,13 +76,13 @@ pnpm start
 
 - `ready` 要求已配置的平台连接全部就绪、已启用的事件服务已加载且没有待持久删除的订阅、已配置的邮件组件可接收任务。某个平台离线时，其他平台可继续工作。此检查不验证外部邮件送达、订阅是否匹配或远端 HTTPS 的可达性。
 - `snowluma.state` 和 `telegram.state` 分别显示连接状态。QQ 断开后按 1–30 秒退避重连。Telegram 遇到 429 时尊重上游等待时间，遇到已注册 webhook 时暂停轮询并定期复查。
-- 通知中心看 `notifications.delivery`。细粒度事件在单平台时看 `events`，双平台时看 `events.snowluma` 与 `events.telegram`。强制邮件看 `mandatory`。详细计数见[事件](webhooks.md)与[邮件](delivery.md)。
+- 通知中心看 `notifications.delivery` 和 [`notifications.listen`](listen.md)。启用通知中心时，监听恢复库无法打开会导致就绪检查失败。细粒度事件在单平台时看 `events`，双平台时看 `events.snowluma` 与 `events.telegram`。强制邮件看 `mandatory`。详细计数见[事件](webhooks.md)与[邮件](delivery.md)。
 - `calls` 只统计到达 daemon 的工具请求，包括已复用的回执。可查看 `succeeded`、`failed`、`pending`、并发峰值 `highWatermark` 和最近耗时 `lastDurationMs`。其中 `calls.oauth` 单独统计通过有效 OAuth 授权执行的成功和失败次数，方便区分远程调用与本机测试。计数随 daemon 重启归零，不保存工具名、参数或结果。
 - 正常 SIGINT / SIGTERM 会先停止接收新工具请求，给在途工具最多 5 秒返回回执，再给邮件和回调最多 8 秒并行排空。保留 socket 直到投递组件关闭。强制停止可能丢失内存任务。已在途的写请求、邮件或回调可能已生效，结果不明时请先查上游。
 
 ## 升级与回退
 
-升级时检查启动环境中已有的代理变量。保留需要的网关地址和直连例外，原有 `imdot.json` 可直接使用。请确认网关支持签名回调所需的 IP 隧道，并核对远程 WSS 与 SMTP 的出站路线。
+启用通知中心时，先阅读[会话监听的部署和回退步骤](listen.md#升级与验证)，尤其要留意新订阅的实例标识及未确认记录。升级时检查启动环境中已有的代理变量。保留需要的网关地址和直连例外，原有 `imdot.json` 可直接使用。请确认网关支持签名回调所需的 IP 隧道，并核对远程 WSS 与 SMTP 的出站路线。
 
 启用[长期 OAuth 授权](chatgpt.md#完成配对)时，请同时升级常驻进程、HTTP 前端和用于配对的 CLI。新版本读取旧授权时保留原有效期。旧版不识别长期授权，混用旧版进程或回退时可能将它清理，之后需重新配对。
 
