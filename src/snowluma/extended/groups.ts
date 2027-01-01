@@ -36,30 +36,30 @@ export const groupsActions = [
       src_id: z.uint32().optional().describe("分享来源标识，默认 73"),
       additional_param: clearable.optional().describe("附加分享参数，默认空字符串"),
     }),
-    { description: "返回可用于邀请加群或生成二维码的 url。" },
+    { description: "取加群邀请或二维码所用 url" },
   ),
   read("get_group_admin_settings", "查看群管理设置", z.strictObject(group), {
-    description: "查看加群方式与问答、搜索开关、机器人设置、成员权限及历史消息可见性。",
+    description: "查入群问答、加群方式、搜索、机器人、成员权限和历史可见性",
   }),
   read("get_group_tags", "查看群分类标签", z.strictObject({ group_class: groupClass }), {
-    description: "返回指定群分类下的 tags，每项含 id、name 和 type。",
+    description: "按群分类列标签 tags，含 id、name、type",
   }),
   write("add_group_tag", "添加群分类标签", "account", z.strictObject(tag), {
-    description: "向指定群分类添加资料标签，需有该分类的管理权限。",
+    description: "添加群分类标签，需该分类管理权限",
     receipt: z.null(),
   }),
   write("delete_group_tag", "移除群分类标签", "account", z.strictObject(tag), {
     ...destructive,
-    description: "按分类编号和标签名移除资料标签。先用 get_group_tags 核实名称。",
+    description: "按分类号和名称删标签，先用 get_group_tags 核实名称",
   }),
   read("get_group_admin_permissions", "查看群管理员权限", z.strictObject(admin), {
-    description: "查看撤回、移除成员、每日上限及接收验证消息的权限。null 表示未返回，上限 0 表示不限。",
+    description: "查撤回、移除成员、日限额及接收验证消息权限。null 未返回，限额 0 不限",
   }),
   read("get_group_shut_list", "查看群禁言列表", z.strictObject(group), {
-    description: "列出仍在禁言中的成员，含 QQ 号、昵称及禁言到期时间戳 shut_up_time（秒）。",
+    description: "列禁言成员 QQ 号、昵称及到期时间戳 shut_up_time（秒）",
   }),
   read("get_group_at_all_remain", "查看群内 @全体成员 余量", z.strictObject(group), {
-    description: "查看能否 @全体成员，以及本群和当前账号今天各自的剩余次数。",
+    description: "查能否 @全体及本群、本人今日剩余次数",
   }),
 
   write(
@@ -69,7 +69,7 @@ export const groupsActions = [
     z.strictObject({ ...member, reject_add_request: rejectAdd }),
     {
       ...destructive,
-      description: "将指定成员移出群聊。请先核实群号和成员 QQ 号。",
+      description: "移出群成员，先核对群号和 QQ 号",
     },
   ),
   write(
@@ -87,28 +87,28 @@ export const groupsActions = [
         .describe("要移出同一群聊的成员 QQ 号列表，1–100 人且不重复"),
       reject_add_request: rejectAdd,
     }),
-    { ...destructive, description: "一次移出多名成员，再次加群限制适用于名单中的所有人。" },
+    { ...destructive, description: "批量移出成员，重新入群限制适用于全名单" },
   ),
   write(
     "set_group_ban",
     "禁言或解除成员禁言",
     "group",
     z.strictObject({ ...member, duration: z.int().nonnegative().describe("禁言秒数，0 表示解除禁言") }),
-    { ...destructive, description: "对群内指定成员设置禁言时长或解除禁言。" },
+    { ...destructive, description: "按时长禁言群成员或解除禁言" },
   ),
   write(
     "set_group_whole_ban",
     "设置全员禁言",
     "group",
     z.strictObject({ ...group, enable: z.boolean().describe("true 开启全员禁言，false 解除") }),
-    { ...destructive, description: "修改整个群的禁言状态，请先核实群号和开关方向。" },
+    { ...destructive, description: "设置全群禁言，先核对群号和开关方向" },
   ),
   write(
     "set_group_admin",
     "设置群管理员身份",
     "group",
     z.strictObject({ ...member, enable: z.boolean().describe("true 授予管理员身份，false 撤销") }),
-    { ...destructive, description: "由群主任命或撤销指定成员的管理员身份。" },
+    { ...destructive, description: "由群主任命或撤销管理员" },
   ),
   write(
     "set_group_admin_permissions",
@@ -141,7 +141,7 @@ export const groupsActions = [
       }),
     {
       ...destructive,
-      description: "仅修改现有管理员的指定权限，至少提供一项。用 get_group_admin_permissions 回读核实。",
+      description: "修改现有管理员至少一项权限，用 get_group_admin_permissions 回读",
     },
   ),
   write(
@@ -149,7 +149,7 @@ export const groupsActions = [
     "设置管理员接收加群验证消息",
     "group",
     z.strictObject({ ...admin, enable: z.boolean().describe("true 接收加群验证消息，false 停止接收") }),
-    { ...destructive, description: "修改指定管理员接收加群验证消息的开关，保留其撤回和移除权限。" },
+    { ...destructive, description: "设置管理员是否接收加群验证消息，保留撤回和移除成员权限" },
   ),
 
   write(
@@ -162,7 +162,7 @@ export const groupsActions = [
       group_question: clearable.optional().describe("加群验证问题"),
       group_answer: clearable.optional().describe("加群验证答案"),
     }),
-    { ...destructive, description: "修改群的加入条件及相关验证问答，需显式指定加群方式。" },
+    { ...destructive, description: "设置加群条件和问答，须指定加群方式" },
   ),
   write(
     "set_group_search",
@@ -172,7 +172,7 @@ export const groupsActions = [
       no_finger_open: switchValue.optional().describe("群指纹或关键词搜索，0 开启，1 关闭"),
       no_code_finger_open: switchValue.optional().describe("按群号搜索，0 开启，1 关闭"),
     }),
-    { ...destructive, description: "更改他人能否搜索到该群，至少指定一种搜索方式。" },
+    { ...destructive, description: "更改群可搜索性，至少指定一种搜索方式" },
   ),
   write(
     "set_group_member_invite_policy",
@@ -184,14 +184,14 @@ export const groupsActions = [
         .enum(["disabled", "require_approval", "no_approval", "no_approval_under_100"])
         .describe("依次为禁止邀请、需审核、免审核、群人数不足 100 时免审核"),
     }),
-    { ...destructive, description: "设置普通成员能否邀请他人入群以及是否需要审核。" },
+    { ...destructive, description: "设置成员邀请权限及入群审核" },
   ),
   write(
     "set_group_new_member_history_visibility",
     "设置新成员历史消息可见性",
     "group",
     z.strictObject({ ...group, visible: z.boolean().describe("true 允许新成员查看历史消息，false 禁止") }),
-    { ...destructive, description: "修改新入群成员对群历史消息的查看权限，开启前请核实分享范围。" },
+    { ...destructive, description: "设置新成员能否看历史消息，开启前核实范围" },
   ),
   write(
     "set_group_member_permissions",
@@ -202,7 +202,7 @@ export const groupsActions = [
       allow_member_temporary_session: z.boolean().optional().describe("是否允许成员发起临时会话"),
       allow_member_create_group: z.boolean().optional().describe("是否允许成员创建群聊"),
     }),
-    { ...destructive, description: "仅群主可修改群成员权限，至少指定一项，未提供的权限保持原样。" },
+    { ...destructive, description: "仅群主可改成员权限。至少一项，未指定的不变" },
   ),
   write(
     "set_group_robot_add_option",
@@ -214,7 +214,7 @@ export const groupsActions = [
     }),
     {
       ...destructive,
-      description: "先用 get_group_admin_settings 核实机器人加群设置，再指定至少一项要修改的值。",
+      description: "先用 get_group_admin_settings 核实，再改至少一项机器人入群设置",
     },
   ),
 
@@ -223,38 +223,38 @@ export const groupsActions = [
     "修改群名片",
     "group",
     z.strictObject({ ...member, card: clearable.describe("新群名片，传空字符串清除") }),
-    { ...destructive, description: "设置或清除指定成员在本群显示的名片。" },
+    { ...destructive, description: "设置或清除成员群名片" },
   ),
   write(
     "set_group_name",
     "修改群名",
     "group",
     z.strictObject({ ...group, group_name: text().describe("群内显示的新名称，不能为空") }),
-    { ...destructive, description: "更改所有成员可见的群名。" },
+    { ...destructive, description: "修改全群可见的群名" },
   ),
   write("set_group_leave", "退出群聊", "group", z.strictObject(group), {
     ...destructive,
-    description: "当前登录账号将退出指定群聊，重新加入可能需要审核。请先确认群号。",
+    description: "本人退群，先确认群号。重新加入可能需审核",
   }),
   write(
     "set_group_special_title",
     "修改群专属头衔",
     "group",
     z.strictObject({ ...member, special_title: clearable.describe("成员的新专属头衔，可显式传空字符串") }),
-    { ...destructive, description: "修改指定成员在本群的专属头衔。" },
+    { ...destructive, description: "修改成员群专属头衔" },
   ),
   write("set_group_portrait", "更换群头像", "group", z.strictObject({ ...group, file: fileRef }), {
     ...destructive,
-    description: "用已上传的图片或小型 base64 图片替换当前群头像。",
+    description: "用已上传图片或小型 base64 图片换群头像",
   }),
 
   write("set_essence_msg", "设置群精华消息", "message", z.strictObject(message), {
-    description: "将当前账号可查到的一条群消息加入该群的精华列表。",
+    description: "将可查的群消息设为精华",
     receipt: z.null(),
   }),
   write("delete_essence_msg", "移除群精华消息", "message", z.strictObject(message), {
     ...destructive,
-    description: "从群精华列表移除指定消息，原消息保留。",
+    description: "移除群精华，保留原消息",
   }),
   write(
     "set_group_reaction",
@@ -267,30 +267,30 @@ export const groupsActions = [
       is_set: z.boolean().optional().describe("true 添加表态，false 取消，默认 true"),
     }),
     {
-      description: "对一条群消息添加或取消表情回应。原消息须有可核实的 QQ 消息序号。",
+      description: "添加或取消群表态，须能核实原消息序号",
       idempotent: true,
       receipt: z.null(),
     },
   ),
   write("set_group_sign", "群签到", "group", z.strictObject(group), {
-    description: "以当前账号在指定群签到，和 send_group_sign 只需调用一个。",
+    description: "群签到。与 send_group_sign 二选一",
     receipt: signReceipt,
   }),
   write("send_group_sign", "群签到（别名）", "group", z.strictObject(group), {
-    description: "set_group_sign 的别名，以当前账号在指定群签到，请勿重复调用。",
+    description: "群签到。set_group_sign 的别名，勿重复调用",
     receipt: signReceipt,
   }),
   write("set_group_todo", "设置群待办", "group", z.strictObject(todo), {
-    description: "将本群一条有可核实 QQ 消息序号的消息设为群待办。",
+    description: "设置群待办，须能核实消息序号",
     receipt: z.null(),
   }),
   write("complete_group_todo", "完成群待办", "group", z.strictObject(todo), {
     ...destructive,
-    description: "将本群指定消息对应的待办标记为已完成。",
+    description: "完成指定消息的群待办",
   }),
   write("cancel_group_todo", "取消群待办", "group", z.strictObject(todo), {
     ...destructive,
-    description: "取消本群指定消息上的群待办，先核实群号和原消息。",
+    description: "取消群待办，先核实群号和原消息",
   }),
 
   write(
@@ -330,7 +330,7 @@ export const groupsActions = [
       }),
     {
       ...destructive,
-      description: "向指定群发布普通公告或新成员公告。默认不置顶、不弹窗、不引导改名、不要求确认。",
+      description: "发布普通或新成员公告。默认不置顶、不弹窗、不引导改名、不要求确认",
     },
   ),
   write(
@@ -348,6 +348,6 @@ export const groupsActions = [
         "fid 和 notice_id 必须二选一",
       )
       .meta({ oneOf: [{ required: ["fid"] }, { required: ["notice_id"] }] }),
-    { ...destructive, description: "从指定群删除一条公告。请先用 _get_group_notice 核实目标公告。" },
+    { ...destructive, description: "先用 _get_group_notice 核实，再删除群公告" },
   ),
 ] as const;

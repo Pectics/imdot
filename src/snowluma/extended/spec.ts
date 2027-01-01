@@ -31,8 +31,8 @@ export function write<const N extends string>(
   return { action, title, schema, options, access: "write" as const, scope };
 }
 
-export const groupId = qqId.describe("目标群号");
-export const userId = qqId.describe("目标 QQ 号");
+export const groupId = qqId.describe("群号");
+export const userId = qqId.describe("QQ 号");
 export const msgId = messageId.meta({ not: { const: 0 } }).describe("非零 32 位消息 ID，保留负号");
 export const text = (max = 4096) =>
   z
@@ -53,8 +53,8 @@ export const fileRef = z
   .regex(
     /^(?:upload:\/\/[A-Za-z0-9_-]{24,64}|base64:\/\/(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=))$/,
   )
-  .describe("来自本次上传的 upload:// 引用，或 base64:// 编码的小文件。不要传入主机路径或下载网址");
+  .describe("本次 upload:// 或小文件 base64://，禁用路径和网址");
 export const uploaded = z
   .string()
   .regex(/^upload:\/\/[A-Za-z0-9_-]{24,64}$/)
-  .describe("本次运行中 upload_file_stream 返回的 upload:// 引用");
+  .describe("本次 upload_file_stream 的 upload:// 引用");

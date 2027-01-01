@@ -4,7 +4,7 @@ import { excerpt } from "../notifications/display.js";
 import type { TelegramEvent } from "./events.js";
 import { channel, type OwnerRules, type Coverage, type Mode } from "../notifications/policy.js";
 
-const topic = z.int32().positive().optional().describe("指定话题或线程。省略时设置整个会话");
+const topic = z.int32().positive().optional().describe("话题或线程，省略指整个会话");
 const chat = channel(
   "telegram",
   z.strictObject({

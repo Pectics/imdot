@@ -86,7 +86,10 @@ test("discovery exposes closed inputs, signed message IDs and exclusive alternat
   for (const tool of all) {
     assert.equal(tool.inputSchema.type, "object");
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
-    assert.ok(tool.description.includes("SnowLuma"));
+    assert.match(tool.name, /^snowluma_/);
+    assert.match(tool.title, /^QQ · /);
+    assert.ok(tool.description.trim());
+    assert.doesNotMatch(tool.description, /^SnowLuma · /);
     assert.equal(tool.annotations.openWorldHint, true);
     for (const [name, field] of Object.entries(tool.inputSchema.properties)) {
       assert.ok(field.description, tool.name + "." + name);
