@@ -14,6 +14,7 @@ import {
 import { join } from "node:path";
 import { z } from "zod";
 import { PublicError } from "../errors.js";
+import { notificationRule } from "../notifications/event.js";
 import { telegramRuleSchema } from "../telegram/events.js";
 import { qqId, ruleSchema } from "../snowluma/filters.js";
 import { signingSecret, subscriptionId } from "./protocol.js";
@@ -21,11 +22,11 @@ import { SubscriptionError } from "./diagnostics.js";
 
 export const grantId = z.string().regex(/^[\w-]{43}$/);
 const stored = z.strictObject({
-  owner: qqId,
+  owner: z.union([qqId, z.string().regex(/^notification:[0-9a-f]{64}$/)]),
   grant: grantId.optional(),
   id: z.string(),
   url: z.string().min(1).max(4096),
-  rule: z.union([ruleSchema, telegramRuleSchema]),
+  rule: z.union([ruleSchema, telegramRuleSchema, notificationRule]),
   secret: signingSecret,
   expires: z.int().positive(),
   previous: z.strictObject({ secret: signingSecret, until: z.int().positive() }).optional(),
@@ -41,7 +42,7 @@ export class SubscriptionStore {
 
   constructor(
     dir: string,
-    private readonly owner: number,
+    private readonly owner: Subscription["owner"],
     private readonly telegram = false,
   ) {
     const namespace = createHash("sha256")
@@ -73,7 +74,7 @@ export class SubscriptionStore {
       for (const row of rows) {
         if (
           row.owner !== owner ||
-          this.telegram !== "telegram" in row.rule ||
+          !this.accepts(row.rule) ||
           subscriptionId(owner, row.url, row.rule) !== row.id ||
           this.records.has(row.id)
         )
@@ -83,6 +84,12 @@ export class SubscriptionStore {
     } catch {
       throw new PublicError("无法读取订阅文件，请检查 .imdot 中的 JSON、所有者及 0600 权限。原文件已保留。");
     }
+  }
+
+  accepts(rule: Subscription["rule"]) {
+    if (typeof this.owner === "string") return "notification" in rule;
+    if ("notification" in rule) return false;
+    return this.telegram ? "telegram" in rule : !("telegram" in rule);
   }
 
   get size() {
@@ -101,7 +108,7 @@ export class SubscriptionStore {
   set(row: Subscription) {
     if (
       row.owner !== this.owner ||
-      this.telegram !== "telegram" in row.rule ||
+      !this.accepts(row.rule) ||
       (!this.records.has(row.id) && this.records.size >= MAX)
     ) {
       throw new SubscriptionError("store_limit", "订阅账号不符或订阅已满（最多 128 条）。");

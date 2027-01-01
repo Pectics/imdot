@@ -58,7 +58,7 @@ export function consent(
     imdot
   </header>
   <h1>允许 ChatGPT 连接？</h1>
-  <p>请只批准自己发起的连接。ChatGPT 可使用你在终端核准的读取、写入和事件订阅权限。${notifications ? "它还可以查询和调整 Dot 的免打扰设置，无法更改所有者的强制通知规则。" : ""}</p>
+  <p>请只批准自己发起的连接。ChatGPT 可使用你在终端核准的读取、写入和事件订阅权限。${notifications ? "它还可以订阅通知中心的入站通知并管理会话免打扰。强制邮件规则由所有者独立管理。" : ""}</p>
   <form action="/oauth/consent" method="post">
     <input type="hidden" name="nonce" value="${nonce}">
     <label for="pair">一次性配对码</label>

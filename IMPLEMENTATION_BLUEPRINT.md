@@ -80,15 +80,15 @@ MCP Events 是提供给 Agent 自主管理的外部事件感知能力。
 
 Agent 可以根据自身需要建立、调整或取消事件订阅。
 
-MCP Events 与 Mandatory Notifications 相互独立，允许同一事件同时触发两条通知链路。
+精细任务可直接订阅 QQ、Telegram 的原生事件。每条订阅按平台原生条件独立匹配，保留平台身份和字段语义。
 
-如果长期出现重复通知，应由 Agent 根据自身需求调整 MCP Events 订阅规则，imdot 不主动干预两套机制的语义。
+### 2.6 通知中心
 
-### 2.6 自主通知兼容方案
+日常提醒通过 [`imdot.notification`](docs/notifications.md) 统一订阅。所有者选择平台，Dot 订阅一次即可接收这些平台上所有会话的入站通知。新会话默认可达。Dot 通过 `imdot_get_notification_settings` 和 `imdot_set_notification_settings` 查询及调整会话免打扰。
 
-在客户端暂时无法使用 MCP Events 时，所有者可按平台启用[自主邮件通知](docs/notifications.md)。启用后默认接收已接入的全部会话，Dot 可通过 `imdot_get_notification_settings` 和 `imdot_set_notification_settings` 查询和修改单个会话的免打扰偏好。
+各 IM Adapter 独立解释会话、提及、回复和优先级。每个通知中心订阅对通过会话规则的每条入站事件独立排队，复用 MCP Events 的签名、挑战、授权与投递机制。
 
-各 IM Adapter 独立解释会话、提及、回复和通知优先级。自主通知共用一个跨平台聚合器，按平台、会话折叠预览。频率自动调节，Dot 不管理发件参数。Mandatory 使用独立队列和原格式。三条路径分别处理同一原生事件，互相不会取消投递。
+同一原生事件可以同时命中通知中心、细粒度订阅和 Mandatory 规则。三条路径独立排队。Dot 通过会话偏好和订阅条件控制前两条路径，所有者通过独立的强制邮件规则确保必要的投递尝试。
 
 ## 3. 数据与存储原则
 
@@ -137,7 +137,7 @@ imdot 默认不承担 IM 聊天记录的归档、镜像或同步职责。
 
 ### Stage 3 ― Notifications
 实现 Mandatory Notification Rules、Email Notification Adapter 及 Agent 自主管理的 MCP Events。
-验证两条通知链路能够独立工作。
+验证通知中心、细粒度订阅和强制邮件独立工作及同时命中的行为。
 
 ### Stage 4 ― Installation Experience
 完善交互式安装、配置教程、连接测试及部署文档，使普通用户能够独立完成接入。

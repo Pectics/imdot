@@ -19,13 +19,9 @@ export function excerpt(value: unknown, limit: number): string | undefined {
   return value.length > 512 ? text + "…" : text;
 }
 
-export function named(name: string | undefined, id: string) {
-  return name ? JSON.stringify(name) + "（" + id + "）" : id;
-}
-
 export const defaultTimeZone = "Asia/Shanghai";
 
-export function digestTime(timeZone = defaultTimeZone) {
+export function notificationTime(timeZone = defaultTimeZone) {
   const formatter = new Intl.DateTimeFormat("en-CA", {
     timeZone,
     year: "numeric",
@@ -39,11 +35,11 @@ export function digestTime(timeZone = defaultTimeZone) {
   });
   return (timestamp: string) => {
     const ms = Date.parse(timestamp);
-    if (!Number.isFinite(ms)) return { date: "", zone: "", time: "时间未知" };
+    if (!Number.isFinite(ms)) return "时间未知";
     const parts = Object.fromEntries(formatter.formatToParts(ms).map(({ type, value }) => [type, value]));
     const date = `${parts.year}-${parts.month}-${parts.day}`;
     const time = `${parts.hour}:${parts.minute}:${parts.second}`;
     const zone = parts.timeZoneName!.replace("GMT", "UTC");
-    return { date, time, zone };
+    return [date, time, zone].join(" ");
   };
 }

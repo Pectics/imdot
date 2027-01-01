@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { notificationEmail, type Context, type NotificationPlatform } from "../config.js";
+import { notificationAccount, type Context, type NotificationPlatform } from "../config.js";
 import { PublicError } from "../errors.js";
 import { openPrivateDb } from "../private-db.js";
 import { qqCoverage } from "../snowluma/notifications.js";
@@ -24,8 +24,8 @@ function parent(address: Address): Address | undefined {
     return { platform: "telegram", target: { chat_id: address.target.chat_id } };
 }
 
-// The daemon is the sole writer. Persist a change before publishing it to the
-// hot path. A broken database must not accidentally unmute every conversation.
+// The daemon persists each setting before publishing it to the hot path.
+// A broken database must not accidentally unmute every conversation.
 export class NotificationPreferences {
   private readonly db: DatabaseSync;
   private readonly overrides = new Map<string, Override>();
@@ -34,8 +34,7 @@ export class NotificationPreferences {
 
   constructor(private readonly ctx: Context) {
     const { config } = ctx;
-    const email = notificationEmail(config);
-    if (!config.notifications || !email) throw new PublicError("未启用自主通知。");
+    if (!config.notifications) throw new PublicError("未启用自主通知。");
     this.platforms = config.notifications.platforms;
     let db: DatabaseSync | undefined;
     try {
@@ -47,16 +46,26 @@ export class NotificationPreferences {
           owner TEXT NOT NULL, target TEXT NOT NULL, mode TEXT NOT NULL,
           expires INTEGER, PRIMARY KEY(owner,target)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS account_preferences(owner TEXT PRIMARY KEY) STRICT;
       `,
       );
       this.db = db;
+      db.exec("BEGIN IMMEDIATE");
       db.prepare("DELETE FROM preferences WHERE expires<=?").run(Date.now());
       const load = db.prepare("SELECT target,mode,expires FROM preferences WHERE owner=? LIMIT ?");
       for (const platform of this.platforms) {
-        const account = platform === "snowluma" ? config.snowluma!.selfId : config.telegram!.botId;
+        const account = notificationAccount(config, platform);
         const owner = createHash("sha256")
-          .update(JSON.stringify([platform, account, email.dot.toLowerCase()]))
+          .update(JSON.stringify([platform, account]))
           .digest("hex");
+        // Seed each account exactly once. A restored or expired override must
+        // stay cleared even when the owner later changes the mail recipient.
+        const first = db.prepare("INSERT OR IGNORE INTO account_preferences(owner) VALUES(?)").run(owner);
+        const previous = ctx.previousOwners[platform];
+        if (first.changes && previous)
+          db.prepare(
+            "INSERT OR IGNORE INTO preferences(owner,target,mode,expires) SELECT ?,target,mode,expires FROM preferences WHERE owner=?",
+          ).run(owner, previous);
         this.identities.set(platform, owner);
         const rows = load.all(owner, capacity + 1);
         if (rows.length > capacity) throw unavailable();
@@ -77,6 +86,7 @@ export class NotificationPreferences {
           this.overrides.set(addressKey(change), { address: change, mode: change.mode, expires });
         }
       }
+      db.exec("COMMIT");
     } catch {
       db?.close();
       throw unavailable();
@@ -157,12 +167,11 @@ export class NotificationPreferences {
     }
   }
 
-  call(params: unknown, changed?: (address: Address) => void): Record<string, unknown> {
+  call(params: unknown): Record<string, unknown> {
     const request = parseSettings(this.platforms, params);
     const now = Date.now();
     if (request.change) {
       this.save(request.change, now);
-      changed?.(request.change);
       return this.describe(request.change, now);
     }
     if (request.address) return this.describe(request.address, now);
@@ -174,6 +183,6 @@ export class NotificationPreferences {
   }
 
   close() {
-    this.db.close();
+    if (this.db.isOpen) this.db.close();
   }
 }

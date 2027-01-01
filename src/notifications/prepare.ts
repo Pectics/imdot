@@ -7,8 +7,8 @@ import { forwardNodes } from "../snowluma/preview.js";
 import type { TelegramConnection } from "../telegram/connection.js";
 import { thumbnail } from "./thumbnail.js";
 import { excerpt } from "./display.js";
-import type { DigestView } from "./digest.js";
-import { render } from "./render.js";
+import { notificationData } from "./event.js";
+import { render, type Card, type PreviewImage } from "./render.js";
 
 export type PreviewSources = {
   qq?: Pick<SnowLumaConnection, "readPreview">;
@@ -53,97 +53,50 @@ async function run(jobs: Job[], parent: AbortSignal) {
   }
 }
 
-function mediaJobs(view: DigestView, config: Config, sources: PreviewSources) {
-  const candidates: { index: number; urgent: boolean; mentioned: boolean; load: Job }[] = [];
-  const cached = !!config.snowluma && granted(config.snowluma, "download_file_image_stream");
-  for (const group of view.groups) {
-    for (const chat of group.chats) {
-      for (const item of chat.items) {
-        const refs = item.media;
-        // Keep signed URLs out of the view retained by the waiting mail queue.
-        delete item.media;
-        if (!config.notifications?.includeMedia || !refs) continue;
-        for (const [index, ref] of refs.entries()) {
-          if (ref.platform !== group.platform) continue;
-          if (ref.platform === "snowluma" && !ref.imageUrl && !ref.videoUrl && (!cached || !sources.qq))
-            continue;
-          if (ref.platform === "telegram" && !sources.telegram) continue;
-          candidates.push({
-            index,
-            urgent: item.urgent,
-            mentioned: !!item.mentioned,
-            async load(signal) {
-              let content: Buffer | undefined;
-              if (ref.platform === "telegram") {
-                const bytes = await sources.telegram?.readPreview(ref.fileId, signal);
-                if (bytes) content = await thumbnail(bytes, false, signal);
-              } else content = await qqThumbnail(ref, cached ? sources.qq : undefined, signal);
-              if (!signal.aborted && content) item.thumbnails[index] = { type: ref.type, content };
-            },
-          });
-        }
-      }
-    }
-  }
-  // Give each message a first preview before filling an album. Mentions
-  // win ties. Completion order never changes attachment order in the mail.
-  return candidates
-    .sort(
-      (a, b) =>
-        a.index - b.index || Number(b.mentioned) - Number(a.mentioned) || Number(b.urgent) - Number(a.urgent),
-    )
-    .slice(0, 4)
-    .map((c) => c.load);
-}
-
-export function prepareDigest(
-  view: DigestView,
+// Each queue worker enriches its own copy. Retries reuse the resulting body.
+export function prepareNotification(
+  source: Card,
   config: Config,
   sources: PreviewSources,
   stats: { rendered: number; unavailable: number },
 ) {
-  const forwards: Job[] = [];
-  const names: Job[] = [];
-  const media = mediaJobs(view, config, sources);
-  const qq = sources.qq;
-  function lookup(jobs: Job[], query: PreviewQuery, apply: (result: unknown) => void) {
-    if (!qq || !config.snowluma || !granted(config.snowluma, query.action) || jobs.length >= 4) return;
-    jobs.push(async (signal) => {
-      const value = await qq.readPreview(query, signal);
-      if (!signal.aborted) apply(value);
-    });
-  }
+  return async (signal: AbortSignal) => {
+    signal.throwIfAborted();
+    const card = { ...source };
+    const jobs: Job[] = [];
+    const images: PreviewImage[] = [];
+    const qq = sources.qq;
+    function lookup(query: PreviewQuery, apply: (result: unknown) => void) {
+      if (!qq || !config.snowluma || !granted(config.snowluma, query.action)) return;
+      jobs.push(async (signal) => {
+        const value = await qq.readPreview(query, signal);
+        if (!signal.aborted) apply(value);
+      });
+    }
 
-  for (const group of view.groups) {
-    if (group.platform !== "snowluma") continue;
-    for (const chat of group.chats) {
-      const first = chat.items[0]!;
-      const group_id = first.qq?.group_id;
-      if (group_id && !chat.items.some((item) => item.chatName)) {
-        lookup(names, { action: "get_group_info", group_id }, (value) => {
-          const data = groupInfo.safeParse(value).data;
-          if (data?.group_id === group_id) first.chatName = excerpt(data.group_name, 40);
+    if (card.platform === "snowluma" && config.notifications?.includeText) {
+      const forward = card.forward;
+      if (forward?.id && !forward.lines.length) {
+        lookup({ action: "get_forward_msg", id: forward.id }, (value) => {
+          const preview = forwardNodes(forwardInfo.safeParse(value).data?.messages);
+          if (preview)
+            card.forward = {
+              ...preview,
+              title: forward.title ?? preview.title,
+              count: forward.count ?? preview.count,
+            };
         });
       }
-      const users = new Set<number>();
-      for (const item of chat.items) {
-        const card = item.forward;
-        if (card?.id && !card.lines.length) {
-          lookup(forwards, { action: "get_forward_msg", id: card.id }, (value) => {
-            const preview = forwardNodes(forwardInfo.safeParse(value).data?.messages);
-            if (preview)
-              item.forward = {
-                ...preview,
-                title: card.title ?? preview.title,
-                count: card.count ?? preview.count,
-              };
-          });
-        }
-        const user_id = item.qq?.user_id;
-        if (!user_id || users.has(user_id) || (group_id ? item.author?.name : item.chatName)) continue;
-        users.add(user_id);
+      const group_id = "group_id" in card.target ? card.target.group_id : undefined;
+      if (group_id && !card.chatName) {
+        lookup({ action: "get_group_info", group_id }, (value) => {
+          const data = groupInfo.safeParse(value).data;
+          if (data?.group_id === group_id) card.chatName = excerpt(data.group_name, 40);
+        });
+      }
+      const user_id = card.senderId;
+      if (user_id && !(group_id ? card.senderName : card.chatName)) {
         lookup(
-          names,
           group_id
             ? { action: "get_group_member_info", group_id, user_id }
             : { action: "get_stranger_info", user_id },
@@ -151,26 +104,38 @@ export function prepareDigest(
             const data = userInfo.safeParse(value).data;
             if (data?.user_id !== user_id || data.group_id !== group_id) return;
             const name = (group_id && excerpt(data.card, 32)) || excerpt(data.nickname, 32);
-            if (!name) return;
-            for (const peer of chat.items) {
-              if (peer.qq?.user_id !== user_id) continue;
-              if (peer.author) peer.author.name ??= name;
-              else if (!group_id) peer.chatName ??= name;
-            }
+            if (group_id) card.senderName = name;
+            else card.chatName = name;
           },
         );
       }
     }
-  }
 
-  const jobs = [...forwards, ...media, ...names];
-  if (jobs.length)
-    return async (signal: AbortSignal) => {
-      await run(jobs, signal);
-      const content = render(view);
-      const rendered = content.rich?.images.length ?? 0;
-      stats.rendered += rendered;
-      stats.unavailable += media.length - rendered;
-      return content;
-    };
+    let requested = 0;
+    if (config.notifications?.includeMedia && card.media) {
+      const cached = !!config.snowluma && granted(config.snowluma, "download_file_image_stream");
+      for (const ref of card.media) {
+        if (requested >= 4) break;
+        if (ref.platform !== card.platform) continue;
+        if (ref.platform === "snowluma" && !ref.imageUrl && !ref.videoUrl && (!cached || !qq)) continue;
+        if (ref.platform === "telegram" && !sources.telegram) continue;
+        const index = requested++;
+        jobs.push(async (signal) => {
+          let content: Buffer | undefined;
+          if (ref.platform === "telegram") {
+            const bytes = await sources.telegram?.readPreview(ref.fileId, signal);
+            if (bytes) content = await thumbnail(bytes, false, signal);
+          } else content = await qqThumbnail(ref, cached ? qq : undefined, signal);
+          if (!signal.aborted && content) images[index] = { type: ref.type, content };
+        });
+      }
+    }
+    if (jobs.length) await run(jobs, signal);
+    signal.throwIfAborted();
+    const data = notificationData.parse(render(card, images));
+    const rendered = data.groups[0]!.chats[0]!.items[0]!.thumbnails?.length ?? 0;
+    stats.rendered += rendered;
+    stats.unavailable += requested - rendered;
+    return data;
+  };
 }

@@ -2,14 +2,14 @@
 
 Dot 通过 `events/list` 发现事件，用 `events/subscribe` 订阅。imdot 为每条命中的订阅分别安排签名 HTTPS POST。同一事件可以命中多条订阅，也可同时触发[所有者邮件](delivery.md)。回调故障、订阅取消和 OAuth 授权撤销都不会关闭邮件通道。
 
-可订阅的字段见 [SnowLuma 消息](reference.md)、[QQ 通知](notices.md)和 [Telegram 事件](telegram-events.md)。回调地址和签名密钥由客户端提供，请勿将它们粘贴到聊天、工单或日志中。
+日常提醒可订阅 [`imdot.notification`](notifications.md)，传空对象并通过通知工具调整会话偏好。细粒度筛选字段见 [SnowLuma 消息](reference.md)、[QQ 通知](notices.md)和 [Telegram 事件](telegram-events.md)。回调地址和签名密钥由客户端提供，请勿将它们粘贴到聊天、工单或日志中。
 
 ## 创建、续期与取消
 
-1. 提交事件名 `name`、筛选条件 `arguments` 和 `delivery`。后者包含 `mode: "webhook"`、`url` 及 `secret`。密钥格式为 `whsec_` 加上 24–64 字节密钥的标准 Base64 编码。平台账号必须在线。
-2. imdot 检查 HTTPS、配置的 `callbackHosts`、公网地址和 TLS 证书。配置了主机名单时须完整匹配主机名。每次连接都检查目标地址，DNS 混有私网或保留地址时整次拒绝，不跟随重定向。经[出站代理](deployment.md#出站代理)时，CONNECT 使用本次校验过的公网 IP 和端口，隧道内保留原始 Host、TLS SNI 和证书身份校验。
+1. 提交事件名 `name`、筛选条件 `arguments` 和 `delivery`。后者包含 `mode: "webhook"`、`url` 及 `secret`。密钥格式为 `whsec_` 加上 24–64 字节密钥的标准 Base64 编码。细粒度事件需对应账号在线。通知中心需要至少一个已选账号在线，只接收已核验的在线来源。
+2. imdot 检查 HTTPS、配置的 `callbackHosts`、公网地址和 TLS 证书。配置了主机名单时须完整匹配主机名。通知中心回调需满足所有选中平台的名单。每次连接都检查目标地址，DNS 混有私网或保留地址时整次拒绝，不跟随重定向。经[出站代理](deployment.md#出站代理)时，CONNECT 使用本次校验过的公网 IP 和端口，隧道内保留原始 Host、TLS SNI 和证书身份校验。
 3. 接收端先验证签名。收到 `type` 为 `verification` 的 JSON 时，以 2xx 返回带相同 `challenge` 字符串的 JSON 对象，响应体不超过 4096 字节。同一平台账号、回调地址和授权可共享正在进行的挑战，验证成功后缓存 5 分钟。验证失败时检查错误码 `-32015` 的 `data.reason`。
-4. 同一平台账号、事件名、回调地址和相同条件对应同一订阅 ID。重复订阅可续期，默认 24 小时，最长 7 天，另受 OAuth 授权本身的剩余期限约束。长期 OAuth 授权下仍需在 `refreshBefore` 前刷新事件订阅。轮换模式按整个授权期限计算，不受单枚访问令牌的一小时限制。每个平台账号最多保留 128 条订阅，挂起的订阅也占用名额。
+4. 同一平台账号、事件名、回调地址和相同条件对应同一订阅 ID。重复订阅可续期，默认 24 小时，最长 7 天，另受 OAuth 授权本身的剩余期限约束。长期 OAuth 授权下仍需在 `refreshBefore` 前刷新事件订阅。轮换模式按整个授权期限计算，不受单枚访问令牌的一小时限制。每个平台账号和通知中心各自最多保留 128 条订阅，挂起的订阅也占用名额。
 5. 取消时向 `events/unsubscribe` 提交原事件名和条件，`delivery` 只需原始 `url`，兼容旧客户端发送的 `mode: "webhook"`。不要再附带签名密钥。可重复取消。取消会终止该订阅未完成的验证与刷新、移除排队及退避任务，并请求中止在途投递。已经送达的请求无法撤回。更换筛选条件或地址时，请另外取消旧订阅。
 
 OAuth 订阅只额外保存授权记录 ID。daemon 在订阅验证前后、匹配事件和每次尝试发送前检查授权。授权失效或暂时无法读取时，记录保留至到期或取消，期间跳过的事件不会补发。重新授权后可用同一订阅参数刷新。切换授权会隔离验证缓存、旧队列和旧签名密钥。原有未绑定 OAuth 的订阅仍按原方式运行。
@@ -27,20 +27,20 @@ OAuth 订阅只额外保存授权记录 ID。daemon 在订阅验证前后、匹�
 | HTTP 410、413 | [仅结束本次投递](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx#webhook-event-delivery)，不会删除订阅，其他事件继续投递 |
 | 其他非 2xx、跳转、地址被拦截、请求过大 | 本次投递失败，不自动重试 |
 
-每个平台账号有独立的内存队列。不同订阅轮流获得发送机会，总并发上限为 8，同一回调地址最多占 4 个。退避中的任务释放并发位。待发送和退避合计上限 1024，另有最多 8 个在途请求。满载时，如果新任务所属订阅的积压明显较少，会从积压最多的订阅中丢弃一个等待项，否则丢弃新任务。两种情况均计入 `dropped` 和 `failed`。并发和重试可能改变到达顺序。
+每个平台账号和通知中心各有独立的内存队列。不同订阅轮流获得发送机会，总并发上限为 8，同一回调地址最多占 4 个。退避中的任务释放并发位。待发送和退避合计上限 1024，另有最多 8 个在途请求。满载时，如果新任务所属订阅的积压明显较少，会从积压最多的订阅中丢弃一个等待项，否则丢弃新任务。两种情况均计入 `dropped` 和 `failed`。并发和重试可能改变到达顺序。
 
 ## 订阅诊断
 
 在服务所在机器运行 `pnpm run status`。合并启动时，`httpRequests["events/subscribe"]` 和 `httpRequests["events/unsubscribe"]` 各自记录最近一次完成的已鉴权 HTTP 请求。`lastStatus` 是 HTTP 状态码，`lastRpc.outcome` 从实际返回的 JSON-RPC 响应读取，取值为 `success`、`error` 或 `unknown`（没有可识别的响应）。HTTP 200 仍可能有 `lastRpc.code` 和 `lastRpc.reason`。
 
-`subscriptionChanges` 汇总常驻进程收到的变更，适用于合并启动、独立前端和 stdio。`subscribe` 和 `unsubscribe` 分别统计进行中的 `pending`、成功的 `succeeded` 和失败的 `failed`。`recent` 按完成顺序保留最近 16 条，`at` 为完成时间，`durationMs` 为处理耗时。合并启动时用 `httpSeq` 关联同一次 HTTP 请求。SDK 在分派前拒绝请求时，只有 HTTP 记录。
+`subscriptionChanges` 汇总常驻进程收到的变更，`platform` 为 `imdot` 时对应通知中心，其余为 `snowluma` 或 `telegram`。诊断适用于合并启动、独立前端和 stdio。`subscribe` 和 `unsubscribe` 分别统计进行中的 `pending`、成功的 `succeeded` 和失败的 `failed`。`recent` 按完成顺序保留最近 16 条，`at` 为完成时间，`durationMs` 为处理耗时。合并启动时用 `httpSeq` 关联同一次 HTTP 请求。SDK 在分派前拒绝请求时，只有 HTTP 记录。
 
 | 观察结果 | 含义 |
 | --- | --- |
 | `outcome: "success"`，`effect` 为 `created` 或 `renewed` | 新订阅或续期已写盘。仅挑战通过还无法确认保存成功 |
 | 取消的 `effect` 为 `removed` | 已删除持久化记录。`previousSubscribe` 指向同一授权下最近一次成功订阅或续期的 `seq`。重启后恢复的记录可能没有这个序号 |
 | 取消的 `effect` 为 `not_found` 或 `cancelled_pending` | 前者没有匹配项，重复取消仍返回成功。后者中止了尚未写盘的变更 |
-| `outcome: "error"`，`effect` 为 `unchanged` 或 `removal_pending` | 前者没有提交本次变更。后者已停发，删除尚未写盘，需检查 `events.pendingRemovals` |
+| `outcome: "error"`，`effect` 为 `unchanged` 或 `removal_pending` | 前者没有提交本次变更。后者已停发，删除尚未写盘，需检查对应队列的 `pendingRemovals` |
 | `code` 为 `-32602` | 看 `reason` 区分事件名、筛选条件、投递参数、签名密钥格式、其他选项及未启用的平台 |
 | `code` 为 `-32015` | 对照 `reason` 和 `challenge`，定位 URL 校验、地址策略、连接、超时或挑战应答问题 |
 | `reason` 为 `grant_inactive`、`platform_offline`、`store_unavailable`、`store_limit` 或 `store_write_failed` | 分别检查授权、平台连接、订阅文件可读性、账号及容量限制、目录权限及剩余空间 |
@@ -58,7 +58,7 @@ OAuth 订阅只额外保存授权记录 ID。daemon 在订阅验证前后、匹�
 
 ## 排查未收到事件
 
-执行 `pnpm run status`。仅配置一个平台时查看 `events`，同时配置两个平台时分别查看 `events.snowluma` 和 `events.telegram`。先确认平台连接正常，再查看以下字段。计数自本次 daemon 启动起累计。
+执行 `pnpm run status`。通知中心查看 `notifications.delivery`。细粒度事件只配置一个平台时查看 `events`，同时配置两个平台时分别查看 `events.snowluma` 和 `events.telegram`。先确认平台连接正常，再查看以下字段。计数自本次 daemon 启动起累计。
 
 | 字段 | 如何判断 |
 | --- | --- |

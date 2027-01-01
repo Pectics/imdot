@@ -1,22 +1,57 @@
-import { decoderAvailable } from "./thumbnail.js";
-import { digestIncludesText, notificationEmail, type Context } from "../config.js";
-import { mailQueue, outgoingMail, type MandatoryEmail } from "../email.js";
-import type { IncomingEvent } from "../events/routing.js";
-import type { MailQueue } from "../mail-queue.js";
+import { createHash } from "node:crypto";
+import {
+  notificationAccount,
+  notificationScope,
+  type Context,
+  type NotificationPlatform,
+} from "../config.js";
+import { PublicError } from "../errors.js";
+import { sourceName, type IncomingEvent } from "../events/routing.js";
+import { McpEvents } from "../events/service.js";
+import type { Post } from "../events/webhook.js";
 import { OwnGroupMessages, qqNotification } from "../snowluma/notifications.js";
 import { mentionsBot, telegramNotification } from "../telegram/notifications.js";
-import { defaultTimeZone } from "./display.js";
-import { NotificationDigest } from "./digest.js";
-import { prepareDigest, type PreviewSources } from "./prepare.js";
+import { decoderAvailable } from "./thumbnail.js";
+import { defaultTimeZone, notificationTime } from "./display.js";
+import { prepareNotification, type PreviewSources } from "./prepare.js";
 import { NotificationPreferences } from "./preferences.js";
-import type { Address } from "./tools.js";
 
-// One digest across all enabled adapters. This service never submits a native
-// subscription and never evaluates Mandatory rules for its own delivery.
+type DeliveryOptions = {
+  online: (platform: NotificationPlatform) => boolean;
+  grantActive?: (grant: string) => boolean | number;
+  post?: Post;
+  sources?: PreviewSources;
+};
+
+function scopeFor({ config }: Context) {
+  const scope = notificationScope(config);
+  if (!scope) throw new PublicError("未启用通知中心。");
+  const accounts = scope.platforms.map((platform) => notificationAccount(config, platform));
+  const notificationOwner =
+    "notification:" +
+    createHash("sha256")
+      .update(JSON.stringify({ ...scope, accounts }))
+      .digest("hex");
+
+  // A single callback can receive data from every selected account.
+  // An empty intersection blocks delivery, an absent list allows any public host.
+  let callbackHosts: string[] | undefined;
+  for (const platform of scope.platforms) {
+    const allowed = config[platform]?.callbackHosts?.map((host) => host.toLowerCase());
+    if (allowed) callbackHosts = callbackHosts?.filter((host) => allowed.includes(host)) ?? allowed;
+  }
+  return { notificationOwner, callbackHosts };
+}
+
+// Conversation preferences are shared by the configured accounts and checked
+// once at ingress. Every eligible subscription gets a separate webhook job.
 export class Notifications {
   private readonly settings: NotificationPreferences;
-  private readonly digest: NotificationDigest;
-  private readonly delivery: MailQueue;
+  private readonly timeZone: string;
+  private readonly localTime: ReturnType<typeof notificationTime>;
+  private received = 0;
+  private enqueued = 0;
+  readonly events: McpEvents;
   private readonly sent = new OwnGroupMessages();
   private readonly includeText: boolean;
   private readonly mediaReady: boolean;
@@ -25,23 +60,26 @@ export class Notifications {
 
   constructor(
     private readonly ctx: Context,
-    mandatory?: MandatoryEmail,
-    sources: PreviewSources = {},
+    private readonly options: DeliveryOptions,
   ) {
+    const scope = scopeFor(ctx);
+    this.timeZone = ctx.config.notifications?.timeZone ?? defaultTimeZone;
+    this.localTime = notificationTime(this.timeZone);
     this.settings = new NotificationPreferences(ctx);
-    const email = notificationEmail(ctx.config)!;
-    this.includeText = digestIncludesText(ctx.config);
+    this.includeText = ctx.config.notifications?.includeText === true;
     this.mediaReady = ctx.config.notifications?.includeMedia === true && decoderAvailable();
-    this.delivery = mandatory?.notificationQueue() ?? mailQueue(ctx, email, "notifications");
-    this.digest = new NotificationDigest(
-      (content, view) =>
-        this.delivery.enqueue(
-          { ...outgoingMail(email, content), rich: content.rich },
-          prepareDigest(view, ctx.config, sources, this.thumbnails),
-        ),
-      undefined,
-      ctx.config.notifications?.timeZone,
-    );
+    try {
+      this.events = new McpEvents(
+        ctx.dir,
+        scope,
+        () => ctx.config.notifications!.platforms.some((platform) => options.online(platform)),
+        options.post,
+        options.grantActive,
+      );
+    } catch (error) {
+      this.settings.close();
+      throw error;
+    }
   }
 
   rememberSent(group: number, id: number) {
@@ -53,34 +91,28 @@ export class Notifications {
       includeText: this.includeText,
       includeMedia: this.ctx.config.notifications?.includeMedia === true,
       mediaReady: this.mediaReady,
-      timeZone: this.ctx.config.notifications?.timeZone ?? defaultTimeZone,
+      timeZone: this.timeZone,
       thumbnails: { ...this.thumbnails },
       muted: this.muted,
-      digest: this.digest.status,
-      delivery: this.delivery.status,
+      received: this.received,
+      enqueued: this.enqueued,
+      delivery: this.events.status,
     };
   }
 
   call(params: unknown) {
-    return this.settings.call(params, (changed) => {
-      // Apply the new mode to buffered previews. Telegram child topics may have
-      // a more specific override, so recheck each affected address.
-      for (const key of this.digest.pendingKeys) {
-        const [platform, target] = JSON.parse(key);
-        const candidate: Address = { platform, target };
-        if (platform !== changed.platform) continue;
-        const mode = this.settings.mode(candidate);
-        if (mode !== "normal") this.digest.forget(platform, key, mode === "mentions_only");
-      }
-    });
+    return this.settings.call(params);
   }
 
   dispatch(event: IncomingEvent, update?: unknown, username?: string) {
     const { notifications, snowluma, telegram } = this.ctx.config;
     const platform = "telegram" in event ? "telegram" : "snowluma";
-    if (!notifications?.platforms.includes(platform)) return;
+    if (!notifications?.platforms.includes(platform) || !this.options.online(platform)) return;
     if ("telegram" in event ? event.data.bot_id !== telegram?.botId : event.data.self_id !== snowluma?.selfId)
       return;
+    const targets = [...this.events.notificationTargets()];
+    if (!targets.length) return;
+    this.received++;
     const card =
       "telegram" in event
         ? telegramNotification(
@@ -103,20 +135,30 @@ export class Notifications {
       this.muted++;
       return;
     }
-    const { target, ...content } = card;
-    const key = JSON.stringify([platform, target]);
-    this.digest.add({ ...content, platform, key });
+    const content = {
+      ...card,
+      platform,
+      sourceEvent: sourceName(event),
+      timeZone: this.timeZone,
+      localTime: this.localTime(card.timestamp),
+    } as const;
+    const prepare = prepareNotification(
+      content,
+      this.ctx.config,
+      this.options.sources ?? {},
+      this.thumbnails,
+    );
+    for (const target of targets) {
+      if (this.events.enqueueNotification(target, prepare)) this.enqueued++;
+    }
   }
 
-  async drain(timeoutMs: number) {
-    const end = performance.now() + timeoutMs;
-    await this.digest.drain(timeoutMs);
-    await this.delivery.drain(Math.max(0, end - performance.now()));
+  drain(timeoutMs: number) {
+    return this.events.drain(timeoutMs);
   }
 
   close() {
-    this.digest.close();
-    this.delivery.close();
+    this.events.close();
     this.settings.close();
   }
 }

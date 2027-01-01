@@ -212,17 +212,15 @@ export function telegramNotification(
   const chatName =
     display(message?.chat) ??
     (d.chat_type === "private" && message?.from?.id === d.chat_id ? display(message.from) : undefined);
-  const author =
+  const senderName =
     d.sender_chat_id !== undefined
-      ? {
-          id: "代发 " + d.sender_chat_id,
-          name: message?.sender_chat?.id === d.sender_chat_id ? display(message.sender_chat) : undefined,
-        }
-      : d.from_id !== undefined && (d.chat_type !== "private" || d.from_id !== d.chat_id)
-        ? {
-            id: "发送者 " + d.from_id,
-            name: message?.from?.id === d.from_id ? display(message.from) : undefined,
-          }
+      ? message?.sender_chat?.id === d.sender_chat_id
+        ? display(message.sender_chat)
+        : undefined
+      : d.from_id !== undefined &&
+          message?.from?.id === d.from_id &&
+          (d.chat_type !== "private" || d.from_id !== d.chat_id)
+        ? display(message.from)
         : undefined;
   const reference = [(event.telegram.startsWith("edited_") ? "编辑消息 ID " : "消息 ID ") + d.message_id];
   if (mentioned) reference.unshift("@本人");
@@ -235,8 +233,14 @@ export function telegramNotification(
     target,
     title,
     chatName,
-    author,
+    senderName,
+    contentTypes: [d.content_type],
+    directTopicId: d.direct_messages_topic_id,
     messageId: d.message_id,
+    updateId: d.update_id,
+    senderId: d.sender_chat_id === undefined ? d.from_id : undefined,
+    senderChatId: d.sender_chat_id,
+    replyTo: d.reply_to_message_id,
     media: includeMedia && verified ? mediaRefs(verified, d.content_type) : undefined,
     timestamp: event.timestamp,
     urgent: d.chat_type === "private" || d.reply_to_bot || mentioned,

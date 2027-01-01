@@ -47,7 +47,7 @@ export class WebhookQueue {
   }
 
   enqueue(key: symbol, endpoint: string, run: Attempt) {
-    if (this.state !== "open") return;
+    if (this.state !== "open") return false;
     let lane = this.lanes.get(key);
     if (!lane) {
       lane = { endpoint, ready: [], delayed: new Map(), active: new Set() };
@@ -58,7 +58,10 @@ export class WebhookQueue {
       this.queued++;
       this.highWatermark = Math.max(this.highWatermark, this.pending);
       this.pump();
-    } else this.retire(key, lane);
+      return true;
+    }
+    this.retire(key, lane);
+    return false;
   }
 
   // 满载时给积压少的订阅留机会。优先丢弃最大积压中的队尾，避免持续

@@ -24,7 +24,7 @@
 | `.imdot/telegram-offset-*.json` | Telegram 轮询的确认位置与保存时间 |
 | `.imdot/chatgpt-client.json` | 自定义客户端 ID、密钥、MCP 地址与注册回调，仅在 `oauth-client` 命令登记后创建 |
 | `.imdot/authorization.sqlite` | 启用远程 OAuth 时的令牌摘要、授权关系和有效期 |
-| `.imdot/notifications.sqlite` | 开启自主通知后，按平台账号和收件 Dot 隔离的会话偏好、到期时间，不存消息正文 |
+| `.imdot/notifications.sqlite` | 通知中心的会话偏好与到期时间，按平台和账号隔离，不存消息正文 |
 | `.imdot/writes.sqlite` | 首次使用防重键时创建，只有按平台账号隔离的键摘要与到期时间，不存收件人、正文或回执 |
 
 文件权限为 0600，私有目录 `.imdot` 为 0700。用 `-c /绝对路径/imdot.json` 可指定配置，以上文件均相对配置所在目录定位。同目录的配置共用 `.env` 和运行状态，多个独立实例请分目录。进程环境中的同名值优先，向导会保留 `.env` 中的其他设置。含多种引号和井号、无法直接引用的值，向导会在对应行加上 `# imdot:base64url` 标记并在读取时自动还原。请让 imdot 直接加载这份文件。停用功能不会删除已保存的凭证。切换或撤销账号时，请同时处理不再需要的凭证和授权。
@@ -49,7 +49,7 @@
 <details>
 <summary>登录账号与超时 · selfId / timeoutMs</summary>
 
-`selfId` 填登录该 SnowLuma 实例的正整数 QQ 号。它用于核对身份、排除自发消息、识别群内提及、隔离订阅。与希望接收私聊的目标 QQ 号无关。仅本地只读、无 QQ 事件和 QQ 邮件时可省略，此时连接首个账号后在进程内锁定。`timeoutMs` 默认 10000，范围 500–60000，适用于握手及每次动作。除身份和状态查询外，读取前先核对登录账号。每次写入前重新检查登录账号和在线状态，核验和写操作共用这一时限。核验失败不会执行写入。已提交后超时的写操作有可能已到达上游。
+`selfId` 填登录该 SnowLuma 实例的正整数 QQ 号。它用于核对身份、排除自发消息、识别群内提及、隔离订阅。与希望接收私聊的目标 QQ 号无关。仅本地只读且未启用 QQ 平台事件、通知中心和强制邮件时可省略，此时连接首个账号后在进程内锁定。`timeoutMs` 默认 10000，范围 500–60000，适用于握手及每次动作。除身份和状态查询外，读取前先核对登录账号。每次写入前重新检查登录账号和在线状态，核验和写操作共用这一时限。核验失败不会执行写入。已提交后超时的写操作有可能已到达上游。
 
 </details>
 
@@ -73,7 +73,7 @@
 
 选择 Telegram 后，粘贴 BotFather 签发的完整令牌。核对向导从令牌提取的机器人 ID，服务还会通过 `getMe` 验证。可选 `reads`、`writes` 和 `writeChatIds`，聊天 ID 须保留负号。
 
-`polling` 和 `events` 默认关闭。使用 Telegram 邮件规则或事件前，须确认不与其他消费者共用机器人，再启用独占长轮询。若已有 webhook，imdot 不会删除它。只用 Bot API 工具时保持关闭即可。[接入与排查](telegram.md) · [筛选字段](telegram-events.md)
+`polling` 和 `events` 默认关闭。使用 Telegram 强制邮件、通知中心或细粒度事件前，须确认不与其他消费者共用机器人，再启用独占长轮询。若已有 webhook，imdot 不会删除它。只用 Bot API 工具时保持关闭即可。[接入与排查](telegram.md) · [筛选字段](telegram-events.md)
 
 ## 3　MCP 和 Agent 管理的事件
 
@@ -95,9 +95,13 @@
 
 </details>
 
+### 通知中心
+
+在核对配置页选择「开启或关闭 Dot 自主通知」，勾选可接收入站消息的平台。保存并重启后，Dot 订阅一次 `imdot.notification` 即可接收来自各会话的单条通知，并能通过工具管理免打扰。回调地址需要符合所有选中平台的 `callbackHosts` 限制。只开通知中心时也可在配置文件中设置 `snowluma.callbackHosts` 或 `telegram.callbackHosts`。详见[配置、升级和订阅](notifications.md#开启和关闭)。
+
 ## 4　Mandatory Email
 
-需要 Dot 自行设置会话免打扰时，在核对配置页选择「开启或关闭 Dot 自主通知」。可以跳过强制规则，独立设置邮箱。也可以两条路径共用邮箱。详见[自主通知](notifications.md)。
+所有者可使用 `mandatory.rules` 指定必须尝试通知的事件，并用 `mandatory.email` 配置发信。即使 Dot 静音会话或取消订阅，imdot 仍会为每条命中的入站事件尝试发信。
 
 在 Dot 的通信设置中核对收件地址和所有者身份要求。选定发件服务商后填写 Dot 收件邮箱、正文预览偏好和规则。每次只使用所选服务商。仅确认没有受理的短暂失败允许有限重试，结果未知时不重发。详见[投递规则](delivery.md)。
 
@@ -159,7 +163,7 @@ imdot 已内置 Microsoft 应用 ID。使用个人 Outlook 账号可以直接登
 
 `provider` 为默认值，保留服务商自己的行为。SMTP 本身不提供管理已发送文件夹的统一方式。若服务商不自动留副本且需要自留，可选 `bcc-owner`，额外密送一份到所有者收件箱。这不会创建或删除「已发送」中的邮件。密送失败与主收件人分开计数。邮件队列最多并行处理两封。单次发件请求限 60 秒，明确的暂拒最多额外重试两次。
 
-邮箱的 `includeText` 默认为 `false`。开启时，强制邮件的消息预览最多 2048 个 UTF-16 码元。自主通知可通过 [`notifications.includeText`](notifications.md#单独开启通知中心正文预览) 单独开关，每条普通消息最多 50 个字形，开启时也会带名称和合并转发的前 4 行，省略开关时沿用邮箱设置。独立的[图片和视频缩略图](notifications.md#图片缩略图和视频封面)默认关闭。邮箱服务商及接收端会按自己的策略保留内容。MCP Events 通过另一条路径传输自己的预览，此字段不改变其行为。
+`mandatory.email.includeText` 默认为 `false`，开启后强制邮件的正文预览最多 2048 个 UTF-16 码元。邮箱服务商和接收端可能保留内容。通知中心的[正文预览](notifications.md#单独开启通知中心正文预览)和[缩略图](notifications.md#图片缩略图和视频封面)分别由 `notifications.includeText` 和 `notifications.includeMedia` 控制，两项默认关闭。
 
 </details>
 

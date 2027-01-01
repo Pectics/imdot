@@ -1,4 +1,4 @@
-import { notificationEmail, type Config, type Context, type EmailConfig } from "./config.js";
+import type { Config, Context, EmailConfig } from "./config.js";
 import { PublicError } from "./errors.js";
 import { MailQueue } from "./mail-queue.js";
 import type { OutgoingMail } from "./mail-transport.js";
@@ -28,8 +28,8 @@ export async function verifyEmail(ctx: Context, config: EmailConfig) {
 }
 
 export async function testMail(ctx: Context) {
-  const email = notificationEmail(ctx.config);
-  if (!email) throw new PublicError("尚未启用邮件通知。");
+  const email = ctx.config.mandatory?.email;
+  if (!email) throw new PublicError("尚未启用强制邮件通知。");
   const client = transport(ctx, email);
   try {
     const message: OutgoingMail = {
@@ -76,11 +76,11 @@ export function notificationMail(email: EmailConfig, event: Pick<Message, "times
   });
 }
 
-export function mailQueue(ctx: Context, email: EmailConfig, channel: "mandatory" | "notifications") {
+function mailQueue(ctx: Context, email: EmailConfig) {
   try {
-    return new MailQueue(transport(ctx, email), undefined, channel);
+    return new MailQueue(transport(ctx, email));
   } catch {
-    return new MailQueue(undefined, "邮件服务初始化失败，请检查配置及凭据。", channel);
+    return new MailQueue(undefined, "邮件服务初始化失败，请检查配置及凭据。");
   }
 }
 
@@ -91,11 +91,7 @@ export class MandatoryEmail {
     ctx: Context,
     private readonly config: NonNullable<Config["mandatory"]>,
   ) {
-    this.delivery = mailQueue(ctx, config.email, "mandatory");
-  }
-
-  notificationQueue() {
-    return this.delivery.forNotifications();
+    this.delivery = mailQueue(ctx, config.email);
   }
 
   get status() {

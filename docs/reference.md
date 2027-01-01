@@ -8,7 +8,8 @@
 
 | 入口 | 名称 | 参数与边界 |
 | --- | --- | --- |
-| 自主通知 | `imdot_get_notification_settings`、`imdot_set_notification_settings` | [会话免打扰、时长及强制规则覆盖程度](notifications.md#dot-能怎么设置) |
+| 通知中心 | `imdot.notification` | `arguments` 传 `{}`，接收[单条入站通知](notifications.md#单条通知示例) |
+| 会话工具 | `imdot_get_notification_settings`、`imdot_set_notification_settings` | [会话免打扰、时长及强制规则覆盖程度](notifications.md#dot-能怎么设置) |
 | QQ 工具 | `snowluma_` 加动作名，点号改为下划线 | [基础工具](native.md) · [扩展工具和申请处理](snowluma-actions.md) |
 | QQ 消息 | `snowluma.group_message`、`snowluma.private_message` | [消息筛选](#qq-消息筛选) |
 | QQ 通知 | `snowluma.group_recall`、`snowluma.poke` 等 8 项 | [撤回、群变动、禁言、戳一戳、精华与表态](notices.md) |
@@ -39,7 +40,7 @@
 
 ## 同一事件的三条路径
 
-启用[自主通知](notifications.md)后，未静音的会话进入同一个邮件通知中心。两个管理工具只更改本地偏好。以下强制规则和原生订阅仍然独立。
+日常提醒使用 [`imdot.notification`](notifications.md)。`arguments` 传 `{}`，用两个会话工具管理免打扰。细粒度订阅按各自的筛选条件投递，强制邮件由所有者的规则决定。
 
 例如，只订阅群内管理员发的图片。以下是 MCP 订阅的名称和参数，使用时由客户端添加投递信息。
 
@@ -74,15 +75,15 @@ pnpm run match -c examples/chatgpt.json < examples/telegram-event.json
 - `events.enabled` 是这个平台的订阅开关，`wouldMatch` 只表示假设已订阅该条件时是否匹配。试算不读取实际订阅、不请求网络、不发信、不写入状态。
 - `ignored` 表示上游包未被解码为可投递事件。私聊撤回需在同一批样例中先提供对应的私聊入站消息。
 
-`match` 只试算配置中的强制规则和输入提供的原生订阅，不读取自主通知偏好库。
+`match` 试算单条平台事件与强制规则和细粒度订阅的匹配情况。通知中心的生效偏好请用 `imdot_get_notification_settings` 查询。
 
 ## 订阅生命周期
 
-至少一个平台启用事件时，`initialize` 和 `server/discover` 均包含 [ChatGPT 所用的 `capabilities.events`](https://developers.openai.com/plugins/build/mcp-events)。MCP `2026-07-28` 还在 `capabilities.extensions` 中声明 [`io.modelcontextprotocol/events`](https://modelcontextprotocol.io/extensions/events/overview)。两种声明对应同一组 webhook 事件。工具和事件共用同一认证端点。未启用的平台不会出现在目录中。
+启用通知中心或任一平台的细粒度事件时，`initialize` 和 `server/discover` 均包含 [ChatGPT 所用的 `capabilities.events`](https://developers.openai.com/plugins/build/mcp-events)。MCP `2026-07-28` 还在 `capabilities.extensions` 中声明 [`io.modelcontextprotocol/events`](https://modelcontextprotocol.io/extensions/events/overview)。两种声明对应同一组 webhook 事件。工具和事件共用同一认证端点。未启用的平台不会出现在目录中。
 
 1. 客户端调用 `events/subscribe`，传 `name`、可选 `arguments` 和 `delivery`。投递信息含 `mode: "webhook"`、`url` 和 `secret`，由客户端生成。密钥格式为 `whsec_` 加 24–64 字节的标准 Base64。
 2. 服务端校验平台、账号、授权、事件和筛选条件。HTTPS 目标需通过域名策略、公网地址检查及签名挑战。失败返回 `-32015` 和 `data.reason`。每次建立连接都会重新解析并校验目标地址，拒绝跳转。
-3. 每个平台账号最多 128 条。相同账号、事件名、筛选条件和回调 URL 构成同一订阅，重复请求会续期。默认 24 小时，最长 7 天，OAuth 订阅还受授权到期时间限制，以 `refreshBefore` 为准。同一授权下替换密钥，5 分钟内双签名。
+3. 每个平台账号和通知中心各有 128 条订阅额度。相同账号、事件名、筛选条件和回调 URL 构成同一订阅，重复请求会续期。默认 24 小时，最长 7 天，OAuth 订阅还受授权到期时间限制，以 `refreshBefore` 为准。同一授权下替换密钥，5 分钟内双签名。
 4. 匹配后独立 POST。订阅到期、授权撤销或取消会阻止后续投递。已发出到网络的请求无法撤回。[签名、重试、队列与运行状态](webhooks.md)
 5. `events/unsubscribe` 使用原始 `name`、`arguments` 和 `delivery.url`，不带密钥。也兼容旧客户端显式附带 `delivery.mode: "webhook"`。重复取消是安全的。调整条件时可订阅新条件再取消旧条件。三条路径互不去重，取消订阅不会改变邮件规则。
 

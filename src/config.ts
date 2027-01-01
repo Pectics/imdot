@@ -137,9 +137,10 @@ export const configSchema = z
     telegram: telegramSchema.optional(),
     notifications: z
       .strictObject({
-        platforms: notificationPlatforms.describe("所选平台的所有入站会话默认通知，允许 Dot 调整免打扰"),
-        email: emailSchema.optional().describe("与 Mandatory 同时启用时省略，复用 mandatory.email"),
-        includeText: z.boolean().optional().describe("仅覆盖自主通知的正文和名称预览，省略时沿用邮箱设置"),
+        platforms: notificationPlatforms.describe(
+          "imdot.notification 的来源平台，全部入站会话默认可达，Dot 可设置免打扰",
+        ),
+        includeText: z.boolean().optional().describe("在通知中心附带正文和名称预览，默认关闭"),
         includeMedia: z.boolean().optional().describe("在自主通知中内嵌图片缩略图和视频封面，默认关闭"),
         timeZone: timeZone.optional().describe("通知中心的显示时区，默认 Asia/Shanghai"),
       })
@@ -169,12 +170,6 @@ export const configSchema = z
         message: "Telegram 规则需要配置机器人并启用 polling",
       });
     if (notifications) {
-      if (!!mandatory === !!notifications.email)
-        ctx.addIssue({
-          code: "custom",
-          path: ["notifications", "email"],
-          message: mandatory ? "已使用 mandatory.email，请移除此项" : "请配置自主通知发件邮箱",
-        });
       if (notifications.platforms.includes("snowluma") && !snowluma?.selfId)
         ctx.addIssue({
           code: "custom",
@@ -188,11 +183,11 @@ export const configSchema = z
           message: "Telegram 自主通知需要启用 polling",
         });
     }
-    const email = mandatory?.email ?? notifications?.email;
+    const email = mandatory?.email;
     if (email && email.owner.toLowerCase() === email.dot.toLowerCase()) {
       ctx.addIssue({
         code: "custom",
-        path: [mandatory ? "mandatory" : "notifications", "email", "dot"],
+        path: ["mandatory", "email", "dot"],
         message: "收件人应为 Dot",
       });
     }
@@ -229,12 +224,18 @@ export type SnowLumaConfig = z.infer<typeof qqSchema>;
 export type EmailConfig = z.infer<typeof emailSchema>;
 export type NotificationPlatform = NonNullable<Config["notifications"]>["platforms"][number];
 
-export function notificationEmail(config: Config): EmailConfig | undefined {
-  return config.mandatory?.email ?? config.notifications?.email;
+// Keep the subscription and OAuth scopes independent of owner-only mail rules.
+export function notificationScope({ notifications }: Config) {
+  if (!notifications) return;
+  return {
+    platforms: notifications.platforms.toSorted(),
+    includeText: notifications.includeText === true,
+    includeMedia: notifications.includeMedia === true,
+  };
 }
 
-export function digestIncludesText(config: Config): boolean {
-  return config.notifications?.includeText ?? notificationEmail(config)?.includeText ?? false;
+export function notificationAccount(config: Config, platform: NotificationPlatform) {
+  return platform === "snowluma" ? config.snowluma!.selfId! : config.telegram!.botId;
 }
 
 // Pick the matching native branch for diagnostics without echoing input values,
@@ -271,7 +272,21 @@ function problems(issue: z.core.$ZodIssue, base: PropertyKey[] = []): string[] {
   return [(path.join(".") || "配置根节点") + " (" + hint + ")"];
 }
 
-export function parseConfig(value: unknown): Config {
+// Read v1 standalone mail settings only to recover the previous preference
+// namespace. The public schema and every saved configuration use the event form.
+const previousConfig = z.looseObject({
+  notifications: z.looseObject({ email: emailSchema }),
+  mandatory: z.undefined().optional(),
+});
+
+function readConfig(value: unknown) {
+  const prior = previousConfig.safeParse(value).data;
+  let recipient: string | undefined;
+  if (prior) {
+    const { email, ...notifications } = prior.notifications;
+    recipient = email.dot;
+    value = { ...prior, notifications };
+  }
   const result = configSchema.safeParse(value);
   if (!result.success) {
     const list = [...new Set(result.error.issues.flatMap((i) => problems(i)))];
@@ -282,7 +297,21 @@ export function parseConfig(value: unknown): Config {
         "。详见 docs/setup.md。",
     );
   }
-  return result.data;
+  const config = result.data;
+  recipient ??= config.mandatory?.email.dot;
+  const previousOwners: Partial<Record<NotificationPlatform, string>> = {};
+  if (recipient && config.notifications) {
+    for (const platform of config.notifications.platforms) {
+      previousOwners[platform] = createHash("sha256")
+        .update(JSON.stringify([platform, notificationAccount(config, platform), recipient.toLowerCase()]))
+        .digest("hex");
+    }
+  }
+  return { config, previousOwners };
+}
+
+export function parseConfig(value: unknown): Config {
+  return readConfig(value).config;
 }
 
 export function loadConfig(filename: string) {
@@ -293,12 +322,12 @@ export function loadConfig(filename: string) {
   } catch {
     throw new PublicError("无法读取配置或 JSON 无效，请检查 --config 路径，或先运行 init。");
   }
-  const config = parseConfig(data);
+  const { config, previousOwners } = readConfig(data);
   const dir = resolve(dirname(file), ".imdot");
   const socket = resolve(dir, "daemon.sock");
   // Prevent a front end with a different account or permission set using a stale daemon.
   // Changing just the HTTP port or MCP transport must not force a QQ reconnect.
-  const { version, snowluma, telegram, mandatory, notifications, mcp } = config;
+  const { version, snowluma, telegram, mandatory, mcp } = config;
   const fingerprint = createHash("sha256")
     .update(
       JSON.stringify({
@@ -306,14 +335,12 @@ export function loadConfig(filename: string) {
         snowluma,
         telegram,
         mandatory,
-        // Only the daemon renders previews. Keep the v0.4 IPC binding while
-        // its local display preference changes, including during a restart.
-        notifications: notifications && { platforms: notifications.platforms, email: notifications.email },
+        notifications: notificationScope(config),
         publicOrigin: mcp.publicOrigin,
       }),
     )
     .digest("hex");
-  return { config, file, dir, socket, fingerprint };
+  return { config, file, dir, socket, fingerprint, previousOwners };
 }
 export type Context = ReturnType<typeof loadConfig>;
 

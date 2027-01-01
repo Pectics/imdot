@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { type SnowLumaConfig } from "../config.js";
 import { PublicError, log, safeError } from "../errors.js";
+import type { NotificationData } from "../notifications/event.js";
 import type { TelegramConfig } from "../telegram/config.js";
 
 import { matchesEvent, type IncomingEvent } from "./routing.js";
@@ -21,13 +22,19 @@ const maxRetries = 2;
 const rotationWindow = 300_000;
 type Mutation = { controller: AbortController; pending: Promise<unknown> };
 type Revision = { generation: symbol; blocked: boolean; subscribeSeq?: number };
+type Target = { id: string; generation: symbol };
+type NotificationScope = {
+  notificationOwner: string;
+  callbackHosts?: string[];
+};
+type Prepare = (signal: AbortSignal) => Promise<NotificationData>;
 type Failure = "queue_full" | "internal" | "http" | ReturnType<typeof callbackReason>;
 
 export class McpEvents {
   private readonly store: SubscriptionStore;
   private readonly verify: CallbackVerifier;
   private readonly timer: NodeJS.Timeout;
-  private readonly owner: number;
+  private readonly owner: number | string;
   private stopping = false;
   private readonly mutations = new Map<string, Mutation>();
   private readonly revisions = new Map<string, Revision>();
@@ -50,13 +57,19 @@ export class McpEvents {
 
   constructor(
     dir: string,
-    private readonly config: SnowLumaConfig | TelegramConfig,
+    private readonly config: SnowLumaConfig | TelegramConfig | NotificationScope,
     private readonly authorized: () => boolean,
     private readonly post: Post = httpsPost(config.callbackHosts),
     private readonly grantActive: (grant: string) => boolean | number = () => false,
   ) {
-    const owner = "botId" in config ? config.botId : config.selfId;
-    if (!config.events || !owner) throw new PublicError("MCP Events 未配置。", -32601);
+    const owner =
+      "notificationOwner" in config
+        ? config.notificationOwner
+        : "botId" in config
+          ? config.botId
+          : config.selfId;
+    if (("events" in config && !config.events) || !owner)
+      throw new PublicError("MCP Events 未配置。", -32601);
     this.owner = owner;
     this.store = new SubscriptionStore(dir, owner, "botId" in config);
     this.verify = new CallbackVerifier(post);
@@ -152,9 +165,7 @@ export class McpEvents {
   async change(params: unknown, cancel: boolean, grant?: string, change = new SubscriptionChange()) {
     if (this.stopping) throw new SubscriptionError("stopping", "MCP Events 正在停止。");
     const { url, rule, secret, ttlMs, truncated } = parseSubscription(params, cancel);
-    const isBot = "botId" in this.config;
-    if (isBot !== "telegram" in rule)
-      throw new SubscriptionError("not_enabled", "此平台未启用该事件。", -32602);
+    if (!this.store.accepts(rule)) throw new SubscriptionError("not_enabled", "此平台未启用该事件。", -32602);
     const id = subscriptionId(this.owner, url, rule);
     if (grant !== undefined && (!grantId.safeParse(grant).success || !this.granted(grant)))
       throw new SubscriptionError("grant_inactive", "OAuth 授权无效，请重新授权。");
@@ -244,6 +255,53 @@ export class McpEvents {
     }
   }
 
+  // Snapshot eligible recipients at ingress. A generation survives same-grant
+  // renewals, while cancellation and grant replacement cancel outstanding deliveries.
+  *notificationTargets(): Generator<Target> {
+    if (this.stopping || typeof this.owner !== "string" || !this.authorized()) return;
+    for (const row of this.store.values()) {
+      const revision = this.revisions.get(row.id);
+      if (!revision || row.expires <= Date.now()) continue;
+      if (revision.blocked || !this.granted(row.grant)) {
+        this.counts.skipped++;
+        continue;
+      }
+      yield { id: row.id, generation: revision.generation };
+    }
+  }
+
+  private active(id: string, generation: symbol) {
+    const revision = this.revisions.get(id);
+    if (revision?.generation !== generation || revision.blocked || !this.authorized()) return;
+    const row = this.store.active(id);
+    if (row && this.granted(row.grant)) return row;
+  }
+
+  enqueueNotification({ id, generation }: Target, prepare: Prepare) {
+    const row = this.active(id, generation);
+    if (!row || !("notification" in row.rule)) return false;
+    const eventId = "evt_" + randomUUID();
+    const timestamp = new Date().toISOString();
+    const name = eventName(row.rule);
+    let build: Prepare | undefined = prepare;
+    let body: string;
+    return this.queue.enqueue(generation, row.url, async (signal, attempt) => {
+      // Resolve optional previews only in a worker. All retries use the
+      // original event ID, timestamp and serialized data, even after renewal.
+      if (build) {
+        if (!this.active(id, generation)) {
+          this.counts.skipped++;
+          return;
+        }
+        const data = await build(signal);
+        build = undefined;
+        if (signal.aborted) return;
+        body = JSON.stringify({ eventId, name, timestamp, data, cursor: null });
+      }
+      return this.deliver(id, generation, eventId, body, signal, attempt);
+    });
+  }
+
   private report(message: string) {
     const now = Date.now();
     if (now < this.nextLog) return;
@@ -270,9 +328,8 @@ export class McpEvents {
     signal: AbortSignal,
     attempt: number,
   ) {
-    const revision = this.revisions.get(id);
-    const row = this.store.active(id);
-    if (revision?.generation !== generation || !row || !this.authorized() || !this.granted(row.grant)) {
+    const row = this.active(id, generation);
+    if (!row) {
       this.counts.skipped++;
       return;
     }

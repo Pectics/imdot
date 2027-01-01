@@ -1,5 +1,5 @@
 import { decoderAvailable } from "./notifications/thumbnail.js";
-import { notificationEmail, secret, type Context } from "./config.js";
+import { secret, type Context } from "./config.js";
 import { verifyEmail } from "./email.js";
 import { PublicError, safeError } from "./errors.js";
 import { type ClientMode, selectCustomClient } from "./oauth/probe.js";
@@ -10,7 +10,7 @@ import { TelegramConnection } from "./telegram/connection.js";
 
 export async function doctor(ctx: Context, offline: boolean, clientMode: ClientMode = "auto") {
   const { snowluma, telegram, mcp, mandatory } = ctx.config;
-  const email = notificationEmail(ctx.config);
+  const email = mandatory?.email;
   if (clientMode !== "auto" && !mcp.publicOrigin)
     throw new PublicError("选择 OAuth 客户端需要配置 ChatGPT 远程 OAuth 的 mcp.publicOrigin。");
   if (offline && clientMode === "provided")
@@ -36,7 +36,7 @@ export async function doctor(ctx: Context, offline: boolean, clientMode: ClientM
     console.log(
       decoderAvailable()
         ? "✓ 自主通知缩略图 · FFmpeg 可用"
-        : "  提示 · 未找到可用的 FFmpeg，邮件将保留图片、视频类型标记。",
+        : "  提示 · 未找到可用的 FFmpeg，通知将保留图片、视频类型标记。",
     );
   if (offline) {
     console.log("✓ 离线检查完成，未读取凭据或连接服务。");
