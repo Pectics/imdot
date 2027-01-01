@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import { catalog } from "../dist/catalog.js";
 import { parseConfig, loadConfig } from "../dist/config.js";
-import { parseListen, listenName, ackName, leaseMs } from "../dist/notifications/listen-tools.js";
+import { parseListen, listenName, leaseMs } from "../dist/notifications/listen-tools.js";
 import { setSettings } from "../dist/notifications/tools.js";
 import { decodeEvent } from "../dist/snowluma/messages.js";
 import { decodeUpdate } from "../dist/telegram/events.js";
@@ -30,37 +30,35 @@ const first = "a".repeat(43),
 const otherUrl = defaultUrl + "/other";
 const call = (name, args) => ({ name, arguments: args });
 const listen = (conversation_id = groupId, extra = {}) => call(listenName, { conversation_id, ...extra });
-const ack = ({ conversation_id, receipt }) => call(ackName, { conversation_id, receipt });
+const ack = ({ conversation_id, receipt }) => listen(conversation_id, { ack: receipt, timeout_seconds: 0 });
 const emptySignal = () => new AbortController().signal;
 const msgIds = (sent) => sent.map((r) => items(r.body.data)[0].message_id);
 const ok = { status: 204, body: "" };
 const verify = (raw) => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(raw).challenge }) });
 
-test("listen and ACK share strict, platform-specific MCP object schemas with the daemon", () => {
+test("one listen tool validates waits and final ACKs identically in MCP and the daemon", () => {
   const validate = new AjvJsonSchemaValidator();
   assert.equal(catalog(parseConfig({ ...config, notifications: undefined })).tools.length, 0);
   for (const platforms of [["snowluma"], ["telegram"], ["telegram", "snowluma"]]) {
     const { tools } = catalog(parseConfig({ ...config, notifications: { platforms } }), true);
-    for (const t of tools.filter((t) => t.name === listenName || t.name === ackName)) {
-      assert.equal(t.outputSchema.type, "object");
-      assert.doesNotMatch(JSON.stringify(t.outputSchema), /\$schema|draft-07|\$ref/);
-      assert.equal(validate.getValidator(t.outputSchema)({}).valid, false);
-    }
+    const tool = tools.find((t) => t.name === listenName);
+    assert.ok(tool);
+    assert.equal(tool.outputSchema.type, "object");
+    assert.doesNotMatch(JSON.stringify(tool.outputSchema), /\$schema|draft-07|\$ref/);
+    assert.equal(validate.getValidator(tool.outputSchema)({}).valid, false);
+    assert.equal(tool.inputSchema.type, "object");
+    assert.equal(tool.inputSchema.additionalProperties, false);
+    assert.doesNotMatch(JSON.stringify(tool.inputSchema), /\$schema|draft-07|\$ref/);
+    assert.deepEqual(tool._meta.securitySchemes, [{ type: "oauth2", scopes: ["imdot"] }]);
+    assert.equal(tool.annotations.idempotentHint, false);
+    const validateArgs = validate.getValidator(tool.inputSchema);
     const receipt = "rcpt_" + "a".repeat(43);
     const id = platforms.includes("snowluma") ? dmId : "telegram:group:-9:thread:9";
+    assert.throws(() => parseListen(platforms, call("imdot_ack", { conversation_id: id, receipt })), {
+      code: -32602,
+    });
     const check = (command, valid) => {
-      const tool = tools.find((t) => t.name === command.name);
-      assert.ok(tool);
-      assert.equal(tool.inputSchema.type, "object");
-      assert.equal(tool.inputSchema.additionalProperties, false);
-      assert.doesNotMatch(JSON.stringify(tool.inputSchema), /\$schema|draft-07|\$ref/);
-      assert.deepEqual(tool._meta.securitySchemes, [{ type: "oauth2", scopes: ["imdot"] }]);
-      assert.equal(tool.annotations.idempotentHint, command.name === ackName);
-      assert.equal(
-        validate.getValidator(tool.inputSchema)(command.arguments).valid,
-        valid,
-        JSON.stringify(command),
-      );
+      assert.equal(validateArgs(command.arguments).valid, valid, JSON.stringify(command));
       const parse = () => parseListen(platforms, command);
       if (valid) assert.doesNotThrow(parse);
       else assert.throws(parse, { code: -32602 });
@@ -69,6 +67,9 @@ test("listen and ACK share strict, platform-specific MCP object schemas with the
     check(listen("telegram:group:-1:direct:9"), platforms.includes("telegram"));
     check(listen(id, { timeout_seconds: 90, ack: receipt, subscription_id: "sub_" + "A".repeat(43) }), true);
     check(listen(id, { timeout_seconds: 1 }), true);
+    check(listen(id, { ack: receipt }), true);
+    check(listen(id, { timeout_seconds: 0, ack: receipt, subscription_id: "sub_" + "A".repeat(43) }), false);
+    check(listen(id, { timeout_seconds: 0, receipt }), false);
     check(ack({ conversation_id: id, receipt }), true);
     for (const value of [0, -1, 91, 1.1, "90", null]) check(listen(id, { timeout_seconds: value }), false);
     for (const extra of [
@@ -89,7 +90,7 @@ test("listen and ACK share strict, platform-specific MCP object schemas with the
       listen("snowluma:dm:12:thread:4"),
       listen("telegram:group:1"),
       listen(id, { conversation_id: [id] }),
-      call(ackName, { conversation_id: id, receipt, event_id: "forged" }),
+      listen(id, { timeout_seconds: 0, ack: receipt, event_id: "forged" }),
     ])
       check(command, false);
   }
@@ -159,6 +160,66 @@ test("only the first arrival is leased, independent ACKs cannot close an earlier
   assert.deepEqual(late, { conversation_id: groupId, status: "expired", event_id: hit.event_id });
   assert.deepEqual(await f.invoke(ack(hit)), late);
   assert.equal(f.service.status.listen.pending, 0);
+});
+
+test("a final ACK works offline and leaves an existing wait untouched", async (t) => {
+  let online = true;
+  const f = start(t, { online: () => online });
+  await f.events.change(subscribe(), false);
+  const initial = f.invoke(listen());
+  f.emit(41);
+  const hit = await initial;
+  const waiting = f.invoke(listen());
+  online = false;
+  await assert.rejects(f.invoke(listen(dmId)), /尚未就绪/);
+  const done = await f.invoke(ack(hit));
+  assert.deepEqual(done, { status: "acked", conversation_id: groupId, event_id: hit.event_id });
+  assert.deepEqual(await f.invoke(ack(hit)), done);
+  assert.equal(f.service.status.listen.waiting, 1);
+  assert.equal(f.service.status.listen.acked, 1);
+  assert.equal(f.service.status.listen.timeouts, 0);
+  online = true;
+  f.emit(42);
+  const next = await waiting;
+  assert.equal(next.message_id, 42);
+  await f.invoke(ack(next));
+  f.emit(43);
+  await settle();
+  assert.deepEqual(msgIds(f.sent), [43]);
+});
+
+test("ACK and wait commits once even when the next listen times out or is cancelled", async (t) => {
+  const tick = mockTime(t);
+  const f = start(t);
+  await f.events.change(subscribe(), false);
+  for (const cancel of [false, true]) {
+    const initial = f.invoke(listen());
+    f.emit(cancel ? 45 : 44);
+    const hit = await initial;
+    const controller = new AbortController();
+    const waiting = f.invoke(
+      listen(groupId, { ack: hit.receipt, timeout_seconds: 1 }),
+      undefined,
+      controller.signal,
+    );
+    assert.equal(f.service.status.listen.pending, 0);
+    const done = { status: "acked", conversation_id: groupId, event_id: hit.event_id };
+    if (cancel) {
+      controller.abort();
+      await assert.rejects(waiting, /取消/);
+    } else {
+      await tick(1000);
+      const quiet = await waiting;
+      assert.equal(quiet.status, "timeout");
+      assert.deepEqual(quiet.acknowledged, done);
+    }
+    assert.deepEqual(await f.invoke(ack(hit)), done);
+  }
+  assert.equal(f.service.status.listen.acked, 2);
+  assert.equal(f.service.status.listen.timeouts, 1);
+  assert.equal(f.service.status.listen.waiting, 0);
+  await tick(leaseMs);
+  assert.equal(f.sent.length, 0);
 });
 
 test("two topics and a DM hold independent calls; muted, non-mention and protected content obey the normal policy", async (t) => {

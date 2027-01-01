@@ -358,8 +358,8 @@ test("doctor observes an active MCP listen and its ACK without consuming the eve
   assert.equal(result.message_id, -68);
   assert.match(await inspect(), /待确认 1 · 未结算 1 · 已确认 0/);
   const confirmed = await post(f.port, "tools/call", {
-    name: "imdot_ack",
-    arguments: { conversation_id, receipt: result.receipt },
+    name: "imdot_listen",
+    arguments: { conversation_id, ack: result.receipt, timeout_seconds: 0 },
   });
   assert.equal(confirmed.body.result.structuredContent.status, "acked");
   assert.match(await inspect(), /待确认 0 · 未结算 0 · 已确认 1/);

@@ -18,10 +18,7 @@ const listen = (conversation_id = groupId, args = {}) => ({
   name: "imdot_listen",
   arguments: { conversation_id, ...args },
 });
-const ack = ({ conversation_id, receipt }) => ({
-  name: "imdot_ack",
-  arguments: { conversation_id, receipt },
-});
+const ack = ({ conversation_id, receipt }) => listen(conversation_id, { ack: receipt, timeout_seconds: 0 });
 const pending = (f, count = 1) =>
   until(async () => (await f.status()).notifications.listen.waiting === count, "pending waits: " + count);
 const call = async (client, params) => {
@@ -77,7 +74,8 @@ test("MCP: first native wake, independent live routes, one result, ACK and subse
   const service = await f.start();
   const client = await modern(t, f);
   const names = (await client.listTools()).tools.map((t) => t.name);
-  assert.ok(names.includes("imdot_listen") && names.includes("imdot_ack"));
+  assert.ok(names.includes("imdot_listen"));
+  assert.ok(!names.includes("imdot_ack"));
   assert.ok(!names.includes("imdot_experiment_wait_qq"));
   assert.equal((await client.callTool(listen())).isError, true);
   const { hook, id } = await f.listen();
@@ -138,11 +136,14 @@ test("MCP: first native wake, independent live routes, one result, ACK and subse
   });
   assert.deepEqual(await call(client, ack(hit)), second.acknowledged);
   assert.equal((await client.callTool(ack({ ...second, conversation_id: dmId }))).isError, true);
+  assert.equal((await client.callTool(listen(groupId, { timeout_seconds: 0 }))).isError, true);
   const done = await call(client, ack(second));
   assert.equal(done.event_id, second.event_id);
   assert.equal(done.status, "acked");
   assert.deepEqual(await call(stdio, ack(second)), done);
   const status = await f.status();
+  assert.equal(status.notifications.listen.waiting, 0);
+  assert.equal(status.notifications.listen.timeouts, 0);
   assert.equal(status.notifications.listen.pending, 0);
   assert.equal(status.notifications.listen.acked, 2);
   assert.doesNotMatch(JSON.stringify([status, service.capture]), /continuation|rcpt_|snowluma:group:/);
