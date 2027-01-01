@@ -32,13 +32,16 @@ let rebound = false;
 dns.lookup = async (name, options) => {
   if (!options.all || !options.verbatim) throw new Error("Expected all DNS records");
   const v4 = { family: 4, address: "93.184.216.34" };
+  const v6 = { family: 6, address: "2606:4700:4700::1111" };
+  if (name === "dual.imdot.test") return [v6, v6, { family: 6, address: "2606:4700:4700::1001" }, v4];
+  if (name === "reverse.imdot.test") return [v4, v6];
   if (name === "rebind.imdot.test") {
     if (rebound) return [{ family: 4, address: "127.0.0.1" }];
     rebound = true;
-    return [v4];
+    return [v6, v4];
   }
   if (["callback.imdot.test", "wrong.imdot.test", "gchat.qpic.cn"].includes(name)) return [v4];
   if (name === "mixed.imdot.test") return [v4, { family: 4, address: "10.0.0.1" }];
-  if (name === "v6.imdot.test") return [{ family: 6, address: "2606:4700:4700::1111" }];
+  if (name === "v6.imdot.test") return [v6];
   throw new Error("Unexpected fixture DNS");
 };

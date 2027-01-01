@@ -10,6 +10,7 @@ import { outbound } from "./proxy.js";
 
 export class BlockedAddress extends Error {}
 export class ProxyRejected extends Error {}
+class TunnelUnavailable extends Error {}
 
 export const connectionPhases = [
   "dns",
@@ -102,12 +103,99 @@ function tunnel(proxy: URL, ip: string, port: number, signal: AbortSignal, progr
       if (res.statusCode !== 200 || head.length || signal.aborted) {
         socket.destroy();
         const status = res.statusCode ?? 0;
-        return reject(status >= 500 || status === 408 || status === 429 ? new Error() : new ProxyRejected());
+        if ([408, 502, 503, 504].includes(status)) return reject(new TunnelUnavailable());
+        return reject(status >= 500 || status === 429 ? new Error() : new ProxyRejected());
       }
       resolve(socket);
     });
     req.end();
   });
+}
+
+// Keep the resolver's preferred family and order within each family. A stalled
+// route must not hold up all addresses of the other family.
+async function candidates(host: string) {
+  if (isIP(host)) return [host];
+  const records = await publicAddresses(host);
+  const first = records[0]!.family;
+  const preferred = new Set<string>();
+  const alternate = new Set<string>();
+  for (const { family, address } of records) (family === first ? preferred : alternate).add(address);
+  const next = alternate.values();
+  const ordered: string[] = [];
+  for (const address of preferred) {
+    ordered.push(address);
+    const other = next.next();
+    if (!other.done) ordered.push(other.value);
+  }
+  return ordered.concat([...next]);
+}
+
+// Only transport failures qualify. Certificate errors, proxy policy/auth failures,
+// rate limits and malformed CONNECT responses terminate this request.
+const transientCodes = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "EHOSTDOWN",
+  "ENETDOWN",
+  "ERR_SSL_UNEXPECTED_EOF_WHILE_READING",
+]);
+
+async function connectProxy(
+  proxy: URL,
+  host: string,
+  port: number,
+  signal: AbortSignal,
+  progress?: Progress,
+) {
+  progress?.("dns");
+  const addresses = await candidates(host);
+  for (const [index, ip] of addresses.entries()) {
+    signal.throwIfAborted();
+    const last = index === addresses.length - 1;
+    // The caller's original deadline covers DNS, all attempts and the response.
+    // Reserve time for another route even in the 2.5 s media preview window.
+    const limit = new AbortController();
+    const timer = last ? undefined : setTimeout(() => limit.abort(), 1200);
+    const attempt = last ? signal : AbortSignal.any([signal, limit.signal]);
+    let socket: Duplex | undefined;
+    try {
+      socket = await tunnel(proxy, ip, port, attempt, progress);
+      attempt.throwIfAborted();
+      progress?.("tls");
+      const secure = tls.connect({
+        socket,
+        host,
+        servername: isIP(host) ? undefined : host,
+        checkServerIdentity: (_, cert) => tls.checkServerIdentity(host, cert),
+        rejectUnauthorized: true,
+        minVersion: "TLSv1.2",
+      });
+      socket = secure;
+      await once(secure, "secureConnect", { signal: attempt });
+      attempt.throwIfAborted();
+      return secure;
+    } catch (error) {
+      socket?.destroy();
+      signal.throwIfAborted();
+      const retry =
+        limit.signal.aborted ||
+        error instanceof TunnelUnavailable ||
+        (error instanceof Error &&
+          "code" in error &&
+          typeof error.code === "string" &&
+          transientCodes.has(error.code));
+      if (last || !retry) throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new BlockedAddress();
 }
 
 type Request = {
@@ -140,24 +228,9 @@ export async function publicHttps<T>(
   let socket: Duplex | undefined;
   try {
     if (proxy) {
-      progress?.("dns");
-      const ip = isIP(host) ? host : (await publicAddresses(host))[0]!.address;
-      signal.throwIfAborted();
-      socket = await tunnel(new URL(proxy), ip, port, signal, progress);
-      signal.throwIfAborted();
-      progress?.("tls");
-      // Complete TLS first. The HTTP client checks a connected socket for
-      // pending data, which can otherwise race the server's handshake.
-      const secure = tls.connect({
-        socket,
-        host,
-        servername: isIP(host) ? undefined : host,
-        checkServerIdentity: (_, cert) => tls.checkServerIdentity(host, cert),
-        rejectUnauthorized: true,
-        minVersion: "TLSv1.2",
-      });
+      // Address fallback ends before the first origin HTTP request exists.
+      const secure = await connectProxy(new URL(proxy), host, port, signal, progress);
       socket = secure;
-      await once(secure, "secureConnect", { signal });
       signal.throwIfAborted();
       options.createConnection = () => secure;
       progress?.("request");
