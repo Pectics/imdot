@@ -10,7 +10,7 @@ export const resourceId = z
 
 export const signedId = messageId
   .meta({ not: { const: 0 } })
-  .describe("非零 32 位消息 ID，保留负号，勿用 message_seq");
+  .describe("非零 32 位消息 ID，保留负号，勿填 message_seq");
 export const faceId = z.int32().nonnegative();
 export const digits = z.string().regex(/^[0-9]{1,20}$/);
 
@@ -47,7 +47,7 @@ const at = z.strictObject({
           .refine((v) => Number.isSafeInteger(Number(v))),
       ])
       .transform(String)
-      .describe("仅限具体成员的 QQ 号"),
+      .describe("具体成员 QQ 号"),
   }),
 });
 const face = z.strictObject({
@@ -65,7 +65,7 @@ const face = z.strictObject({
         .transform(String)
         .describe("系统表情的 q_sid"),
       large: z.boolean().optional().describe("使用大表情"),
-      resultId: digits.optional().describe("动画表情结果 ID，不能与 large: false 同用"),
+      resultId: digits.optional().describe("动画结果 ID，与 large=false 互斥"),
     })
     .refine((data) => data.large !== false || data.resultId === undefined, "普通小表情不能指定动画结果"),
 });
@@ -118,11 +118,9 @@ export function body(inGroup: boolean, withMedia = false) {
     message: z
       .union([literal, segments])
       .describe(
-        "字符串按字面发送，或传 1–64 个原生段。文字合计最多 12000 字符，可用 text、face 和开头的 reply。" +
-          (inGroup ? "群聊另可 at 最多 3 名具体成员。" : "私聊不支持 at。") +
-          (withMedia
-            ? "图片用 image。语音 record 或视频 video 单独发送。媒体仅接受 upload:// 或 base64://。"
-            : ""),
+        "字面文本或 1–64 段，总计限 12000 字符。支持 text、face，reply 仅首段。" +
+          (inGroup ? "群聊可 at 至多 3 人。" : "私聊不支持 at。") +
+          (withMedia ? "图片用 image，record 或 video 须单发。媒体仅用 upload:// 或 base64://。" : ""),
       ),
   };
 }
@@ -142,7 +140,7 @@ const nodeContent = z.union([
 const node = z.strictObject({
   type: z.literal("node"),
   data: z.strictObject({
-    content: nodeContent.describe("字面文字，或 1–16 个 text、face 段。作者由 imdot 固定为当前账号"),
+    content: nodeContent.describe("字面文本或 1–16 个 text、face 段，作者固定为本人"),
   }),
 });
 export const forward = {
@@ -157,7 +155,7 @@ export const forward = {
         parts.reduce((n, item) => n + (item.type === "text" ? item.data.text.length : 0), 0) <= 12_000
       );
     }, "合并转发最多 64 段、12000 字符")
-    .describe("1–20 个 node，合计最多 64 段、12000 字符。仅填写 data.content，不可指定作者或嵌套转发"),
+    .describe("1–20 个 node，合计限 64 段、12000 字符。仅填 data.content，禁指定作者或嵌套转发"),
 };
 
 export function asSelf(nodes: unknown[], user_id: number) {

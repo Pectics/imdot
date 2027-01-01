@@ -57,7 +57,7 @@ const upload = z.strictObject({
   ...forward,
 });
 const uploadOptions = {
-  description: "只上传本人整理的合并转发节点。返回资源 res_id，message_id 为 0，未向会话发送。",
+  description: "只上传本人整理的合并转发，不发送。返回 res_id，message_id 为 0",
   prepare: prepareNodes,
   receipt: forwardResult.extend({ message_id: z.literal(0), group_id: groupId.optional() }),
 };
@@ -96,8 +96,7 @@ const voice = z.strictObject({
 
 export const messagingActions = [
   write("send_msg", "发送群聊、私聊或群临时消息", "session", send, {
-    description:
-      "明确指定收件人。仅群临时会话需要 user_id、来源 group_id 和 message_type=private。支持文字、图片、语音、视频及安全消息段。",
+    description: "发送文字、媒体或消息段。仅群临时私聊同时传 user_id、来源 group_id 和 message_type=private",
     receipt: sent,
   }),
   write(
@@ -157,7 +156,7 @@ export const messagingActions = [
     {
       prepare: prepareNodes,
       receipt: forwardResult,
-      description: "向单个收件人发送本人整理的转发节点。仅需上传时用 upload_forward_msg。",
+      description: "向单个收件人发送本人整理的转发。仅上传用 upload_forward_msg",
     },
   ),
   read("fetch_ptt_text", "按消息 ID 获取语音转写", message),
@@ -172,11 +171,11 @@ export const messagingActions = [
       cookie: text(4096).optional().describe("同一消息上页返回的分页游标，首次省略，勿传登录 Cookie"),
     }),
   ),
-  read("share_peer", "生成推荐好友或群名片", peer, { description: "生成 Ark 分享数据，不发送消息。" }),
-  read("send_ark_share", "生成推荐名片（兼容名称）", peer, { description: "只返回 Ark 名片，不发送消息。" }),
-  read("share_group_ex", "生成群推荐名片", group, { description: "只返回群推荐 Ark 字符串，不发送消息。" }),
+  read("share_peer", "生成推荐好友或群名片", peer, { description: "生成好友或群的 Ark 名片，不发送" }),
+  read("send_ark_share", "生成推荐名片（兼容名称）", peer, { description: "生成 Ark 名片，不发送" }),
+  read("share_group_ex", "生成群推荐名片", group, { description: "返回群推荐 Ark 字符串，不发送" }),
   read("send_group_ark_share", "生成群推荐名片（兼容名称）", group, {
-    description: "只返回群推荐 Ark 字符串，不发送消息。",
+    description: "返回群推荐 Ark 字符串，不发送",
   }),
   read(
     "get_mini_app_ark",
@@ -187,7 +186,7 @@ export const messagingActions = [
       pic_url: link.describe("封面 HTTPS 链接"),
       jump_url: link.describe("跳转 HTTPS 链接"),
     }),
-    { description: "为哔哩哔哩或微博生成卡片数据，不发送消息。" },
+    { description: "生成哔哩哔哩或微博卡片，不发送" },
   ),
   write(
     "send_tuwen_ark",
@@ -213,7 +212,7 @@ export const messagingActions = [
   ),
   read("get_ai_characters", "查看群聊可用的 AI 语音角色", z.strictObject(ai)),
   write("get_ai_record", "生成 QQ AI 语音（不发送）", "group", voice, {
-    description: "提交文本合成语音并返回临时链接，不会向群内发送。同键重试只返回生成状态，不缓存链接。",
+    description: "合成语音并返回临时链接，不发群。链接不缓存，同键重试仅返生成状态",
     receipt: text(8192).transform(() => ({ generated: true, replayed: true, link_retained: false })),
   }),
   write("send_group_ai_record", "合成并发出群 AI 语音", "group", voice, { receipt: sent }),
@@ -230,8 +229,7 @@ export const messagingActions = [
     }),
     {
       destructive: true,
-      description:
-        "可能触发外部操作。仅按所有者明确指示点击，参数须来自同一条机器人消息。检查 data.result 业务结果。",
+      description: "点击可能触发外部操作，须所有者明确指示。参数取自同一机器人消息，核实 data.result",
       receipt: z.object({ result: z.number() }),
     },
   ),

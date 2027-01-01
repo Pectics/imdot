@@ -52,7 +52,7 @@ export const profileActions = [
       user_id: userId,
       block: z.boolean().default(false).describe("同时拉黑该用户，默认不拉黑"),
     }),
-    { destructive: true, description: "仅在所有者明确指定该好友并授权删除后执行。拉黑需要单独确认。" },
+    { destructive: true, description: "删除好友须所有者指明对象并授权，拉黑另行确认" },
   ),
   write(
     "send_like",
@@ -131,7 +131,7 @@ export const profileActions = [
     }),
     {
       destructive: true,
-      description: "退出当前上游进程，所有使用该服务的连接会中断。不会停止 imdot。",
+      description: "退出上游进程，断开其全部连接，imdot 仍运行",
       prepare: () => ({}),
     },
   ),

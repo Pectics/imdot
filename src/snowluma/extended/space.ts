@@ -15,7 +15,7 @@ const profile = z
   .refine((p) => p.name !== undefined || p.description !== undefined, "至少填写 name 或 description")
   .meta({ anyOf: [{ required: ["name"] }, { required: ["description"] }] });
 
-const tid = resource.max(512).describe("get_qzone_msg_list 或 send_qzone_msg 返回的说说 tid");
+const tid = resource.max(512).describe("get_qzone_msg_list 或 send_qzone_msg 的 tid");
 // Leave room for text, the audience list and the envelope in the 512 KiB request.
 const images = z
   .array(fileRef)
@@ -147,12 +147,10 @@ const originalFeed = native(
     // At least one property must be a cell, without enumerating future cell types.
     .meta({ ...nativeObject, not: { propertyNames: { not: { pattern: "^cell_" } } } }),
 );
-const feed = originalFeed.describe(
-  "get_qzone_public_feeds 的完整 feeds 条目，原样保留 cell 字段，勿用 tid 拼造",
-);
+const feed = originalFeed.describe("原样传 get_qzone_public_feeds 的完整条目（含 cell），勿用 tid 拼造");
 const itemId = z.union([text(1024), z.int().nonnegative()]);
 const threadItem = native(z.looseObject({ id: itemId.describe("原始评论或回复编号") }).meta(nativeObject));
-const comment = threadItem.describe("详情或评论页返回的完整一级评论，保留 user 等原始字段");
+const comment = threadItem.describe("原样传详情或评论页的一级评论，含 user");
 const reply = threadItem.describe("该评论下的完整回复，保留 user 等原始字段");
 const cursor = text(65536);
 const publicText = text(12000);
@@ -202,7 +200,7 @@ const authorFeed = native(
 
 export const spaceActions = [
   write("set_qzone_profile", "修改空间资料", "account", profile, {
-    description: "修改当前账号的空间名称或说明。空字符串会清空对应字段。",
+    description: "修改本人空间名称或说明，空串清空对应字段",
     idempotent: true,
     receipt: z.null(),
   }),
@@ -215,33 +213,32 @@ export const spaceActions = [
       images,
     }),
     {
-      description:
-        "向当前账号的空间发表说说。先确认可见范围，1 会公开，64 仅自己可见。返回 tid 和发表时间 time。",
+      description: "发说说前确认受众，1 公开、64 仅自己。返回 tid、time",
       receipt: z.object({ tid, time: z.int().nonnegative() }),
     },
   ),
   write("delete_qzone_msg", "删除空间说说", "account", z.strictObject({ tid }), {
-    description: "按 tid 删除当前账号的一条说说，先核对原文。",
+    description: "按 tid 删除本人说说，先核对原文",
     destructive: true,
     receipt: z.null(),
   }),
   write("set_qzone_msg_right", "修改说说可见范围", "account", withAudience({ tid }), {
-    description: "修改当前账号已发表说说的查看权限。先确认受众，1 会公开。返回更新后的 ugc_right。",
+    description: "改本人说说权限，先确认受众，1 公开。返回 ugc_right",
     idempotent: true,
     destructive: true,
     receipt: z.object({ ugc_right: right }),
   }),
   write("like_qzone", "点赞空间说说", "account", like, {
-    description: "按 tid 给指定账号的说说点赞。先核对说说所属账号。",
+    description: "按 tid 赞说说，先核对所属账号",
     receipt: z.null(),
   }),
   write("unlike_qzone", "取消说说点赞", "account", like, {
-    description: "取消对指定说说的点赞。SnowLuma 标注此接口尚待真机核实。",
+    description: "取消说说点赞，接口待真机核实",
     receipt: z.null(),
   }),
   write("comment_qzone", "评论或回复空间说说", "account", postComment, {
     description:
-      "普通评论可带图。楼中楼仅支持文字，从 get_qzone_msg_detail 取一级父评论编号和作者，保留说说所属账号。返回新 comment_id，可能为空串。",
+      "评论可带图，楼中楼仅文字。从 get_qzone_msg_detail 取父评论编号和作者，保留说说所属账号。返回 comment_id，可为空串",
     receipt: z.object({
       comment_id: z.string().max(512),
       parent_comment_id: z.string().max(512).optional(),
@@ -257,7 +254,7 @@ export const spaceActions = [
       enable: z.boolean().describe("明确传 true 拉黑，false 解除拉黑"),
     }),
     {
-      description: "仅修改当前账号的 QQ 空间黑名单，按 user_id 指定对方。",
+      description: "按 user_id 修改本人空间黑名单",
       destructive: true,
       idempotent: true,
       receipt: z.null(),
@@ -272,13 +269,13 @@ export const spaceActions = [
     }),
     {
       description:
-        "生成 ark 原文，不发送。链接可能允许未登录者访问并含作者 QQ 号。若 requires_confirmation 为 true，发送前须展示 notice 并取得确认。",
+        "仅生成 ark。链接可能对未登录者开放并含作者 QQ 号。requires_confirmation=true 时发送前须展示 notice 并获确认",
       // Do not cache a potentially public share link in the replay receipt.
       receipt: z.object({ requires_confirmation: z.boolean() }),
     },
   ),
   read("get_qzone_public_feed_detail", "查看推荐动态详情", z.strictObject({ feed }), {
-    description: "读取推荐动态和首批评论。评论位于 feed.feed.cell_comment.comments，续页用 attach_info。",
+    description: "查推荐动态及首批评论 feed.feed.cell_comment.comments，续页用 attach_info",
   }),
   read(
     "get_qzone_public_comments",
@@ -288,7 +285,7 @@ export const spaceActions = [
       cursor: cursor.describe("原样传入同一动态详情或上一评论页的 attach_info"),
     }),
     {
-      description: "读取推荐动态的下一页评论。首批评论请先用 get_qzone_public_feed_detail 获取。",
+      description: "续读推荐动态评论，首批用 get_qzone_public_feed_detail",
     },
   ),
   read(
@@ -304,7 +301,7 @@ export const spaceActions = [
       page_size: count.default(20).describe("本次请求 1–100 条回复，默认 20"),
     }),
     {
-      description: "按同一条一级评论续读楼中楼回复，使用回复页的独立游标。",
+      description: "用独立回复游标续读同一一级评论的楼中楼",
     },
   ),
   write(
@@ -317,7 +314,7 @@ export const spaceActions = [
     }),
     {
       ...interaction,
-      description: "在空友爱看中推或取消推这条推荐动态，独立于普通点赞。",
+      description: "在空友爱看推或取消推动态，独立于点赞",
     },
   ),
   write(
@@ -327,15 +324,15 @@ export const spaceActions = [
     z.strictObject({ feed, enable: enableLike }),
     {
       ...interaction,
-      description: "给推荐动态点赞或取消赞。推动态请用 set_qzone_public_upvote。",
+      description: "赞或取消赞推荐动态。推动态用 set_qzone_public_upvote",
     },
   ),
   write("set_qzone_public_comment_like", "设置推荐动态评论点赞", "account", commentLike, {
     ...interaction,
-    description: "给推荐动态的评论或指定回复点赞或取消赞。请保留所选目标的原始 like.id。",
+    description: "赞或取消赞推荐动态评论或回复，保留目标原始 like.id",
   }),
   write("comment_qzone_public_feed", "评论推荐动态", "account", z.strictObject({ feed, content }), {
-    description: "在推荐动态下发布一级评论，可能公开可见。返回上游新评论。",
+    description: "发布推荐动态一级评论，可能公开，返回新评论",
     receipt: publicReceipt,
   }),
   write(
@@ -349,12 +346,12 @@ export const spaceActions = [
       reply: reply.optional().describe("定向回复时传该评论下的完整回复，省略则回复一级评论"),
     }),
     {
-      description: "在推荐动态的指定评论下发布回复，可能公开可见。返回上游新回复。",
+      description: "回复推荐动态评论，可能公开，返回新回复",
       receipt: publicReceipt,
     },
   ),
   write("delete_qzone_public_comment", "删除推荐动态评论", "account", z.strictObject({ feed, comment }), {
-    description: "删除指定一级评论，须有删除权限。先核对动态和评论作者。",
+    description: "删除一级评论需权限，先核对动态及评论作者",
     destructive: true,
     receipt: publicReceipt,
   }),
@@ -364,7 +361,7 @@ export const spaceActions = [
     "account",
     z.strictObject({ feed, comment, reply }),
     {
-      description: "删除一级评论下的指定回复，须有删除权限。先核对父评论和回复作者。",
+      description: "删除回复需权限，先核对父评论和回复作者",
       destructive: true,
       receipt: publicReceipt,
     },
@@ -379,7 +376,7 @@ export const spaceActions = [
     }),
     {
       ...interaction,
-      description: "按推荐动态中的作者信息蹲或取消蹲该作者，先核对作者身份。",
+      description: "按推荐动态作者信息蹲或取消蹲，先核对身份",
     },
   ),
   write(
@@ -394,8 +391,7 @@ export const spaceActions = [
         .describe("转发附言，省略时不附言"),
     }),
     {
-      description:
-        "转发至当前账号空间，可能公开，无法指定可见范围。仅在确认允许转发后使用，不同时评论或私发。",
+      description: "转发到本人空间可能公开，无法指定可见范围。须确认允许转发，不同时评论或私发",
       receipt: publicReceipt,
     },
   ),

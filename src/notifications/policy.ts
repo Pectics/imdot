@@ -8,7 +8,7 @@ export const duration = z
   .positive()
   .nullable()
   .optional()
-  .describe("静音秒数，省略为 24 小时，null 为永久。normal 不传此项");
+  .describe("秒数，默认 24 小时，null 永久。normal 省略");
 
 // Each adapter owns its target shape and valid modes. Changing the duration of
 // normal is meaningless: removing an override always restores inheritance.

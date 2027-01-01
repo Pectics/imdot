@@ -148,29 +148,28 @@ const download = z
   })
   .refine((p) => (p.file !== undefined) !== (p.file_id !== undefined), "file 和 file_id 必须二选一")
   .meta({ oneOf: [{ required: ["file"] }, { required: ["file_id"] }] });
-const downloadDescription = "限已上传文件或当前账号缓存的媒体 ID，合计最多 2 MiB，完成后一次返回 base64。";
+const downloadDescription = "限上传文件或本账号缓存 ID，最多 2 MiB，一次返回 base64";
 
 export const streamsActions = [
   write("upload_file_stream", "分块上传临时文件", "account", upload, {
     description:
-      "每次上传一块，最多 256 KiB。全部确认后以同一 stream_id 单独传 is_complete=true，完成回执的 file_path 为 upload:// 引用。仅上传，不发送消息。",
+      "每次上传一块，限 256 KiB。全确认后同 stream_id 单传 is_complete=true，file_path 返回 upload:// 引用。仅上传不发送",
     destructive: true, // reset discards an in-progress upload.
     receipt: z.discriminatedUnion("type", [progress, completed]),
   }),
   write("clean_stream_temp_file", "清理流式临时文件", "account", z.strictObject({}), {
-    description:
-      "删除上游未在传输的流式临时文件，可能使已返回的上传引用失效。返回清理数量、释放字节和跳过数量。",
+    description: "清理上游非传输中的临时文件，上传引用可能失效。返回清理数、释放字节及跳过数",
     destructive: true,
     receipt: cleanReceipt,
   }),
   read("download_file_stream", "流式下载文件", download, {
-    description: "按图片、语音顺序查找媒体。" + downloadDescription,
+    description: "先查图片后查语音。" + downloadDescription,
   }),
   read("download_file_image_stream", "流式下载图片", download, {
-    description: "仅查找图片缓存。" + downloadDescription,
+    description: "仅查图片缓存。" + downloadDescription,
   }),
   read("download_file_record_stream", "流式下载语音", download, {
-    description: "仅查找语音缓存。" + downloadDescription,
+    description: "仅查语音缓存。" + downloadDescription,
   }),
   read(
     "test_download_stream",
@@ -178,7 +177,7 @@ export const streamsActions = [
     z.strictObject({
       error: z.boolean().optional().describe("传 true 让上游在 10 个测试分块后返回错误，默认 false"),
     }),
-    { description: "验证 WebSocket 流式传输，成功后一次返回 10 个测试分块和结束帧，不访问 QQ。" },
+    { description: "验证 WebSocket 流。成功一次返回 10 个测试块和结束帧，不访问 QQ" },
   ),
 ] as const;
 

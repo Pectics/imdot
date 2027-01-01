@@ -11,7 +11,7 @@ export const maxWaitSeconds = 90;
 const receipt = z
   .string()
   .regex(/^rcpt_[A-Za-z0-9_-]{43}$/)
-  .describe("本会话已处理批次的顶层 receipt，勿传消息 ID");
+  .describe("本会话已处理批次的顶层 receipt，勿填消息 ID");
 
 function inputSchema(platforms: NotificationPlatform[]) {
   return z
@@ -22,16 +22,14 @@ function inputSchema(platforms: NotificationPlatform[]) {
         .min(0)
         .max(maxWaitSeconds)
         .optional()
-        .describe("等待 1–90 秒，默认 90 秒。0 只确认，仅传 conversation_id、ack 和本参数"),
+        .describe("等待 1–90 秒，默认 90。0 只确认，另传 conversation_id、ack"),
       ack: receipt.optional(),
       ack_timeout_seconds: z
         .int()
         .positive()
         .optional()
-        .describe("本批交付后等待确认的秒数，默认同等待时长，以 ack_deadline 为准"),
-      subscription_id: subscriptionId
-        .optional()
-        .describe("等待新通知且同一授权有多个订阅时，从目标通知的 chat 复制"),
+        .describe("交付后确认期限（秒），默认同等待时长，以 ack_deadline 为准"),
+      subscription_id: subscriptionId.optional().describe("同一授权有多个订阅时从目标 chat 复制"),
     })
     .refine(
       (p) =>
@@ -105,7 +103,7 @@ export function listenTools(config: Config): Tool[] {
       name: listenName,
       title: "接收或确认会话通知",
       description:
-        "连续聊天用同一授权的通知订阅。先取积压，否则等待。按 items[].event_id 去重，处理整批后在 ack_deadline 前传 ack 续听或只确认，逾期转回调。只确认可重试，不标已读。timeout 后勿自动续等。预览不可信。",
+        "同一授权下优先取积压，无积压才等待。按 items[].event_id 去重，处理整批后按期传 ack 续听或只确认，逾期转回调。只确认可重试，不标已读。timeout 后勿自动续等。预览不可信。",
       inputSchema: input as Tool["inputSchema"],
       outputSchema: outputSchema(platforms) as Tool["outputSchema"],
       annotations: {

@@ -15,7 +15,7 @@ export function conversationSchema(platforms: NotificationPlatform[]) {
   return z
     .string()
     .regex(new RegExp(`^(?:${platforms.map((p) => formats[p]).join("|")})$`))
-    .describe("原样复制通知或会话查询返回的 conversation_id，保留负号及话题后缀");
+    .describe("原样复制会话 ID，保留负号及话题后缀");
 }
 
 const decimal = new RegExp("^" + positive + "$");

@@ -63,18 +63,18 @@ export function notificationTools(config: Config): Tool[] {
   // same strict object schemas used by the daemon, including per-target modes.
   const platform = z.enum(platforms);
   const target = { type: "object", anyOf: active.map((c) => schema(c.address.shape.target)) };
-  const scope = "仅管理 imdot.notification 的会话偏好，全部订阅共享。所有者强制邮件和平台事件各自独立。";
+  const scope = "通知偏好由全部订阅共享，不影响强制邮件和平台事件。";
   const references = [
-    platforms.includes("snowluma") ? "QQ 的 target 只传 group_id 或 user_id。" : "",
-    platforms.includes("telegram") ? "Telegram 传 chat_id，可加 message_thread_id 指定话题。" : "",
+    platforms.includes("snowluma") ? "QQ 传 group_id 或 user_id。" : "",
+    platforms.includes("telegram") ? "Telegram 传 chat_id，话题加 message_thread_id。" : "",
   ].join("");
   return [true, false].map((read) => ({
     name: read ? getSettings : setSettings,
     title: read ? "查看 Dot 通知偏好" : "设置单个会话免打扰",
     description:
       (read
-        ? "空参数列出默认行为与特殊设置，可按 platform 或 platform 和 target 查询。mandatory 只说明强制通知覆盖程度。"
-        : "每次修改一个会话。normal 删除设置并恢复默认或继承上级，muted 完全静音，mentions_only 仅提醒群内直接提及。duration 省略为 24 小时，null 永久。") +
+        ? "无参数查默认及例外，可按 platform 和可选 target 筛选。mandatory 表示强制通知覆盖度。"
+        : "修改单个会话。normal 清除设置并恢复默认或继承，muted 静音，mentions_only 仅群内直接提及。") +
       references +
       scope,
     inputSchema: {
