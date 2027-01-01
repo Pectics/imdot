@@ -34,7 +34,7 @@ test("one inbound message independently matches a notification, a filtered platf
   const client = await connect(t, f.file, f.port);
   assert.deepEqual(
     (await client.listTools()).tools.map((t) => t.name),
-    [getSettings, setSettings, "imdot_listen", "imdot_ack"],
+    [getSettings, setSettings, "imdot_listen"],
   );
   const result = await post(f.port, "events/subscribe", {
     name: "snowluma.group_message",
@@ -158,7 +158,10 @@ test("OAuth over HTTP scopes notification delivery and conversation preferences"
   const auth = { headers: { ...headers, Authorization: "Bearer " + tokens.access_token } };
   const service = await f.start();
   const tools = (await post(f.port, "tools/list", {}, auth)).body.result.tools;
-  assert.equal(tools.length, 4);
+  assert.deepEqual(
+    tools.map((t) => t.name),
+    [getSettings, setSettings, "imdot_listen"],
+  );
   assert.deepEqual(
     (await post(f.port, "events/list", {}, auth)).body.result.events.map((e) => e.name),
     [name],
@@ -329,7 +332,7 @@ test("MCP 2026-07-28 receives independent notifications and applies mute at inta
   const { tools } = await client.listTools();
   assert.deepEqual(
     tools.map((t) => t.name),
-    [getSettings, setSettings, "imdot_listen", "imdot_ack"],
+    [getSettings, setSettings, "imdot_listen"],
   );
   const invoke = async (name, args) => {
     const res = await client.callTool(command(name, args));

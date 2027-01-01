@@ -16,8 +16,8 @@ test(
     const first = await f.start();
     const { hook, id } = await f.listen();
     const routes = Array.from({ length: 16 }, (_, index) => "snowluma:group:" + (group + index));
-    const invoke = async (name, args) => {
-      const { body } = await post(f.port, "tools/call", { name, arguments: args });
+    const listen = async (args) => {
+      const { body } = await post(f.port, "tools/call", { name: "imdot_listen", arguments: args });
       assert.ok(!body.result.isError);
       return body.result.structuredContent;
     };
@@ -25,7 +25,7 @@ test(
       outstanding = new Map(),
       expectedNative = new Set();
     for (let wave = 0; wave < 8; wave++) {
-      const waits = routes.map((conversation_id) => invoke("imdot_listen", { conversation_id }));
+      const waits = routes.map((conversation_id) => listen({ conversation_id }));
       await until(
         async () => (await f.status()).notifications.listen.waiting === 16,
         "all listeners registered",
@@ -50,7 +50,7 @@ test(
             return;
           }
           const { conversation_id, receipt } = hit;
-          const confirmation = await invoke("imdot_ack", { conversation_id, receipt });
+          const confirmation = await listen({ conversation_id, ack: receipt, timeout_seconds: 0 });
           assert.equal(confirmation.status, "acked");
           assert.equal(confirmation.event_id, hit.event_id);
         }),

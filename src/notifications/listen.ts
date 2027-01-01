@@ -4,7 +4,7 @@ import { conversationId } from "../conversation.js";
 import { invalid, log, PublicError } from "../errors.js";
 import type { McpEvents, NotificationTarget } from "../events/service.js";
 import { notificationData } from "./event.js";
-import { ackName, leaseMs, maxWaitSeconds, parseListen } from "./listen-tools.js";
+import { leaseMs, maxWaitSeconds, parseListen } from "./listen-tools.js";
 import { capacity, ListenOutbox, receiptKey, type Fallback } from "./outbox.js";
 import { previewTimeoutMs, type prepareNotification } from "./prepare.js";
 import { render, type Card } from "./render.js";
@@ -93,7 +93,8 @@ export class ConversationListener {
     const platforms = this.ctx.config.notifications!.platforms;
     const input = parseListen(platforms, params);
     const id = input.conversation_id;
-    if (input.name === ackName) return this.ack(id, input.receipt, grant);
+    // A final ACK must work even when the platform is offline or all wait slots are taken.
+    if (input.timeout_seconds === 0) return this.ack(id, input.ack!, grant);
     const platform = platforms.find((p) => id.startsWith(p + ":"));
     if (!platform || !this.online(platform)) throw new PublicError("该会话所属平台尚未就绪。");
     const matches = [...this.events.notificationTargets(false)].filter(

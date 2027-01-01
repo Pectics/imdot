@@ -60,7 +60,7 @@ test("settings tools are conditional, strict per adapter, and agree with the adv
     );
     assert.deepEqual(
       tools.map((t) => t.name),
-      [getSettings, setSettings, "imdot_listen", "imdot_ack"],
+      [getSettings, setSettings, "imdot_listen"],
     );
     for (const tool of tools.slice(0, 2)) {
       const read = tool.name === getSettings;
