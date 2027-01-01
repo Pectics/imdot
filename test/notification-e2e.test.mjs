@@ -792,3 +792,169 @@ test("unsubscribed notifications leave inbound content and preview resources unt
   assert.equal(f.mail.mails.length, 0);
   assert.equal(f.mail.auth, 0);
 });
+
+const waitTool = "imdot_experiment_wait_qq";
+const waitEnv = { IMDOT_WAIT_QQ: "group:" + group };
+const waitArgs = (timeout_seconds = 30, target = address.target) =>
+  command(waitTool, { target, timeout_seconds });
+const pendingWait = (f, count = 1) =>
+  until(async () => (await f.status()).calls.pending === count, "wait pending " + count);
+
+test("QQ wait experiment: configurable HTTP timeout, no automatic renewal", async (t) => {
+  const f = await fixture(t);
+  const service = await f.start(waitEnv);
+  await f.listen();
+  const seconds = Number(process.env.IMDOT_TEST_WAIT_SECONDS ?? 1);
+  const start = new Date().toISOString();
+  const result = (await post(f.port, "tools/call", waitArgs(seconds))).body.result;
+  const end = new Date().toISOString();
+  const data = result.structuredContent;
+  t.diagnostic(JSON.stringify({ start, end, data }));
+  assert.equal(data.status, "timeout");
+  assert.ok(data.elapsed_ms >= seconds * 1000 - 2);
+  assert.ok(Date.parse(data.ended_at) >= Date.parse(data.started_at));
+  assert.equal(data.message_id, undefined);
+  assert.equal((await f.status()).calls.pending, 0);
+  assert.match(service.capture.stderr, new RegExp(data.request_id + " start"));
+});
+
+test("QQ wait experiment: a single eligible arrival while other tools, native events and email continue", async (t) => {
+  const f = await fixture(t, { owner: true, events: true });
+  const service = await f.start(waitEnv);
+  const client = new Client(
+    { name: "wait-test", version: "1" },
+    { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+  );
+  t.after(() => client.close());
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL("http://127.0.0.1:" + f.port + "/mcp"), {
+      requestInit: { headers },
+    }),
+  );
+  assert.equal(client.getProtocolEra(), "modern");
+  const tool = (await client.listTools()).tools.find((tool) => tool.name === waitTool);
+  assert.equal(tool.annotations.readOnlyHint, true);
+  assert.equal((await client.callTool(waitArgs())).isError, true);
+  const { hook } = await f.listen();
+  const native = await webhook(t, f.cert.tls);
+  assert.ok(
+    (
+      await post(f.port, "events/subscribe", {
+        name: "snowluma.group_message",
+        arguments: { group_id: group },
+        delivery: { mode: "webhook", url: native.url, secret: key(4) },
+      })
+    ).body.result.id,
+  );
+  for (const args of [
+    waitArgs(0),
+    waitArgs(181),
+    waitArgs(1.5),
+    waitArgs(1, { user_id: group }),
+    waitArgs(1, { group_id: group, user_id: peer }),
+    waitArgs(1, { group_id: group + 1 }),
+  ])
+    assert.equal((await client.callTool(args)).isError, true);
+  await client.callTool(command(setSettings, { ...address, mode: "mentions_only" }));
+  f.snow.send(incoming(-710, "before"));
+  await until(async () => (await f.status()).notifications.delivery.accepted === 1, "initial wake");
+  const waiting = client.callTool(waitArgs());
+  await pendingWait(f);
+  assert.equal((await client.callTool(waitArgs())).isError, true);
+  assert.equal(
+    (await client.callTool(command(getSettings, address))).structuredContent.mode,
+    "mentions_only",
+  );
+  f.snow.send(incoming(-711, "other", true));
+  f.snow.send(ordinary(-712, "muted by policy"));
+  await until(async () => {
+    const s = await f.status();
+    return s.mandatory.accepted === 2 && s.events.accepted === 2 && s.notifications.delivery.accepted === 2;
+  }, "independent deliveries during wait");
+  assert.equal((await f.status()).calls.pending, 1);
+  t.diagnostic(new Date().toISOString() + " concurrent tools, email and both webhook paths completed");
+  f.snow.send(incoming(-710, "before"));
+  const injected = new Date().toISOString();
+  f.snow.send(incoming(-713, "eligible"));
+  const data = (await waiting).structuredContent;
+  const received = new Date().toISOString();
+  assert.equal(data.status, "message");
+  assert.equal(data.message_id, -713);
+  assert.equal(data.preview, "eligible");
+  assert.deepEqual(data.target, address.target);
+  t.diagnostic(
+    JSON.stringify({
+      start: data.started_at,
+      injected,
+      end: data.ended_at,
+      received,
+      elapsed_ms: data.elapsed_ms,
+    }),
+  );
+  await until(
+    () =>
+      hook.events.some((e) => items(e.body.data)[0].message_id === -713) &&
+      native.events.some((e) => e.body.data.message_id === -713),
+    "same native arrival",
+  );
+  assert.equal(hook.events.filter((e) => items(e.body.data)[0].message_id === -713).length, 1);
+  const next = client.callTool(waitArgs());
+  await pendingWait(f);
+  const reused = incoming(-713, "later arrival");
+  f.snow.send({ ...reused, time: reused.time + 1 });
+  assert.equal((await next).structuredContent.preview, "later arrival");
+  assert.doesNotMatch(service.capture.stderr, /eligible|muted by policy/);
+});
+
+test("QQ wait experiment: HTTP disconnect releases slot, shutdown interrupts long call", async (t) => {
+  const f = await fixture(t);
+  const service = await f.start(waitEnv);
+  await f.listen();
+  const controller = new AbortController();
+  const waiting = post(f.port, "tools/call", waitArgs(180), { signal: controller.signal });
+  await pendingWait(f);
+  controller.abort();
+  await assert.rejects(waiting, { name: "AbortError" });
+  await pendingWait(f, 0);
+  assert.match(service.capture.stderr, /wait-qq .* abort/);
+  const second = post(f.port, "tools/call", waitArgs(180));
+  await pendingWait(f);
+  const stop = service.stop();
+  assert.equal((await second).body.result.isError, true);
+  assert.equal((await stop).code, 0);
+});
+
+test("QQ wait experiment: OAuth grant, private target, hidden text and subscription replacement", async (t) => {
+  const f = await fixture(t, { oauth: true, includeText: false });
+  const grants = new Grants(f.ctx);
+  t.after(() => grants.close());
+  const issue = () => {
+    const verifier = randomBytes(32).toString("base64url");
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const tokens = grants.exchange(grants.approve(grants.pair(), challenge), verifier);
+    return { headers: { ...headers, Authorization: "Bearer " + tokens.access_token } };
+  };
+  const auth = issue();
+  await f.start({ IMDOT_WAIT_QQ: "private:" + peer });
+  const { hook } = await f.listen(auth);
+  const call = async (options = auth) =>
+    (await post(f.port, "tools/call", waitArgs(1, { user_id: peer }), options)).body.result;
+  assert.equal((await call(issue())).isError, true);
+  const first = call();
+  await pendingWait(f);
+  f.snow.send(incoming(-721, "no-preview", true));
+  const result = await first;
+  assert.equal(result.structuredContent.message_id, -721);
+  assert.doesNotMatch(JSON.stringify(result), /no-preview/);
+  const old = call();
+  await pendingWait(f);
+  await post(f.port, "events/unsubscribe", cancel(hook.url), auth);
+  await f.listen(auth, hook);
+  f.snow.send(incoming(-722, "replacement", true));
+  assert.equal((await old).isError, true);
+  const revoked = call();
+  await pendingWait(f);
+  grants.revoke(auth.headers.Authorization.slice(7));
+  f.snow.send(incoming(-723, "revoked", true));
+  assert.equal((await revoked).isError, true);
+});

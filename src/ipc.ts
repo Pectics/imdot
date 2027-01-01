@@ -96,8 +96,8 @@ export async function listenIpc(
       const input = call.safeParse(await readJson(req, MAX_REQUEST));
       if (!input.success) throw new PublicError("本地请求无效。", -32600);
       const controller = new AbortController();
-      if (res.destroyed) return;
-      res.once("close", () => controller.abort());
+      if (res.destroyed) controller.abort();
+      else res.once("close", () => controller.abort());
       const result = await dispatch(input.data, controller.signal);
       res.end(JSON.stringify({ result }));
     } catch (error) {

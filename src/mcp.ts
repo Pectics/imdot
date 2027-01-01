@@ -232,8 +232,8 @@ export async function startMcp(
         // responses for older clients, including the existing events API.
         // Each HTTP exchange closes over its own verified grant only.
         const disconnect = new AbortController();
-        res.once("close", () => disconnect.abort());
-        if (res.destroyed) return;
+        if (res.destroyed) disconnect.abort();
+        else res.once("close", () => disconnect.abort());
         const handle = toNodeHandler({
           async fetch(request) {
             if (await isLegacyRequest(request, body)) {
