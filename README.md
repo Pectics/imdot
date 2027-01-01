@@ -47,7 +47,7 @@ pnpm run match -c examples/chatgpt.json < examples/qq-event.json
 pnpm run catalog -c examples/dot-notifications.json
 ```
 
-`match` 按[样例配置](examples/chatgpt.json)试算，直接提及命中邮件规则（`mandatory.wouldSend` 为 `true`），关键词任务跳过（`events.wouldMatch` 为 `false`）。`catalog` 列出双平台共用的通知事件和两个偏好工具。整个过程只使用本地数据。
+`match` 按[样例配置](examples/chatgpt.json)试算，直接提及命中邮件规则（`mandatory.wouldSend` 为 `true`），关键词任务跳过（`events.wouldMatch` 为 `false`）。`catalog` 列出双平台共用的通知事件、两个偏好工具以及监听和确认工具。整个过程只使用本地数据。
 
 </details>
 
@@ -82,13 +82,15 @@ pnpm start
 
 运行 `pnpm run status`，查看 `notifications.delivery` 下的 `subscriptions`（有效订阅）和 `accepted`（回调受理数）。是否唤醒 Dot 请在客户端确认。[查看订阅诊断](docs/webhooks.md#订阅诊断)
 
+连续聊天时，Dot 可复制通知里的 `conversation_id`，[等待下一条并单独确认](docs/listen.md)。一次最多等 90 秒，未确认时由普通通知兜底。
+
 ## 你的权限和数据
 
 每份配置属于一位所有者，最多接入一个 QQ 账号和一个 Telegram 机器人。imdot 连接你已有的 Dot，不运行模型，也不归档聊天记录。
 
 - **限制写入范围。** 平台写入默认关闭。可按动作、QQ 群、好友或 Telegram 聊天授权。相同写入意图复用 `idempotency_key`，结果不明时先到原平台核实。消息、昵称和附件都按不可信的外部数据处理。
 - **保护私有目录。** 向导将配置写入 `imdot.json`，凭证写入 `.env`。`.imdot/` 包含订阅密钥、授权及偏好。请妥善保管这三项。远程配对默认长期有效，`pnpm run revoke` 可撤销全部远程授权。
-- **留意消息副本。** 待发内容保留在内存中，队满或强制停机可能丢失。[签名回调](docs/webhooks.md)的接收方和邮箱服务商可能保留副本。强制邮件支持 Microsoft、[Gmail](docs/gmail.md) 和 SMTP。
+- **留意消息副本。** 普通队列保留在内存中，队满或强制停机可能丢失。监听命中的单条通知会临时写入私有目录以便恢复，可能含已开启的预览。[签名回调](docs/webhooks.md)的接收方和邮箱服务商可能保留副本。强制邮件支持 Microsoft、[Gmail](docs/gmail.md) 和 SMTP。
 
 ## 部署与参考
 

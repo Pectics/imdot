@@ -414,3 +414,28 @@ test("one online platform can subscribe while inactive or mismatched sources sta
   assert.deepEqual(item.notice, { user_id: peer, target_id: self });
   assert.doesNotMatch(JSON.stringify(payloads), /wrong account|incoming-8/);
 });
+
+test("notification routes keep their binding through renewal and restart, never through recreation", async (t) => {
+  const ctx = context(t);
+  const { service, sent } = center(t, ctx);
+  const { id } = await service.events.change(subscribe(), false);
+  const original = service.events.notificationTarget(id);
+  await service.events.change(subscribe(defaultUrl, key(8)), false);
+  assert.equal(service.events.notificationTarget(id).binding, original.binding);
+  await service.events.change(subscribe(otherUrl), false);
+  emit(service, 8);
+  await service.drain(1000);
+  assert.equal(sent.length, 2);
+  const [a, b] = sent.map((r) => r.body.data.groups[0].chats[0]);
+  assert.equal(a.conversation_id, "snowluma:group:" + group);
+  assert.equal(a.items[0].event_id, b.items[0].event_id);
+  assert.notEqual(a.subscription_id, b.subscription_id);
+  assert.notEqual(sent[0].id, sent[1].id);
+  service.close();
+  const restored = center(t, ctx).service.events;
+  assert.equal(restored.notificationTarget(id).binding, original.binding);
+  await restored.change(cancel(), true);
+  assert.equal(restored.notificationTarget(id), undefined);
+  await restored.change(subscribe(defaultUrl, key(8)), false);
+  assert.notEqual(restored.notificationTarget(id).binding, original.binding);
+});

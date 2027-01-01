@@ -15,6 +15,7 @@ export type PreviewSources = {
   telegram?: Pick<TelegramConnection, "readPreview">;
 };
 type Job = (signal: AbortSignal) => Promise<void>;
+export const previewTimeoutMs = 2500;
 
 const groupInfo = z.object({ group_id: z.int(), group_name: z.string() });
 const userInfo = z.object({
@@ -30,7 +31,7 @@ const forwardInfo = z.object({ messages: z.unknown() });
 async function run(jobs: Job[], parent: AbortSignal) {
   const stop = new AbortController();
   const signal = AbortSignal.any([parent, stop.signal]);
-  const deadline = setTimeout(() => stop.abort(), 2500);
+  const deadline = setTimeout(() => stop.abort(), previewTimeoutMs);
   const done = Promise.withResolvers<void>();
   const abort = () => done.resolve();
   signal.addEventListener("abort", abort, { once: true });

@@ -24,6 +24,9 @@ export const grantId = z.string().regex(/^[\w-]{43}$/);
 const stored = z.strictObject({
   owner: z.union([qqId, z.string().regex(/^notification:[0-9a-f]{64}$/)]),
   grant: grantId.optional(),
+  // A resumed lease must not cross an unsubscribe / recreate, even when the
+  // URL, secret and grant are reused. Older rows have an implicit first epoch.
+  instance: z.uuid().optional(),
   id: z.string(),
   url: z.string().min(1).max(4096),
   rule: z.union([ruleSchema, telegramRuleSchema, notificationRule]),
@@ -74,6 +77,7 @@ export class SubscriptionStore {
       for (const row of rows) {
         if (
           row.owner !== owner ||
+          (row.instance !== undefined && typeof owner !== "string") ||
           !this.accepts(row.rule) ||
           subscriptionId(owner, row.url, row.rule) !== row.id ||
           this.records.has(row.id)

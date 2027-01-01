@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { type SnowLumaConfig } from "../config.js";
 import { PublicError, log, safeError } from "../errors.js";
 import type { NotificationData } from "../notifications/event.js";
@@ -22,7 +22,21 @@ const maxRetries = 2;
 const rotationWindow = 300_000;
 type Mutation = { controller: AbortController; pending: Promise<unknown> };
 type Revision = { generation: symbol; blocked: boolean; subscribeSeq?: number };
-type Target = { id: string; generation: symbol };
+export type NotificationTarget = {
+  id: string;
+  generation: symbol;
+  grant?: string;
+  binding: string;
+  expires: number;
+};
+type NotificationDelivery = {
+  eventId: string;
+  timestamp: string;
+  // Settle a durable fallback only after the normal delivery policy reaches
+  // a terminal result. Eviction, interruption and loss of readiness release it.
+  settle?: () => void;
+  release?: () => void;
+};
 type NotificationScope = {
   notificationOwner: string;
   callbackHosts?: string[];
@@ -116,13 +130,14 @@ export class McpEvents {
 
   // A renewable connection can outlive its access token. Bound the granted
   // TTL to the authorization itself, including when it was shortened.
-  private grantExpiry(grant?: string) {
+  private grantExpiry(grant?: string, unavailable?: () => void) {
     if (grant === undefined) return Infinity;
     try {
       const value = this.grantActive(grant);
       if (value === true) return Infinity;
       return typeof value === "number" && Number.isSafeInteger(value) ? value : 0;
     } catch {
+      unavailable?.();
       return 0;
     }
   }
@@ -209,7 +224,8 @@ export class McpEvents {
         : undefined;
       const expires = Math.min(now + ttlMs, this.grantExpiry(grant));
       if (expires <= now) throw new SubscriptionError("grant_inactive", "OAuth 授权已失效，请重新授权。");
-      this.store.set({ ...destination, owner: this.owner, grant, rule, expires, previous });
+      const instance = "notification" in rule ? (sameGrant ? old.instance : randomUUID()) : undefined;
+      this.store.set({ ...destination, owner: this.owner, grant, rule, expires, previous, instance });
       // Claim persistence only after the store's atomic replacement has succeeded.
       change.effect = sameGrant ? "renewed" : "created";
       if (sameGrant) change.previousSubscribe = revision?.subscribeSeq;
@@ -257,17 +273,27 @@ export class McpEvents {
 
   // Snapshot eligible recipients at ingress. A generation survives same-grant
   // renewals, while cancellation and grant replacement cancel outstanding deliveries.
-  *notificationTargets(): Generator<Target> {
+  *notificationTargets(countSkipped = true): Generator<NotificationTarget> {
     if (this.stopping || typeof this.owner !== "string" || !this.authorized()) return;
     for (const row of this.store.values()) {
-      const revision = this.revisions.get(row.id);
-      if (!revision || row.expires <= Date.now()) continue;
-      if (revision.blocked || !this.granted(row.grant)) {
-        this.counts.skipped++;
-        continue;
-      }
-      yield { id: row.id, generation: revision.generation };
+      const target = this.notificationTarget(row.id);
+      if (target) yield target;
+      else if (countSkipped && row.expires > Date.now() && this.revisions.has(row.id)) this.counts.skipped++;
     }
+  }
+
+  // This check does not require a live platform connection: a restored outbox
+  // can distinguish an offline source from an expired or replaced subscription.
+  notificationTarget(id: string, unavailable?: () => void): NotificationTarget | undefined {
+    const revision = this.revisions.get(id);
+    const row = this.store.active(id);
+    if (!revision || revision.blocked || !row || !("notification" in row.rule)) return;
+    const expires = Math.min(row.expires, this.grantExpiry(row.grant, unavailable));
+    if (expires <= Date.now()) return;
+    const binding = createHash("sha256")
+      .update(JSON.stringify([id, row.instance, row.grant]))
+      .digest("base64url");
+    return { id, generation: revision.generation, grant: row.grant, binding, expires };
   }
 
   private active(id: string, generation: symbol) {
@@ -277,29 +303,40 @@ export class McpEvents {
     if (row && this.granted(row.grant)) return row;
   }
 
-  enqueueNotification({ id, generation }: Target, prepare: Prepare) {
+  enqueueNotification(
+    { id, generation }: NotificationTarget,
+    prepare: Prepare,
+    delivery: NotificationDelivery,
+  ) {
     const row = this.active(id, generation);
     if (!row || !("notification" in row.rule)) return false;
-    const eventId = "evt_" + randomUUID();
-    const timestamp = new Date().toISOString();
+    // A durable fallback can wait for space without evicting an unrelated
+    // notification or repeatedly reporting a non-existent queue drop.
+    if (delivery.release && this.queue.full) return false;
+    const { eventId, timestamp } = delivery;
     const name = eventName(row.rule);
     let build: Prepare | undefined = prepare;
     let body: string;
-    return this.queue.enqueue(generation, row.url, async (signal, attempt) => {
-      // Resolve optional previews only in a worker. All retries use the
-      // original event ID, timestamp and serialized data, even after renewal.
-      if (build) {
-        if (!this.active(id, generation)) {
-          this.counts.skipped++;
-          return;
+    return this.queue.enqueue(
+      generation,
+      row.url,
+      async (signal, attempt) => {
+        // Resolve optional previews only in a worker. All retries use the
+        // original event ID, timestamp and serialized data, even after renewal.
+        if (build) {
+          if (!this.active(id, generation)) {
+            this.counts.skipped++;
+            return;
+          }
+          const data = await build(signal);
+          build = undefined;
+          if (signal.aborted) return;
+          body = JSON.stringify({ eventId, name, timestamp, data, cursor: null });
         }
-        const data = await build(signal);
-        build = undefined;
-        if (signal.aborted) return;
-        body = JSON.stringify({ eventId, name, timestamp, data, cursor: null });
-      }
-      return this.deliver(id, generation, eventId, body, signal, attempt);
-    });
+        return this.deliver(id, generation, eventId, body, signal, attempt, delivery.settle);
+      },
+      delivery.release,
+    );
   }
 
   private report(message: string) {
@@ -327,6 +364,7 @@ export class McpEvents {
     body: string,
     signal: AbortSignal,
     attempt: number,
+    settle?: () => void,
   ) {
     const row = this.active(id, generation);
     if (!row) {
@@ -347,6 +385,7 @@ export class McpEvents {
     if (signal.aborted) return;
     if (status !== undefined && status >= 200 && status < 300) {
       this.counts.accepted++;
+      settle?.();
       this.problem = undefined;
       return;
     }
@@ -363,6 +402,7 @@ export class McpEvents {
       this.counts.exhausted++;
     }
     this.fail(reason, status);
+    settle?.();
   }
 
   private stopAccepting() {

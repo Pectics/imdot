@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { notificationAccount, type Context, type NotificationPlatform } from "../config.js";
+import { conversationId } from "../conversation.js";
 import { PublicError } from "../errors.js";
 import { openPrivateDb } from "../private-db.js";
 import { qqCoverage } from "../snowluma/notifications.js";
@@ -124,6 +125,7 @@ export class NotificationPreferences {
     return {
       platform: address.platform,
       target: address.target,
+      conversation_id: conversationId(address.target),
       mode: row?.mode ?? "normal",
       expires_at: row?.expires ? new Date(row.expires).toISOString() : null,
       ...(row && addressKey(row.address) !== addressKey(address)

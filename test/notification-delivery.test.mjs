@@ -141,6 +141,7 @@ test("the 256 KiB limit preserves IDs and text while fitting optional images", (
     target: { group_id: group },
     title: "group",
     sourceEvent: "snowluma.group_message",
+    eventId: "evt_00000000-0000-4000-a000-000000000001",
     timeZone: "UTC",
     localTime: notificationTime("UTC")(timestamp),
     timestamp,

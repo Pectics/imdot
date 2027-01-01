@@ -1,6 +1,6 @@
 // 每次只占用一个 HTTP 请求的并发位。返回毫秒数表示释放并发位后再重试。
 type Attempt = (signal: AbortSignal, attempt: number) => Promise<number | void>;
-type Job = { run: Attempt; attempt: number };
+type Job = { run: Attempt; attempt: number; release?: () => void };
 type Lane = {
   endpoint: string;
   ready: Job[];
@@ -31,6 +31,10 @@ export class WebhookQueue {
     return this.queued + this.waiting + this.inFlight;
   }
 
+  get full() {
+    return this.queued + this.waiting >= capacity;
+  }
+
   get status() {
     return {
       state: this.state,
@@ -46,7 +50,7 @@ export class WebhookQueue {
     };
   }
 
-  enqueue(key: symbol, endpoint: string, run: Attempt) {
+  enqueue(key: symbol, endpoint: string, run: Attempt, release?: () => void) {
     if (this.state !== "open") return false;
     let lane = this.lanes.get(key);
     if (!lane) {
@@ -54,7 +58,7 @@ export class WebhookQueue {
       this.lanes.set(key, lane);
     }
     if (this.admit(lane)) {
-      lane.ready.push({ run, attempt: 0 });
+      lane.ready.push({ run, attempt: 0, release });
       this.queued++;
       this.highWatermark = Math.max(this.highWatermark, this.pending);
       this.pump();
@@ -67,16 +71,20 @@ export class WebhookQueue {
   // 满载时给积压少的订阅留机会。优先丢弃最大积压中的队尾，避免持续
   // 命中的一条规则占满整个队列，令后续订阅每次都在入队前被丢弃。
   private admit(lane: Lane) {
-    if (this.queued + this.waiting < capacity) return true;
+    if (!this.full) return true;
     this.fail("queue_full");
     let largest = lane;
     for (const other of this.lanes.values()) if (backlog(other) > backlog(largest)) largest = other;
     if (backlog(largest) <= backlog(lane) + 1) return false;
-    if (largest.ready.pop()) this.queued--;
-    else {
+    const evicted = largest.ready.pop();
+    if (evicted) {
+      this.queued--;
+      evicted.release?.();
+    } else {
       const [job, timer] = largest.delayed.entries().next().value!;
       clearTimeout(timer);
       largest.delayed.delete(job);
+      job.release?.();
       this.waiting--;
     }
     return true;
@@ -126,7 +134,7 @@ export class WebhookQueue {
     } catch {
       if (!controller.signal.aborted) this.fail("internal");
     }
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted) return job.release?.();
     this.release(lane, controller);
     if (delay !== undefined && this.admit(lane)) {
       this.waiting++;
@@ -139,7 +147,7 @@ export class WebhookQueue {
         this.pump();
       }, delay);
       lane.delayed.set(job, timer);
-    }
+    } else job.release?.();
     this.retire(key, lane);
     this.pump();
   }
@@ -150,8 +158,12 @@ export class WebhookQueue {
     this.cancelled += backlog(lane);
     this.queued -= lane.ready.length;
     this.waiting -= lane.delayed.size;
+    for (const job of lane.ready) job.release?.();
     lane.ready.length = 0;
-    for (const timer of lane.delayed.values()) clearTimeout(timer);
+    for (const [job, timer] of lane.delayed) {
+      clearTimeout(timer);
+      job.release?.();
+    }
     lane.delayed.clear();
     for (const controller of lane.active) {
       if (controller.signal === except) continue;

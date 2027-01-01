@@ -52,6 +52,8 @@ OAuth 订阅只额外保存授权记录 ID。daemon 在订阅验证前后、匹�
 
 本机检查使用当前 CLI 的 MCP 处理逻辑，不启动监听端口，也不增加在线服务的请求计数。按 [MCP 的 JSON Schema 规则](https://modelcontextprotocol.io/specification/2026-07-28/basic#json-schema-usage)，省略根 `$schema` 时默认使用 2020-12。显式指定 Draft-07 需要接收端支持该方言。诊断用 Ajv 的 2020-12 实现编译本机事件目录，不下载远程引用。10 个 QQ 事件对应 20 份 schema。客户端的可用条件和验证步骤见 [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events#test-in-chatgpt)。
 
+启用[会话监听](listen.md)时，诊断还会显示正在等待、待确认、未结算、已确认和兜底入队的数量。监听期间的单条确认不会计入普通 webhook 受理数。检查本身不会接收或确认通知，也不显示会话、回执或消息内容。旧版状态快照没有这些字段时仍可分析。
+
 ## 订阅诊断
 
 在服务所在机器运行 `pnpm run status`。合并启动时，`httpRequests` 分别记录 `initialize`、`server/discover`、`events/list`、`events/subscribe` 和 `events/unsubscribe` 最近一次完成的已鉴权 HTTP 请求。旧版状态可能缺少发现请求的 `lastRpc`。`lastStatus` 是 HTTP 状态码，`lastRpc.outcome` 从实际返回的 JSON-RPC 响应读取，取值为 `success`、`error` 或 `unknown`（没有可识别的响应）。HTTP 200 仍可能有 `lastRpc.code` 和 `lastRpc.reason`。
@@ -101,7 +103,7 @@ OAuth 订阅只额外保存授权记录 ID。daemon 在订阅验证前后、匹�
 
 daemon 正常停止时调用 `drain(timeoutMs)`，拒绝新事件与订阅变更，中止未完成的订阅验证，等待已接收的投递及重试。当前宽限时间为 8 秒。队列清空或宽限期结束后返回，随后由 `close()` 清除等待项并中止剩余请求。
 
-每个平台账号的订阅单独保存在私有目录 `.imdot` 下，包含筛选条件、回调地址及密钥，文件权限应为 0600。启动时核对文件所有者、权限、记录结构、平台、账号和订阅 ID，清理过期记录及过期轮换密钥。文件损坏或权限不安全时保留原文件并报告错误，其他通道独立运行。待发送正文、退避队列和聊天历史不会写入订阅文件。进程重启后只恢复订阅，不回放中断的投递。
+每个平台账号的订阅单独保存在私有目录 `.imdot` 下，包含筛选条件、回调地址及密钥，文件权限应为 0600。启动时核对文件所有者、权限、记录结构、平台、账号和订阅 ID，清理过期记录及过期轮换密钥。文件损坏或权限不安全时保留原文件并报告错误，其他通道独立运行。待发送正文、退避队列和聊天历史不会写入订阅文件。进程重启后恢复订阅，普通内存队列不回放。由 [imdot_listen](listen.md) 暂缓的单条通知另有私有恢复记录，未结算时重新核对原订阅并尝试投递。
 
 ## 本地验证
 

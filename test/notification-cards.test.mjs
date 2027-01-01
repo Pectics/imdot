@@ -38,6 +38,7 @@ function notificationOf(message, include = true) {
     ...card,
     platform: "snowluma",
     sourceEvent: "snowluma.group_message",
+    eventId: "evt_00000000-0000-4000-a000-000000000001",
     timeZone: "UTC",
     localTime: notificationTime("UTC")(card.timestamp),
   });

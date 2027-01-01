@@ -1,6 +1,7 @@
 import type { Config } from "./config.js";
 import { eventDefinitions } from "./events/protocol.js";
 import { notificationEvent } from "./notifications/event.js";
+import { listenTools } from "./notifications/listen-tools.js";
 import { notificationTools } from "./notifications/tools.js";
 import { toolCatalog } from "./snowluma/tools.js";
 import { telegramCatalog } from "./telegram/tools.js";
@@ -11,6 +12,7 @@ export function catalog(config: Config, oauth = false) {
     ...toolCatalog(config.snowluma),
     ...telegramCatalog(config.telegram),
     ...notificationTools(config),
+    ...listenTools(config),
   ];
   const events = [
     ...(config.snowluma?.events ? eventDefinitions : []),

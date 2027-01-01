@@ -15,97 +15,17 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv
 import { name, items, subscribe, cancel, subscribed } from "./notification-fixture.mjs";
 import { decodeUpdate } from "../dist/telegram/events.js";
 import { loadConfig } from "../dist/config.js";
-import { rpc } from "../dist/ipc.js";
+import { fixture } from "./notification-server.mjs";
 import { Grants } from "../dist/oauth/store.js";
 import { getSettings, setSettings } from "../dist/notifications/tools.js";
-import { configFile, child, connect, post, headers, freePort, until } from "./support.mjs";
-import { snowFixture, env, group, peer, self, incoming } from "./snowluma.mjs";
-import { localSmtp, mailText, password, webhook, key, verifySigned } from "./notifications.mjs";
-import { localTls } from "./tls.mjs";
-import { botId, chatId, env as tgEnv } from "./telegram-fixture.mjs";
+import { configFile, child, connect, post, headers, until } from "./support.mjs";
+import { group, peer, self, incoming } from "./snowluma.mjs";
+import { mailText, webhook, key, verifySigned } from "./notifications.mjs";
+import { botId, chatId } from "./telegram-fixture.mjs";
 
 const address = { platform: "snowluma", target: { group_id: group } };
 const command = (name, args) => ({ name, arguments: args });
 const ordinary = (id, text) => ({ ...incoming(id, text), message: [{ type: "text", data: { text } }] });
-
-async function fixture(
-  t,
-  {
-    owner = false,
-    events = false,
-    bot = false,
-    oauth = false,
-    includeText = true,
-    notificationPreview = includeText,
-    includeMedia,
-    reads = [],
-  } = {},
-) {
-  const cert = localTls(t);
-  const mail = await localSmtp(t, cert.tls);
-  const email = { ...mail.config, includeText };
-  const port = await freePort();
-  const snow = await snowFixture(t);
-  const config = {
-    version: 1,
-    mcp: { transport: "http", port, ...(oauth ? { publicOrigin: "https://test.example.invalid" } : {}) },
-    snowluma: { ...snow.config, reads, writes: [], events },
-    ...(bot ? { telegram: { botId, polling: true, reads: [] } } : {}),
-    ...(owner
-      ? {
-          mandatory: {
-            email,
-            rules: [
-              { message_type: "group", group_id: group },
-              { message_type: "group", at_self: true },
-            ],
-          },
-        }
-      : {}),
-    notifications: {
-      includeText: notificationPreview,
-      includeMedia,
-      platforms: bot ? ["snowluma", "telegram"] : ["snowluma"],
-    },
-  };
-  const file = configFile(t, config);
-  const ctx = loadConfig(file);
-  let live = ctx;
-  const status = () => rpc(live, "status");
-  async function start(extra = {}) {
-    live = loadConfig(file);
-    const service = child(t, "start", file, [], {
-      ...env,
-      ...(includeMedia && { PATH: process.env.PATH }),
-      ...(bot ? tgEnv : {}),
-      IMDOT_SMTP_PASSWORD: password,
-      NODE_OPTIONS: [
-        cert.client,
-        "--import=" + new URL("./loopback-hook.mjs", import.meta.url).href,
-        bot ? tgEnv.NODE_OPTIONS : "",
-      ].join(" "),
-      ...extra,
-    });
-    await until(
-      () => service.capture.stderr.includes("daemon 已启动") || service.proc.exitCode !== null,
-      "fixture startup",
-    );
-    assert.equal(service.proc.exitCode, null, service.capture.stderr);
-    await until(async () => {
-      const s = await status();
-      return s.snowluma.state === "ready" && (!bot || s.telegram.state === "ready");
-    }, "online");
-    return service;
-  }
-  async function listen(auth, hook = undefined) {
-    hook ??= await webhook(t, cert.tls);
-    const result = (await post(port, "events/subscribe", subscribe(hook.url), auth)).body;
-    assert.ok(result.result?.id, JSON.stringify(result.error));
-    verifySigned(hook.challenges[0], result.result.id, key(7));
-    return { hook, id: result.result.id };
-  }
-  return { cert, ctx, file, config, port, mail, snow, status, start, listen };
-}
 
 test("one inbound message independently matches a notification, a filtered platform event and Mandatory mail", async (t) => {
   const f = await fixture(t, { owner: true, events: true });
@@ -114,7 +34,7 @@ test("one inbound message independently matches a notification, a filtered platf
   const client = await connect(t, f.file, f.port);
   assert.deepEqual(
     (await client.listTools()).tools.map((t) => t.name),
-    [getSettings, setSettings],
+    [getSettings, setSettings, "imdot_listen", "imdot_ack"],
   );
   const result = await post(f.port, "events/subscribe", {
     name: "snowluma.group_message",
@@ -173,7 +93,13 @@ test("one inbound message independently matches a notification, a filtered platf
   assert.equal(item.preview, "test-one");
   assert.doesNotMatch(mailText(mail) + JSON.stringify(hook.events[0]), /闲聊小组|该群已被封禁|昵称/);
   const changed = await invoke(setSettings, { ...address, mode: "muted", duration: null });
-  assert.deepEqual(changed, { ...address, mode: "muted", expires_at: null, mandatory: "always" });
+  assert.deepEqual(changed, {
+    ...address,
+    conversation_id: "snowluma:group:" + group,
+    mode: "muted",
+    expires_at: null,
+    mandatory: "always",
+  });
   f.snow.send(incoming(-302, "test-two"));
   await until(async () => {
     const s = await f.status();
@@ -232,7 +158,7 @@ test("OAuth over HTTP scopes notification delivery and conversation preferences"
   const auth = { headers: { ...headers, Authorization: "Bearer " + tokens.access_token } };
   const service = await f.start();
   const tools = (await post(f.port, "tools/list", {}, auth)).body.result.tools;
-  assert.equal(tools.length, 2);
+  assert.equal(tools.length, 4);
   assert.deepEqual(
     (await post(f.port, "events/list", {}, auth)).body.result.events.map((e) => e.name),
     [name],
@@ -403,7 +329,7 @@ test("MCP 2026-07-28 receives independent notifications and applies mute at inta
   const { tools } = await client.listTools();
   assert.deepEqual(
     tools.map((t) => t.name),
-    [getSettings, setSettings],
+    [getSettings, setSettings, "imdot_listen", "imdot_ack"],
   );
   const invoke = async (name, args) => {
     const res = await client.callTool(command(name, args));

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   notificationAccount,
   notificationCallbackHosts,
@@ -15,6 +15,7 @@ import { mentionsBot, telegramNotification } from "../telegram/notifications.js"
 import { decoderAvailable } from "./thumbnail.js";
 import { defaultTimeZone, notificationTime } from "./display.js";
 import { prepareNotification, type PreviewSources } from "./prepare.js";
+import { ConversationListener } from "./listen.js";
 import { NotificationPreferences } from "./preferences.js";
 
 type DeliveryOptions = {
@@ -38,13 +39,14 @@ function scopeFor({ config }: Context) {
 }
 
 // Conversation preferences are shared by the configured accounts and checked
-// once at ingress. Every eligible subscription gets a separate webhook job.
+// once at ingress. Each subscription owns a separate delivery decision.
 export class Notifications {
   private readonly settings: NotificationPreferences;
   private readonly timeZone: string;
   private readonly localTime: ReturnType<typeof notificationTime>;
   private received = 0;
   private enqueued = 0;
+  readonly listener: ConversationListener;
   readonly events: McpEvents;
   private readonly sent = new OwnGroupMessages();
   private readonly includeText: boolean;
@@ -70,6 +72,7 @@ export class Notifications {
         options.post,
         options.grantActive,
       );
+      this.listener = new ConversationListener(ctx, scope.notificationOwner, this.events, options.online);
     } catch (error) {
       this.settings.close();
       throw error;
@@ -91,6 +94,7 @@ export class Notifications {
       received: this.received,
       enqueued: this.enqueued,
       delivery: this.events.status,
+      listen: this.listener.status,
     };
   }
 
@@ -129,29 +133,34 @@ export class Notifications {
       this.muted++;
       return;
     }
+    const eventId = "evt_" + randomUUID();
+    const timestamp = new Date().toISOString();
     const content = {
+      eventId,
       ...card,
       platform,
       sourceEvent: sourceName(event),
       timeZone: this.timeZone,
       localTime: this.localTime(card.timestamp),
     } as const;
-    const prepare = prepareNotification(
-      content,
-      this.ctx.config,
-      this.options.sources ?? {},
-      this.thumbnails,
-    );
     for (const target of targets) {
-      if (this.events.enqueueNotification(target, prepare)) this.enqueued++;
+      // Keep webhook IDs independent per endpoint. The item event_id is the
+      // same across all copies of this arrival, including listen responses.
+      const delivery = { eventId: targets.length === 1 ? eventId : "evt_" + randomUUID(), timestamp };
+      const card = { ...content, subscriptionId: target.id };
+      const prepare = prepareNotification(card, this.ctx.config, this.options.sources ?? {}, this.thumbnails);
+      if (this.listener.offer(target, card, delivery, prepare)) continue;
+      if (this.events.enqueueNotification(target, prepare, delivery)) this.enqueued++;
     }
   }
 
   drain(timeoutMs: number) {
+    this.listener.drain();
     return this.events.drain(timeoutMs);
   }
 
   close() {
+    this.listener.close();
     this.events.close();
     this.settings.close();
   }

@@ -1,3 +1,4 @@
+import { telegramConversation } from "../conversation.js";
 import { WriteReceipts, type Reserve } from "../idempotency.js";
 import type { Tool } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -81,7 +82,7 @@ function tool(method: TelegramMethod, description: string, fields: z.ZodRawShape
 // getUpdates and getWebhookInfo belong exclusively to the connection.
 const tools = [
   tool("getMe", "核验并查询当前机器人。", {}),
-  tool("getChat", "查询聊天资料。只读查询也可使用公开超级群或频道的 @username。", chat),
+  tool("getChat", "查询聊天资料，含 conversation_id。只读查询也可使用公开超级群或频道的 @username。", chat),
   tool("getChatAdministrators", "查询聊天管理员，return_bots 可包含其他机器人。", {
     ...chat,
     return_bots: z.boolean().optional().describe("是否包含具有管理员权限的其他机器人"),
@@ -172,10 +173,17 @@ export class TelegramTools {
       input.data.name.slice("telegram_".length),
       input.data.arguments,
     );
-    if (!write)
-      return this.invoke(method, data).catch((error) => {
+    if (!write) {
+      const response = await this.invoke(method, data).catch((error) => {
         throw safeError(error);
       });
+      const result = response.result;
+      if (method !== "getChat" || !result || typeof result !== "object" || Array.isArray(result))
+        return response;
+      const { conversation_id, ...chat } = result as Result;
+      const id = telegramConversation(chat.id);
+      return { ...response, result: id ? { ...chat, conversation_id: id } : chat };
+    }
     return this.receipts.execute(key, method, data, async () => {
       try {
         const value = await this.invoke(method, data);

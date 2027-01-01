@@ -1,3 +1,4 @@
+import { conversationId } from "../conversation.js";
 import { webhookBodyLimit } from "../events/webhook.js";
 import type { TelegramMedia } from "../telegram/notifications.js";
 import type { QQMedia } from "../snowluma/media.js";
@@ -7,6 +8,8 @@ import type { Address } from "./tools.js";
 import { excerpt, line } from "./display.js";
 
 export type Card = {
+  eventId: string;
+  subscriptionId?: string;
   platform: "snowluma" | "telegram";
   target: Address["target"];
   sourceEvent: string;
@@ -39,6 +42,7 @@ export type PreviewImage = { type: "image" | "video"; content: Buffer };
 export function render(card: Card, images: PreviewImage[] = []): NotificationData {
   const urgent = Number(card.urgent);
   const item: NotificationItem = {
+    event_id: card.eventId,
     source_event: card.sourceEvent,
     timestamp: card.timestamp,
     local_time: card.localTime,
@@ -57,6 +61,8 @@ export function render(card: Card, images: PreviewImage[] = []): NotificationDat
     preview: excerpt(card.preview, 50),
   };
   const chat = {
+    subscription_id: card.subscriptionId,
+    conversation_id: conversationId(card.target, card.directTopicId),
     target: card.target,
     title: line(card.title, 256),
     name: excerpt(card.chatName, 40),
