@@ -186,3 +186,69 @@ test("the 256 KiB limit preserves IDs and text while fitting optional images", (
   assert.equal(item.thumbnails.length, 1);
   assert.equal(item.forward.count, 17);
 });
+
+test("only the final UTF-8 envelope splits a burst, including supplementary characters and JSON escaping", async (t) => {
+  const text = '🐳"\\漢'.repeat(15);
+  const { emit, service, sent } = await start(t);
+  const count = 1600;
+  for (let i = 0; i < count; i++) emit(i + 1, { text });
+  await service.drain(10000);
+  const all = sent.flatMap((r) => items(r.body.data));
+  assert.equal(all.length, count);
+  assert.equal(new Set(all.map((v) => v.event_id)).size, count);
+  assert.deepEqual(
+    all.map((v) => v.message_id),
+    Array.from({ length: count }, (_, i) => i + 1),
+  );
+  assert.ok(sent.length >= 2);
+  assert.ok(items(sent[0].body.data).length > 128);
+  assert.equal(new Set(sent.map((r) => r.id)).size, sent.length);
+  for (const [i, r] of sent.entries()) {
+    const { data } = r.body;
+    assert.ok(Buffer.byteLength(r.raw) <= webhookBodyLimit);
+    assert.equal(data.folded, 0);
+    assert.equal(data.total, items(data).length);
+    if (!sent[i + 1]) continue;
+    const next = structuredClone(r.body);
+    next.data.total++;
+    next.data.summary = next.data.total + " 条通知";
+    const group = next.data.groups[0];
+    group.total++;
+    group.chats[0].total++;
+    group.chats[0].items.push(items(sent[i + 1].body.data)[0]);
+    assert.ok(Buffer.byteLength(JSON.stringify(next)) > webhookBodyLimit);
+  }
+});
+
+test("a split POST has independent retry state, keeps its ID and never replays a successful prefix", async (t) => {
+  const attempts = [];
+  const { service, emit } = await start(t, async (id, raw) => {
+    attempts.push({ id, raw });
+    return { status: attempts.length === 2 ? 503 : 202, body: "" };
+  });
+  for (let n = 1; n <= 240; n++) emit(n, { text: "一" + "\u20dd".repeat(511) });
+  await service.drain(5000);
+  assert.equal(attempts.length, 3);
+  assert.equal(service.status.delivery.accepted, 2);
+  assert.equal(service.status.delivery.retries, 1);
+  assert.notEqual(attempts[0].id, attempts[1].id);
+  assert.deepEqual(attempts[1], attempts[2]);
+  assert.deepEqual(
+    attempts.slice(0, 2).flatMap((a) => items(JSON.parse(a.raw).data).map((item) => item.message_id)),
+    Array.from({ length: 240 }, (_, i) => i + 1),
+  );
+});
+
+test("a cancelled or replaced subscription cannot inherit a pending window", async (t) => {
+  const { service, emit, sent } = await start(t);
+  emit(10);
+  await service.events.change(cancel(), true);
+  assert.equal(service.status.delivery.pending, 0);
+  await service.events.change(subscribe(), false);
+  emit(11);
+  await service.drain(2000);
+  assert.deepEqual(
+    sent.flatMap((r) => items(r.body.data).map((i) => i.message_id)),
+    [11],
+  );
+});

@@ -759,3 +759,74 @@ test("late ACK during retry cannot displace an already released fallback; failed
   assert.equal(sent[1].key, secret(9));
   assert.equal(f.service.status.listen.pending, 0);
 });
+
+test("a byte-limited continuation ACK is atomic, keeps all tail items and never jumps the queue", async (t) => {
+  const tick = mockTime(t);
+  const f = start(t);
+  await f.events.change(subscribe(), false);
+  const wait = f.invoke(listen());
+  f.emit(1);
+  const first = await wait;
+  for (let n = 2; n <= 181; n++) f.emit(n, "一" + "\u20dd".repeat(511));
+  const middle = await f.invoke(listen(groupId, { ack: first.receipt }));
+  assert.ok(middle.has_more);
+  assert.ok(Buffer.byteLength(JSON.stringify(middle)) <= 256 * 1024);
+  const expected = Array.from({ length: 180 }, (_, i) => i + 2);
+  assert.deepEqual(
+    middle.items.map((i) => i.message_id),
+    expected.slice(0, middle.items.length),
+  );
+  assert.equal(f.service.status.listen.buffered, 180 - middle.items.length);
+  f.emit(182);
+  const db = new DatabaseSync(join(f.ctx.dir, "listen.sqlite"));
+  t.after(() => db.close());
+  const stored = () => db.prepare("SELECT count(*) n FROM receipts WHERE payload IS NOT NULL").get().n;
+  db.exec("CREATE TRIGGER rollback_ack BEFORE UPDATE ON receipts BEGIN SELECT RAISE(FAIL,'private'); END");
+  await assert.rejects(f.invoke(ack(middle)), /监听暂不可用/);
+  assert.equal(stored(), 181);
+  db.exec("DROP TRIGGER rollback_ack");
+  const tail = await f.invoke(listen(groupId, { ack: middle.receipt }));
+  assert.equal(tail.has_more, false);
+  assert.equal(stored(), tail.items.length);
+  assert.deepEqual(
+    [...middle.items, ...tail.items].map((i) => i.message_id),
+    [...expected, 182],
+  );
+  assert.ok(
+    Buffer.byteLength(JSON.stringify({ ...middle, items: [...middle.items, tail.items[0]] })) > 256 * 1024,
+  );
+  assert.equal((await f.invoke(ack(middle))).status, "acked");
+  assert.equal(f.service.status.listen.buffered, 0);
+  await f.invoke(ack(tail));
+  assert.equal(stored(), 0);
+  await tick(leaseMs);
+  await tick(debounceMs);
+  assert.equal(f.sent.length, 0);
+});
+
+test("an expired batch plus arrivals during processing use one fallback with no receipt leakage", async (t) => {
+  const tick = mockTime(t);
+  const f = start(t);
+  await f.events.change(subscribe(), false);
+  const initial = f.invoke(listen());
+  f.emit(1);
+  const first = await initial;
+  f.emit(2);
+  f.emit(3);
+  const second = await f.invoke(listen(groupId, { ack: first.receipt, ack_timeout_seconds: 1 }));
+  f.emit(4);
+  f.emit(5);
+  await tick(1000);
+  await tick(debounceMs);
+  assert.deepEqual(msgIds(f.sent), [2, 3, 4, 5]);
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(
+    items(f.sent[0].body.data)
+      .slice(0, 2)
+      .map((i) => i.event_id),
+    second.items.map((i) => i.event_id),
+  );
+  assert.doesNotMatch(f.sent[0].raw, /rcpt_/);
+  assert.equal((await f.invoke(ack(second))).status, "expired");
+  assert.equal(f.service.status.listen.pending, 0);
+});
