@@ -98,16 +98,21 @@ async function gateway(t, tls) {
     });
     socket.on("error", () => socket.destroy());
     const port = routes.get(req.url);
-    if (port === "stall") {
+    if (port === "stall" || port === "eof" || port === "tls-stall") {
+      if (port !== "stall") socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
       socket.once("end", () => socket.destroy());
+      if (port === "eof") socket.once("data", () => socket.end());
       socket.resume();
       return;
     }
+    if (port === "unreachable") return socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
     if (!port) return socket.end("HTTP/1.1 407 Private gateway detail\r\n\r\n");
     const upstream = net.connect(port, "127.0.0.1", () => {
       socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
       socket.pipe(upstream).pipe(socket);
     });
+    // After pipe unhooks its reader, drain the client FIN too.
+    upstream.once("close", () => socket.resume());
     upstream.on("error", () => socket.destroy());
     socket.once("close", () => upstream.destroy());
   });
@@ -378,6 +383,7 @@ test("每次签名投递重新检查 DNS，重绑定到内网的地址在 CONNEC
   const cert = localTls(t, "DNS:rebind.imdot.test");
   const hook = await webhook(t, cert.tls);
   const proxy = await gateway(t);
+  proxy.routes.set("[2606:4700:4700::1111]:443", "eof");
   proxy.routes.set("93.184.216.34:443", Number(new URL(hook.url).port));
   const { file, snow, subscribe } = await service(t, {
     ...clientEnv(cert),
@@ -393,7 +399,7 @@ test("每次签名投递重新检查 DNS，重绑定到内网的地址在 CONNEC
   );
   assert.equal(hook.challenges.length, 1);
   assert.equal(hook.events.length, 0);
-  assert.equal(proxy.requests.length, 1);
+  assert.equal(proxy.requests.length, 2);
 });
 
 test("只读检查传递远程 WSS 所需的代理设置，本机 SDK 和 IPC 保持直连", async (t) => {
@@ -439,4 +445,104 @@ test("原生 fetch 按 NO_PROXY 的主机和端口直连指定的公网检查地
   }).done;
   assert.match(result.stderr, /Cloudflare HTTP 525/);
   assert.equal(proxy.requests.length, 0);
+});
+
+const firstV6 = "[2606:4700:4700::1111]:443";
+const otherV6 = "[2606:4700:4700::1001]:443";
+const firstV4 = "93.184.216.34:443";
+const endpoints = (proxy) => proxy.requests.map((request) => request.endpoint);
+
+test("双栈代理在 TLS EOF 后切换地址族，验证挑战和事件各只提交一次", async (t) => {
+  const cert = localTls(t, "DNS:dual.imdot.test");
+  const hook = await webhook(t, cert.tls);
+  const proxy = await gateway(t);
+  proxy.routes.set(firstV6, "eof");
+  proxy.routes.set(firstV4, Number(new URL(hook.url).port));
+  const { subscribe, snow, file } = await service(t, { ...clientEnv(cert), HTTPS_PROXY: proxy.url });
+  const reply = await subscribe("https://dual.imdot.test/receive");
+  assert.ok(reply.result, JSON.stringify(reply.error));
+  snow.send(incoming(-125, "fixture"));
+  await until(async () => (await status(t, file)).events.accepted === 1, "dual-stack delivery");
+  assert.deepEqual(endpoints(proxy), [firstV6, firstV4, firstV6, firstV4]);
+  assert.equal(hook.challenges.length, 1);
+  assert.equal(hook.events.length, 1);
+  for (const record of [hook.challenges[0], hook.events[0]]) {
+    verifySigned(record, reply.result.id, key(1));
+    assert.equal(record.servername, "dual.imdot.test");
+    assert.equal(record.headers.host, "dual.imdot.test");
+  }
+});
+
+test("IPv4 优先时通过 HTTPS 网关从 CONNECT 502 回退 IPv6", async (t) => {
+  const cert = localTls(t, "DNS:reverse.imdot.test,IP:127.0.0.1");
+  const hook = await webhook(t, cert.tls);
+  const proxy = await gateway(t, cert.tls);
+  proxy.routes.set(firstV4, "unreachable");
+  proxy.routes.set(firstV6, Number(new URL(hook.url).port));
+  const { subscribe } = await service(t, { ...clientEnv(cert), HTTPS_PROXY: proxy.url });
+  const reply = await subscribe("https://reverse.imdot.test/receive");
+  assert.ok(reply.result, JSON.stringify(reply.error));
+  assert.deepEqual(endpoints(proxy), [firstV4, firstV6]);
+  verifySigned(hook.challenges[0], reply.result.id, key(1));
+});
+
+test("拒绝、证书错误、POST 后断线及源站 HTTP 502 均不切换地址", async (t) => {
+  const cert = localTls(t, "DNS:dual.imdot.test");
+  const proxy = await gateway(t);
+  const { subscribe } = await service(t, { ...clientEnv(cert), HTTPS_PROXY: proxy.url });
+  const bodies = [];
+  const server = await origin(t, cert, async (req, res) => {
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    bodies.push(JSON.parse(data).type);
+    if (req.url === "/lost") return req.socket.destroy();
+    res.writeHead(502).end();
+  });
+  const port = server.address().port;
+  proxy.routes.set(firstV4, port);
+  assert.equal((await subscribe("https://dual.imdot.test/denied")).error.data.reason, "proxy_rejected");
+  assert.deepEqual(endpoints(proxy), [firstV6]);
+  proxy.routes.set(firstV6, port);
+  assert.equal((await subscribe("https://reverse.imdot.test/wrong")).error.data.reason, "connection_failed");
+  assert.deepEqual(endpoints(proxy), [firstV6, firstV4]);
+  assert.equal((await subscribe("https://dual.imdot.test/lost")).error.data.reason, "connection_failed");
+  assert.equal((await subscribe("https://dual.imdot.test/status")).error.data.reason, "challenge_failed");
+  assert.deepEqual(endpoints(proxy), [firstV6, firstV4, firstV6, firstV6]);
+  assert.deepEqual(bodies, ["verification", "verification"]);
+});
+
+test("候选时间片覆盖 CONNECT 与 TLS，总期限取消时关闭隧道且不再尝试", async (t) => {
+  const cert = localTls(t, "DNS:dual.imdot.test");
+  const proxy = await gateway(t);
+  const server = await origin(t, cert, (_req, res) => res.end("fixture"));
+  const probe = async (ms, ok) =>
+    promisify(execFile)(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+    import assert from "node:assert/strict";
+    import {publicHttps} from "./dist/public-https.js";
+    const signal=AbortSignal.timeout(${ms});
+    const request=publicHttps(new URL("https://dual.imdot.test/"),{headers:{},signal},async res=>{
+      let text="";
+      for await(const chunk of res) text+=chunk;
+      return text;
+    });
+    if(${ok})assert.equal(await request,"fixture");
+    else await assert.rejects(request,err=>err===signal.reason);
+  `,
+      ],
+      { env: { ...clientEnv(cert), HTTPS_PROXY: proxy.url }, timeout: 8000 },
+    );
+  proxy.routes.set(firstV6, "stall");
+  proxy.routes.set(firstV4, "tls-stall");
+  proxy.routes.set(otherV6, server.address().port);
+  await probe(5000, true);
+  assert.deepEqual(endpoints(proxy), [firstV6, firstV4, otherV6]);
+  await until(() => !proxy.sockets.size, "stalled sockets closed");
+  await probe(1500, false);
+  assert.deepEqual(endpoints(proxy).slice(3), [firstV6, firstV4]);
+  await until(() => !proxy.sockets.size, "parent cancellation closes TLS");
 });
