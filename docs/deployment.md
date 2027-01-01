@@ -70,6 +70,8 @@ pnpm start
 
 ## 就绪与停机
 
+插件里看不到事件、缺少订阅入口或回调验证失败时，在服务所在机器运行 `pnpm run doctor --events`（安装版 `imdot doctor --events`）。它会检查本机事件目录和 JSON Schema，读取已有的授权、订阅、回调与投递记录，并给出[分阶段排查建议](webhooks.md#用-doctor-定位问题)。只想检查本机目录时加 `--offline`。
+
 `pnpm run status` 从 daemon 读取脱敏 JSON。单独的 HTTP 前端不出现在 daemon 的 `mcp` 状态中。可以用 `pnpm run status --check` 获取同样的 JSON，并在未就绪时得到非零退出码。
 
 - `ready` 要求已配置的平台连接全部就绪、已启用的事件服务已加载且没有待持久删除的订阅、已配置的邮件组件可接收任务。某个平台离线时，其他平台可继续工作。此检查不验证外部邮件送达、订阅是否匹配或远端 HTTPS 的可达性。

@@ -21,6 +21,13 @@ pnpm audit
 
 只验证三条通知路径可单独运行 `pnpm run smoke`。也可先 `pnpm run build`，再执行 `node --test test/native.test.mjs` 等单项。运行期间自动创建的测试目录位于项目根或系统临时目录下，测试结束后清理。测试账号、地址、签名密钥和密码均为合成值。
 
+验证 [MCP Events 诊断](webhooks.md#用-doctor-定位问题)时，以下两条命令都可在构建后直接运行。第一条应通过两代发现并编译双平台共 28 份 schema。第二条有意返回 1，模拟 HTTP 200 内的 JSON-RPC `-32015`，应定位到直连 `tcp` 超时并提示检查服务代理环境。
+
+```bash
+pnpm run doctor --events --offline -c examples/chatgpt.json
+node dist/cli.js doctor --events --status-stdin < test/fixtures/events-status.json
+```
+
 | 用例 | 验证点 |
 | --- | --- |
 | [基础入口](../test/foundation.test.mjs) | 官方 MCP 客户端连接 stdio 与 Streamable HTTP，空配置、发现、鉴权、请求格式及大小限制 |
@@ -40,6 +47,7 @@ pnpm audit
 | [配置结构](../test/config-catalog.test.mjs) | 所有工具、事件和样例配置的 JSON Schema，嵌套错误提示与敏感值保护 |
 | [插件导出](../test/plugin.test.mjs) | 验证 ZIP 内容、OAuth 地址、文件权限、重复输出与已有文件保护 |
 | [ChatGPT OAuth](../test/oauth.test.mjs) | 官方 SDK 发现、PKCE、TLS 代理、同源配对、轮换与撤销。合成戳一戳事件同时检验订阅恢复、撤销后 Graph 独立投递及重新配对时签名隔离 |
+| [MCP Events 诊断](../test/events-doctor.test.mjs) | 复现 Draft-07 根声明、发现与订阅的 JSON-RPC 错误、回调各阶段、状态兼容与脱敏。通过[本地 OAuth 服务](../test/acceptance-auth.test.mjs)核验诊断前后的订阅记录和请求数 |
 | [客户端选择](../test/doctor-options.test.mjs) | 区分 CIMD 和自定义回调，检查代理故障、作用域、续期能力及不可读的备用凭据 |
 | [授权写入](../test/oauth-roundtrip.test.mjs) | 官方 MCP SDK 经独立前端和常驻进程写入合成 QQ，续期重试只产生一条消息，拒绝越界目标及撤销后的操作 |
 | [双平台集成](../test/platforms.test.mjs) | QQ 与 Telegram 同号并行、同一回调、独立订阅、邮件合并、轮询位置、重启恢复和部分离线 |

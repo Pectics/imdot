@@ -263,7 +263,11 @@ test("流量仅经本地测试套接字，订阅诊断区分 DNS、TCP 连接与
     const failed = (await status(t, file)).subscriptionChanges.recent.at(-1);
     assert.equal(failed.reason, "connection_failed");
     assert.equal(failed.effect, "unchanged");
-    assert.deepEqual(failed.challenge, { outcome: "failed", phase });
+    assert.deepEqual(failed.challenge, {
+      outcome: "failed",
+      phase,
+      ...(phase === "tls" && { route: "direct" }),
+    });
     assert.doesNotMatch(JSON.stringify(failed), /imdot\.test|secret-url|whsec_|PRIVATE_|CERT_|ECONN/);
   }
   assert.equal(untrusted.challenges.length, 0);

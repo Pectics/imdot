@@ -31,7 +31,7 @@ const discoveryMethods = [
   "events/subscribe",
   "events/unsubscribe",
 ] as const;
-type HttpOutcome = RpcOutcome & { httpSeq: number };
+type HttpOutcome = RpcOutcome & { httpSeq?: number };
 type DiscoveryCounter = { received: number; lastAt?: string; lastStatus?: number; lastRpc?: HttpOutcome };
 
 export class HttpDiscovery {
@@ -50,7 +50,7 @@ export class HttpDiscovery {
     counter.received++;
     counter.lastAt = new Date().toISOString();
     counter.lastStatus = status;
-    if (isChangeMethod(method)) counter.lastRpc = lastRpc;
+    if (lastRpc) counter.lastRpc = lastRpc;
   }
 }
 
@@ -61,8 +61,8 @@ const rpcError = z.object({
   error: z.object({ code: z.int(), data: z.unknown().optional() }),
 });
 
-// Inspect only the two JSON subscription responses. SDK rejections can bypass the daemon entirely.
-async function subscriptionResponse(response: Response): Promise<RpcOutcome> {
+// Discovery and subscription RPCs can fail inside HTTP 200 or before daemon dispatch.
+async function rpcResponse(response: Response): Promise<RpcOutcome> {
   if (response.headers.get("content-type")?.startsWith("application/json")) {
     try {
       const body: unknown = await response.clone().json();
@@ -152,6 +152,83 @@ export function httpEndpoint(port: number) {
   return "http://127.0.0.1:" + port + "/mcp";
 }
 
+// Both the authenticated HTTP front end and the in-process doctor use the same
+// stateless SDK transports. Only a verified HTTP exchange supplies a grant.
+async function dispatch(
+  ctx: Context,
+  request: Request,
+  body: object,
+  inspect: (response: Response) => Promise<Response>,
+  grant?: string,
+  httpSeq?: number,
+) {
+  if (await isLegacyRequest(request, body)) {
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+    const mcp = serverFor(ctx, "legacy", grant, httpSeq);
+    try {
+      await mcp.connect(transport);
+      return await inspect(await transport.handleRequest(request, { parsedBody: body }));
+    } finally {
+      await mcp.close();
+    }
+  }
+  const modern = createMcpHandler(() => serverFor(ctx, "modern", grant, httpSeq), {
+    legacy: "reject",
+    logger: {},
+    responseMode: "json",
+    maxSubscriptions: 0,
+    maxRequestBodySize: MAX_REQUEST,
+  });
+  try {
+    return await inspect(await modern.fetch(request, { parsedBody: body }));
+  } finally {
+    await modern.close();
+  }
+}
+
+// Fixed discovery requests only. No listener, fetch, credentials, tools or subscription changes.
+export async function localEventDiscovery(ctx: Context, era: "modern" | "legacy") {
+  const modern = era === "modern";
+  const revision = "2026-07-28";
+  const clientInfo = { name: "imdot-doctor", version };
+  const call = async (method: "initialize" | "server/discover" | "events/list") => {
+    const headers = new Headers({
+      Accept: "application/json, text/event-stream",
+      "Content-Type": "application/json",
+    });
+    let params: object = {};
+    if (modern) {
+      headers.set("Mcp-Method", method);
+      headers.set("MCP-Protocol-Version", revision);
+      params = {
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": revision,
+          "io.modelcontextprotocol/clientInfo": clientInfo,
+          "io.modelcontextprotocol/clientCapabilities": {},
+        },
+      };
+    } else if (method === "initialize") {
+      params = { protocolVersion: "2025-03-26", clientInfo, capabilities: {} };
+    }
+    const body = { jsonrpc: "2.0", id: 1, method, params };
+    const request = new Request("https://imdot.invalid/mcp", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+    const response = await dispatch(ctx, request, body, async (r) => r);
+    const message: unknown = await response.json();
+    if (!response.ok || !isJSONRPCResultResponse(message)) throw new Error(method);
+    return message.result;
+  };
+  const discovery = await call(modern ? "server/discover" : "initialize");
+  const list = await call("events/list");
+  return { discovery, list };
+}
+
 export async function startMcp(
   ctx: Context,
   transport = ctx.config.mcp.transport,
@@ -183,6 +260,7 @@ export async function startMcp(
         return reject(res, 403, -32600, "请求主机或认证头无效。");
       }
       let httpSeq: number | undefined;
+      let observeRpc = false;
       let result: RpcOutcome = { outcome: "unknown" };
       try {
         if (req.url !== "/mcp") {
@@ -207,54 +285,26 @@ export async function startMcp(
         if (discovery && "method" in body) {
           const method = body.method;
           if (isChangeMethod(method)) httpSeq = discovery.nextChange();
+          observeRpc =
+            httpSeq !== undefined ||
+            method === "events/list" ||
+            method === "initialize" ||
+            method === "server/discover";
           res.once("finish", () =>
-            discovery.completed(
-              method,
-              res.statusCode,
-              httpSeq === undefined ? undefined : { httpSeq, ...result },
-            ),
+            discovery.completed(method, res.statusCode, observeRpc ? { httpSeq, ...result } : undefined),
           );
         }
         const inspect = async (response: Response) => {
-          if (httpSeq !== undefined) result = await subscriptionResponse(response);
+          if (observeRpc) result = await rpcResponse(response);
           return response;
         };
-        // The SDK classifies both header and body claims. Keep single-JSON
-        // responses for older clients, including the existing events API.
-        // Each HTTP exchange closes over its own verified grant only.
         const handle = toNodeHandler({
-          async fetch(request) {
-            if (await isLegacyRequest(request, body)) {
-              const transport = new WebStandardStreamableHTTPServerTransport({
-                sessionIdGenerator: undefined,
-                enableJsonResponse: true,
-              });
-              const mcp = serverFor(ctx, "legacy", grant, httpSeq);
-              try {
-                await mcp.connect(transport);
-                return await inspect(await transport.handleRequest(request, { parsedBody: body }));
-              } finally {
-                await mcp.close();
-              }
-            }
-            const modern = createMcpHandler(() => serverFor(ctx, "modern", grant, httpSeq), {
-              legacy: "reject",
-              logger: {},
-              responseMode: "json",
-              maxSubscriptions: 0,
-              maxRequestBodySize: MAX_REQUEST,
-            });
-            try {
-              return await inspect(await modern.fetch(request, { parsedBody: body }));
-            } finally {
-              await modern.close();
-            }
-          },
+          fetch: (request) => dispatch(ctx, request, body, inspect, grant, httpSeq),
         });
         await handle(req, res, body);
       } catch (error) {
         const { code, message, reason } = safeError(error);
-        if (!res.headersSent && httpSeq !== undefined) result = rpcFailure(code, reason);
+        if (!res.headersSent && observeRpc) result = rpcFailure(code, reason);
         reject(res, reason === "size" ? 413 : code === -32700 ? 400 : 500, code, message);
       }
     },

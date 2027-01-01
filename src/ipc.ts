@@ -8,6 +8,7 @@ import type { Context } from "./config.js";
 import { PublicError, safeError } from "./errors.js";
 
 export const MAX_REQUEST = 512 * 1024;
+export const configMismatch = "常驻进程和 MCP 配置不一致，请检查配置路径并按需重启常驻进程。";
 const method = z.enum(["status", "tools/call", "events/subscribe", "events/unsubscribe"]);
 const call = z.strictObject({
   method,
@@ -91,7 +92,7 @@ export async function listenIpc(
     res.setHeader("Content-Type", "application/json");
     try {
       if (req.method !== "POST" || req.url !== "/" || req.headers["x-imdot-config"] !== ctx.fingerprint) {
-        throw new PublicError("常驻进程和 MCP 配置不一致，请检查配置路径并按需重启常驻进程。");
+        throw new PublicError(configMismatch);
       }
       const input = call.safeParse(await readJson(req, MAX_REQUEST));
       if (!input.success) throw new PublicError("本地请求无效。", -32600);

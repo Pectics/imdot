@@ -25,6 +25,7 @@ export async function doctor(ctx: Context, offline: boolean, clientMode: ClientM
       " · MCP Events " +
       (events.length ? "已配置 " + events.length + " 项" : "关闭"),
   );
+  if (events.length) console.log("  事件目录、订阅和回调排查 · imdot doctor --events");
   if (
     (snowluma || telegram || mcp.publicOrigin) &&
     (process.platform === "win32" || Buffer.byteLength(ctx.socket) > 100)

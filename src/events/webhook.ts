@@ -180,6 +180,7 @@ export function httpsPost(hosts?: string[]): Post {
 
 type ChallengeResponse = {
   phase?: "transport" | TransportPhase | "challenge";
+  route?: "direct" | "proxy";
   status?: number;
   detail?: "http_status" | "invalid_json" | "mismatch" | "body_too_large";
 };
@@ -260,6 +261,7 @@ export class CallbackVerifier {
       const reason = callbackReason(error);
       report.outcome = reason === "timeout" || reason === "cancelled" ? reason : "failed";
       report.phase = active.response.phase;
+      if (report.phase === "tls") report.route = active.response.route;
       throw error;
     } finally {
       // Each waiter has its own outcome. A late response must not mutate a cancelled request's report.
@@ -290,6 +292,7 @@ export class CallbackVerifier {
       true,
       signal,
       (phase, status, oversized) => {
+        if (phase === "tcp" || phase === "proxy_tcp") report.route = phase === "tcp" ? "direct" : "proxy";
         if (transportPhases.includes(phase)) report.phase = phase;
         if (status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599)
           report.status = status;

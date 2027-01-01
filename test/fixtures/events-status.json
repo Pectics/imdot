@@ -1,0 +1,36 @@
+{
+  "ready": true,
+  "snowluma": { "state": "ready" },
+  "oauth": { "sessions": 1, "activeAccess": 1, "renewable": 0 },
+  "httpRequests": {
+    "initialize": { "received": 1, "lastStatus": 200 },
+    "server/discover": { "received": 0 },
+    "tools/list": { "received": 1, "lastStatus": 200 },
+    "events/list": { "received": 1, "lastStatus": 200, "lastRpc": { "outcome": "success" } },
+    "events/subscribe": {
+      "received": 1,
+      "lastStatus": 200,
+      "lastRpc": { "httpSeq": 1, "outcome": "error", "code": -32015, "reason": "timeout" }
+    },
+    "events/unsubscribe": { "received": 0 }
+  },
+  "subscriptionChanges": {
+    "subscribe": { "pending": 0, "succeeded": 0, "failed": 1 },
+    "unsubscribe": { "pending": 0, "succeeded": 0, "failed": 0 },
+    "recent": [
+      {
+        "seq": 1,
+        "httpSeq": 1,
+        "method": "events/subscribe",
+        "platform": "snowluma",
+        "outcome": "error",
+        "code": -32015,
+        "reason": "timeout",
+        "effect": "unchanged",
+        "durationMs": 10000,
+        "challenge": { "outcome": "timeout", "phase": "tcp" }
+      }
+    ]
+  },
+  "events": { "subscriptions": 0, "accepted": 0, "failed": 0, "pending": 0 }
+}

@@ -184,7 +184,11 @@ for (const secure of [false, true]) {
     assert.equal(proxy.requests.length, 0);
     const invalid = await subscribe(callback.href.replace("callback.", "wrong."));
     assert.equal(invalid.error.data.reason, "connection_failed");
-    assert.equal((await status(t, file)).subscriptionChanges.recent.at(-1).challenge.phase, "tls");
+    assert.deepEqual((await status(t, file)).subscriptionChanges.recent.at(-1).challenge, {
+      outcome: "failed",
+      phase: "tls",
+      route: "proxy",
+    });
     assert.equal(hook.challenges.length, 0);
     const reply = await subscribe(callback.href);
     assert.ok(reply.result, JSON.stringify(reply.error));
