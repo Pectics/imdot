@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { type SnowLumaConfig } from "../config.js";
 import { PublicError, log, safeError } from "../errors.js";
-import type { NotificationData } from "../notifications/event.js";
+import { debounceMs, packetReader, type NotificationPart, type Prepare } from "../notifications/batch.js";
 import type { TelegramConfig } from "../telegram/config.js";
 
 import { matchesEvent, type IncomingEvent } from "./routing.js";
@@ -29,19 +29,15 @@ export type NotificationTarget = {
   binding: string;
   expires: number;
 };
-type NotificationDelivery = {
-  eventId: string;
-  timestamp: string;
-  // Settle a durable fallback only after the normal delivery policy reaches
-  // a terminal result. Eviction, interruption and loss of readiness release it.
-  settle?: () => void;
-  release?: () => void;
+type Window = {
+  id: string;
+  parts: NotificationPart[];
+  timer: NodeJS.Timeout;
 };
 type NotificationScope = {
   notificationOwner: string;
   callbackHosts?: string[];
 };
-type Prepare = (signal: AbortSignal) => Promise<NotificationData>;
 type Failure = "queue_full" | "internal" | "http" | ReturnType<typeof callbackReason>;
 
 export class McpEvents {
@@ -53,6 +49,7 @@ export class McpEvents {
   private readonly mutations = new Map<string, Mutation>();
   private readonly revisions = new Map<string, Revision>();
   private readonly removals = new Set<string>();
+  private readonly windows = new Map<symbol, Window>();
   private readonly queue = new WebhookQueue((reason) => this.fail(reason));
   private readonly counts = {
     attempts: 0,
@@ -121,6 +118,10 @@ export class McpEvents {
       blocked,
       pendingRemovals: this.removals.size,
       ...queue,
+      ...(typeof this.owner === "string" && {
+        debouncing: this.windows.size,
+        pending: queue.pending + this.windows.size,
+      }),
       ...this.counts,
       skipped: this.counts.skipped + queue.cancelled + queue.aborted,
       problem: this.storageProblem ?? this.problem,
@@ -151,7 +152,7 @@ export class McpEvents {
     if (!revision) return;
     this.revisions.delete(id);
     this.removals.add(id);
-    this.queue.cancel(revision.generation);
+    this.cancelDelivery(revision.generation);
   }
 
   private prune() {
@@ -232,7 +233,7 @@ export class McpEvents {
       // 仅同一授权的连续续期可继承队列和旧签名。
       const generation = sameGrant && revision ? revision.generation : Symbol();
       this.revisions.set(id, { generation, blocked: false, subscribeSeq: change.seq });
-      if (revision && revision.generation !== generation) this.queue.cancel(revision.generation);
+      if (revision && revision.generation !== generation) this.cancelDelivery(revision.generation);
       return { id, refreshBefore: new Date(expires).toISOString(), cursor: null, truncated };
     };
     const pending = prior ? prior.pending.then(mutate, mutate) : mutate();
@@ -303,40 +304,88 @@ export class McpEvents {
     if (row && this.granted(row.grant)) return row;
   }
 
+  // One non-sliding window per live notification subscription. Incoming
+  // traffic cannot indefinitely postpone the oldest item, or join a new grant.
   enqueueNotification(
-    { id, generation }: NotificationTarget,
+    { id, generation, expires }: NotificationTarget,
     prepare: Prepare,
-    delivery: NotificationDelivery,
+    delivery: Omit<NotificationPart, "prepare">,
   ) {
     const row = this.active(id, generation);
-    if (!row || !("notification" in row.rule)) return false;
-    // A durable fallback can wait for space without evicting an unrelated
-    // notification or repeatedly reporting a non-existent queue drop.
+    if (!row || !("notification" in row.rule) || this.stopping) return false;
     if (delivery.release && this.queue.full) return false;
-    const { eventId, timestamp } = delivery;
-    const name = eventName(row.rule);
-    let build: Prepare | undefined = prepare;
-    let body: string;
-    return this.queue.enqueue(
-      generation,
-      row.url,
-      async (signal, attempt) => {
-        // Resolve optional previews only in a worker. All retries use the
-        // original event ID, timestamp and serialized data, even after renewal.
-        if (build) {
-          if (!this.active(id, generation)) {
-            this.counts.skipped++;
-            return;
-          }
-          const data = await build(signal);
-          build = undefined;
-          if (signal.aborted) return;
-          body = JSON.stringify({ eventId, name, timestamp, data, cursor: null });
+    let window = this.windows.get(generation);
+    if (!window) {
+      const delay = Math.max(0, Math.min(debounceMs, expires - Date.now() - debounceMs));
+      const timer = setTimeout(() => this.flush(generation), delay);
+      window = { id, timer, parts: [] };
+      this.windows.set(generation, window);
+    }
+    window.parts.push({ ...delivery, prepare });
+    return true;
+  }
+
+  private cancelDelivery(generation: symbol) {
+    const window = this.windows.get(generation);
+    if (window) {
+      clearTimeout(window.timer);
+      this.windows.delete(generation);
+      for (const part of window.parts) part.release?.();
+      this.counts.skipped += window.parts.length;
+    }
+    this.queue.cancel(generation);
+  }
+
+  private flush(generation: symbol) {
+    const window = this.windows.get(generation);
+    if (!window) return;
+    clearTimeout(window.timer);
+    this.windows.delete(generation);
+    const { id, parts } = window;
+    let settled = 0;
+    const release = () => {
+      for (let i = settled; i < parts.length; i++) parts[i]!.release?.();
+    };
+    const row = this.active(id, generation);
+    if (!row) {
+      this.counts.skipped += parts.length;
+      return release();
+    }
+    // A retry holds the exact serialized packet. Each following packet gets
+    // its own retry budget, and only the completed prefix can be retired.
+    const next = packetReader(parts);
+    let current: { eventId: string; body: string; count: number } | undefined;
+    let attempt = 0;
+    const run = async (signal: AbortSignal) => {
+      while (!signal.aborted && settled < parts.length) {
+        if (!this.active(id, generation)) {
+          this.counts.skipped += parts.length - settled;
+          return;
         }
-        return this.deliver(id, generation, eventId, body, signal, attempt, delivery.settle);
-      },
-      delivery.release,
-    );
+        current ??= await next(signal);
+        if (signal.aborted) return;
+        const end = settled + current.count;
+        const retry = await this.deliver(
+          id,
+          generation,
+          current.eventId,
+          current.body,
+          signal,
+          attempt,
+          () => {
+            while (settled < end) parts[settled++]!.settle?.();
+          },
+        );
+        if (retry !== undefined) {
+          attempt++;
+          return retry;
+        }
+        if (settled !== end) return;
+        current = undefined;
+        attempt = 0;
+      }
+    };
+    if (!this.queue.enqueue(generation, row.url, run, release)) release();
   }
 
   private report(message: string) {
@@ -414,6 +463,7 @@ export class McpEvents {
   }
 
   async drain(timeoutMs: number): Promise<void> {
+    for (const generation of this.windows.keys()) this.flush(generation);
     this.stopAccepting();
     await this.queue.drain(timeoutMs);
   }
@@ -421,6 +471,7 @@ export class McpEvents {
   close() {
     this.stopAccepting();
     clearInterval(this.timer);
+    for (const generation of this.windows.keys()) this.cancelDelivery(generation);
     this.queue.close();
     if (this.removals.size) this.maintain();
   }
