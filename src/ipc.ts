@@ -83,7 +83,7 @@ async function releaseStaleSocket(socket: string): Promise<void> {
 
 export async function listenIpc(
   ctx: Context,
-  dispatch: (rpc: RemoteCall) => Promise<Result>,
+  dispatch: (rpc: RemoteCall, signal: AbortSignal) => Promise<Result>,
 ): Promise<Server> {
   prepareDir(ctx);
   await releaseStaleSocket(ctx.socket);
@@ -95,7 +95,10 @@ export async function listenIpc(
       }
       const input = call.safeParse(await readJson(req, MAX_REQUEST));
       if (!input.success) throw new PublicError("本地请求无效。", -32600);
-      const result = await dispatch(input.data);
+      const controller = new AbortController();
+      if (res.destroyed) return;
+      res.once("close", () => controller.abort());
+      const result = await dispatch(input.data, controller.signal);
       res.end(JSON.stringify({ result }));
     } catch (error) {
       const { code, message, reason } = safeError(error);
@@ -124,6 +127,7 @@ export async function rpc(
   params: unknown = {},
   grant?: string,
   httpSeq?: number,
+  wait?: { signal?: AbortSignal; timeoutMs: number },
 ): Promise<Result> {
   try {
     assertPrivateDirectory(ctx.dir);
@@ -137,7 +141,9 @@ export async function rpc(
       socketPath: ctx.socket,
       path: "/",
       agent: false,
-      signal: AbortSignal.timeout(timeout),
+      signal: wait
+        ? AbortSignal.any([AbortSignal.timeout(wait.timeoutMs), ...(wait.signal ? [wait.signal] : [])])
+        : AbortSignal.timeout(timeout),
       headers: { "Content-Type": "application/json", "X-Imdot-Config": ctx.fingerprint },
     });
     // A deadline can fire after the response headers were received.

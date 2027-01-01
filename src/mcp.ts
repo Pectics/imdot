@@ -18,6 +18,7 @@ import { log, PublicError, safeError } from "./errors.js";
 import { isChangeMethod, rpcFailure, type RpcOutcome } from "./events/diagnostics.js";
 import { MAX_REQUEST, readJson, rpc } from "./ipc.js";
 import { version } from "./version.js";
+import { maxWaitSeconds, waitName } from "./notifications/wait-experiment.js";
 import { catalog } from "./catalog.js";
 
 // Aggregate only a fixed set of method names. These counters cover requests
@@ -82,7 +83,13 @@ async function subscriptionResponse(response: Response): Promise<RpcOutcome> {
   return { outcome: "unknown" };
 }
 
-function serverFor(ctx: Context, era: "modern" | "legacy", grant?: string, httpSeq?: number) {
+function serverFor(
+  ctx: Context,
+  era: "modern" | "legacy",
+  grant?: string,
+  httpSeq?: number,
+  signal?: AbortSignal,
+) {
   const { tools, events } = catalog(ctx.config, !!grant);
   // ChatGPT looks for capabilities.events in both eras. The standard Events
   // client also looks under extensions in a modern discovery response.
@@ -108,6 +115,8 @@ function serverFor(ctx: Context, era: "modern" | "legacy", grant?: string, httpS
         "tools/call",
         { name: params.name, arguments: params.arguments ?? {} },
         grant,
+        undefined,
+        params.name === waitName ? { signal, timeoutMs: maxWaitSeconds * 1000 + 5000 } : undefined,
       );
       return {
         content: [{ type: "text" as const, text: JSON.stringify(result) }],
@@ -222,6 +231,9 @@ export async function startMcp(
         // The SDK classifies both header and body claims. Keep single-JSON
         // responses for older clients, including the existing events API.
         // Each HTTP exchange closes over its own verified grant only.
+        const disconnect = new AbortController();
+        res.once("close", () => disconnect.abort());
+        if (res.destroyed) return;
         const handle = toNodeHandler({
           async fetch(request) {
             if (await isLegacyRequest(request, body)) {
@@ -229,7 +241,7 @@ export async function startMcp(
                 sessionIdGenerator: undefined,
                 enableJsonResponse: true,
               });
-              const mcp = serverFor(ctx, "legacy", grant, httpSeq);
+              const mcp = serverFor(ctx, "legacy", grant, httpSeq, disconnect.signal);
               try {
                 await mcp.connect(transport);
                 return await inspect(await transport.handleRequest(request, { parsedBody: body }));
@@ -237,13 +249,16 @@ export async function startMcp(
                 await mcp.close();
               }
             }
-            const modern = createMcpHandler(() => serverFor(ctx, "modern", grant, httpSeq), {
-              legacy: "reject",
-              logger: {},
-              responseMode: "json",
-              maxSubscriptions: 0,
-              maxRequestBodySize: MAX_REQUEST,
-            });
+            const modern = createMcpHandler(
+              () => serverFor(ctx, "modern", grant, httpSeq, disconnect.signal),
+              {
+                legacy: "reject",
+                logger: {},
+                responseMode: "json",
+                maxSubscriptions: 0,
+                maxRequestBodySize: MAX_REQUEST,
+              },
+            );
             try {
               return await inspect(await modern.fetch(request, { parsedBody: body }));
             } finally {

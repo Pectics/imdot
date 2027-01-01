@@ -277,6 +277,17 @@ export class McpEvents {
     if (row && this.granted(row.grant)) return row;
   }
 
+  // Pin the wait to existing subscriptions. Replacement cannot revive a pending call.
+  notificationAccess(grant?: string) {
+    const targets: Target[] = [];
+    for (const row of this.store.values()) {
+      const generation = this.revisions.get(row.id)?.generation;
+      if (generation && row.grant === grant && "notification" in row.rule && this.active(row.id, generation))
+        targets.push({ id: row.id, generation });
+    }
+    if (targets.length) return () => targets.some(({ id, generation }) => !!this.active(id, generation));
+  }
+
   enqueueNotification({ id, generation }: Target, prepare: Prepare) {
     const row = this.active(id, generation);
     if (!row || !("notification" in row.rule)) return false;

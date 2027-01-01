@@ -1,3 +1,4 @@
+import { WaitExperiment, waitScope } from "./wait-experiment.js";
 import { createHash } from "node:crypto";
 import {
   notificationAccount,
@@ -51,6 +52,7 @@ export class Notifications {
   private readonly localTime: ReturnType<typeof notificationTime>;
   private received = 0;
   private enqueued = 0;
+  readonly experiment?: WaitExperiment;
   readonly events: McpEvents;
   private readonly sent = new OwnGroupMessages();
   private readonly includeText: boolean;
@@ -76,6 +78,8 @@ export class Notifications {
         options.post,
         options.grantActive,
       );
+      const target = waitScope(ctx.config);
+      if (target) this.experiment = new WaitExperiment(target, this.events);
     } catch (error) {
       this.settings.close();
       throw error;
@@ -151,6 +155,7 @@ export class Notifications {
     for (const target of targets) {
       if (this.events.enqueueNotification(target, prepare)) this.enqueued++;
     }
+    this.experiment?.observe(content);
   }
 
   drain(timeoutMs: number) {
@@ -158,6 +163,7 @@ export class Notifications {
   }
 
   close() {
+    this.experiment?.stop();
     this.events.close();
     this.settings.close();
   }

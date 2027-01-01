@@ -11,6 +11,7 @@ import type { IncomingEvent } from "./events/routing.js";
 import { TelegramConnection } from "./telegram/connection.js";
 import { TelegramTools } from "./telegram/tools.js";
 import { decodeUpdate } from "./telegram/events.js";
+import { waitName } from "./notifications/wait-experiment.js";
 import { notificationName } from "./notifications/event.js";
 import { Notifications } from "./notifications/service.js";
 import { getSettings, setSettings } from "./notifications/tools.js";
@@ -73,7 +74,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
   }
 
   // Acquire the private socket before opening credentials, connecting or polling.
-  const server = await listenIpc(ctx, async ({ method, params, grant, httpSeq }) => {
+  const server = await listenIpc(ctx, async ({ method, params, grant, httpSeq }, signal) => {
     if (isChangeMethod(method)) {
       return changes.track(method, httpSeq, async (change) => {
         if (stopping) throw new SubscriptionError("stopping", "常驻进程正在停止，请稍后重试。");
@@ -147,6 +148,9 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
     const parsed = named.safeParse(params);
     if (!parsed.success) throw new PublicError("请指定工具或事件名。", -32602);
     const { name } = parsed.data;
+    const experiment = notifications?.experiment;
+    if (name === waitName && experiment)
+      return calls.track(() => experiment.wait(params, grant, signal), !!grant);
     if (name === getSettings || name === setSettings) {
       if (notificationProblem) throw notificationProblem;
       const service = notifications;
@@ -163,6 +167,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
   const stop = async () => {
     if (stopping) return;
     stopping = true;
+    notifications?.experiment?.stop();
     const closing = stopHttp?.();
     await calls.drain(5000);
     drainQQ = !!qq?.online;

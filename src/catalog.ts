@@ -1,3 +1,4 @@
+import { waitTools } from "./notifications/wait-experiment.js";
 import type { Config } from "./config.js";
 import { eventDefinitions } from "./events/protocol.js";
 import { notificationEvent } from "./notifications/event.js";
@@ -11,6 +12,7 @@ export function catalog(config: Config, oauth = false) {
     ...toolCatalog(config.snowluma),
     ...telegramCatalog(config.telegram),
     ...notificationTools(config),
+    ...waitTools(config),
   ];
   const events = [
     ...(config.snowluma?.events ? eventDefinitions : []),
