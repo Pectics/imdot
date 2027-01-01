@@ -45,7 +45,8 @@ test("one listen tool validates waits and final ACKs identically in MCP and the 
     assert.ok(tool);
     assert.equal(tool.outputSchema.type, "object");
     assert.doesNotMatch(JSON.stringify(tool.outputSchema), /\$schema|draft-07|\$ref/);
-    assert.equal(validate.getValidator(tool.outputSchema)({}).valid, false);
+    const validateResult = validate.getValidator(tool.outputSchema);
+    assert.equal(validateResult({}).valid, false);
     assert.equal(tool.inputSchema.type, "object");
     assert.equal(tool.inputSchema.additionalProperties, false);
     assert.doesNotMatch(JSON.stringify(tool.inputSchema), /\$schema|draft-07|\$ref/);
@@ -54,6 +55,11 @@ test("one listen tool validates waits and final ACKs identically in MCP and the 
     const validateArgs = validate.getValidator(tool.inputSchema);
     const receipt = "rcpt_" + "a".repeat(43);
     const id = platforms.includes("snowluma") ? dmId : "telegram:group:-9:thread:9";
+    const result = { conversation_id: id, event_id: "evt_01234567-89ab-cdef-0123-456789abcdef" };
+    for (const status of ["acked", "expired"]) {
+      assert.equal(validateResult({ ...result, status }).valid, true);
+      assert.equal(validateResult({ ...result, status, receipt }).valid, false);
+    }
     assert.throws(() => parseListen(platforms, call("imdot_ack", { conversation_id: id, receipt })), {
       code: -32602,
     });
@@ -68,6 +74,7 @@ test("one listen tool validates waits and final ACKs identically in MCP and the 
     check(listen(id, { timeout_seconds: 90, ack: receipt, subscription_id: "sub_" + "A".repeat(43) }), true);
     check(listen(id, { timeout_seconds: 1 }), true);
     check(listen(id, { ack: receipt }), true);
+    check(listen(id, { subscription_id: "sub_" + "A".repeat(43) }), true);
     check(listen(id, { timeout_seconds: 0, ack: receipt, subscription_id: "sub_" + "A".repeat(43) }), false);
     check(listen(id, { timeout_seconds: 0, receipt }), false);
     check(ack({ conversation_id: id, receipt }), true);
@@ -170,6 +177,8 @@ test("a final ACK works offline and leaves an existing wait untouched", async (t
   f.emit(41);
   const hit = await initial;
   const waiting = f.invoke(listen());
+  await assert.rejects(f.invoke(listen(groupId, { ack: hit.receipt })), /已有相同等待/);
+  assert.equal(f.service.status.listen.held, 1);
   online = false;
   await assert.rejects(f.invoke(listen(dmId)), /尚未就绪/);
   const done = await f.invoke(ack(hit));
@@ -188,7 +197,7 @@ test("a final ACK works offline and leaves an existing wait untouched", async (t
   assert.deepEqual(msgIds(f.sent), [43]);
 });
 
-test("ACK and wait commits once even when the next listen times out or is cancelled", async (t) => {
+test("a piggybacked ACK commits once even when the next listen times out or is cancelled", async (t) => {
   const tick = mockTime(t);
   const f = start(t);
   await f.events.change(subscribe(), false);
