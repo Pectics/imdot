@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="432" viewBox="0 0 1120 432" role="img" aria-labelledby="title desc">
   <title id="title">imdot 进程与通知路径</title>
-  <desc id="desc">常驻进程同时连接 SnowLuma 和 Telegram Bot API。常驻进程独立投递邮件和 HTTPS 事件，通过本地 Unix socket 与可重启的 MCP 前端通信。</desc>
+  <desc id="desc">常驻进程同时连接 SnowLuma 和 Telegram Bot API。常驻进程独立投递强制邮件、通知中心事件和平台事件，通过本地 Unix socket 与可重启的 MCP 前端通信。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path fill="#188273" d="M0 0L10 5L0 10Z"/></marker>
     <style>
@@ -39,16 +39,16 @@
   <path class="link" d="M641 146H684Q695 146 695 135V122Q695 111 706 111H792"/>
   <text x="727" y="97" text-anchor="middle" class="label">邮件服务商</text>
   <path class="link" d="M641 228H792"/>
-  <text x="717" y="212" text-anchor="middle" class="label">HTTPS</text>
+  <text x="717" y="212" text-anchor="middle" class="label">签名 HTTPS</text>
   <path class="link" d="M650 310H680Q691 310 691 321V333Q691 344 702 344H792" marker-start="url(#arrow)"/>
   <text x="745" y="326" text-anchor="middle" class="label">本机 IPC</text>
   <rect x="802" y="66" width="284" height="91" rx="13" class="box"/>
   <rect x="802" y="182" width="284" height="91" rx="13" class="box"/>
   <rect x="802" y="298" width="284" height="91" rx="13" fill="#e3efe8" stroke="#8dbaad" stroke-width="1.5"/>
-  <text x="824" y="104" class="head">强制邮件与自主通知</text>
-  <text x="824" y="133" class="note">独立队列 · 共用所有者邮箱</text>
+  <text x="824" y="104" class="head">所有者强制邮件</text>
+  <text x="824" y="133" class="note">命中强制规则 → Dot 邮箱</text>
   <text x="824" y="221" class="head">MCP Events</text>
-  <text x="824" y="250" class="note">签名回调 → 订阅客户端</text>
+  <text x="824" y="250" class="note">通知中心事件 · 精准平台事件</text>
   <text x="824" y="337" class="head">MCP 前端</text>
   <text x="824" y="366" class="note">stdio · HTTP · OAuth</text>
 </svg>

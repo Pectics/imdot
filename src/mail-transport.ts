@@ -2,16 +2,9 @@ import { PublicError } from "./errors.js";
 
 export const mailConcurrency = 2;
 
-export type InlineImage = {
-  cid: string;
-  filename: string;
-  content: Buffer;
-};
-
 export type MailContent = {
   subject: string;
   text: string;
-  rich?: { html: string; images: InlineImage[] };
 };
 
 export type OutgoingMail = MailContent & {
@@ -20,23 +13,6 @@ export type OutgoingMail = MailContent & {
   bcc?: string;
   headers: { "Auto-Submitted": string };
 };
-
-// Only internally rendered HTML and in-memory JPEG bytes are MIME parts.
-// Never spread raw segment data, URLs or local file paths into Nodemailer.
-export function mimeContent({ text, rich }: MailContent) {
-  if (!rich) return { text };
-  return {
-    text,
-    html: rich.html,
-    attachments: rich.images.map(({ cid, filename, content }) => ({
-      cid,
-      filename,
-      content,
-      contentType: "image/jpeg",
-      contentDisposition: "inline" as const,
-    })),
-  };
-}
 
 // Only transport adapters may classify an outcome. Never pass a remote response
 // body, SMTP reply text, address, file path or underlying exception to this class.

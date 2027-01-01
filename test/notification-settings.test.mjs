@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { Draft } from "../dist/wizard-draft.js";
 import { join } from "node:path";
 import { chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
@@ -51,7 +54,10 @@ test("settings tools are conditional, strict per adapter, and agree with the adv
   assert.deepEqual(catalog(noTools).tools, []);
   for (const platforms of [["snowluma"], ["telegram"], ["snowluma", "telegram"]]) {
     const { tools, events } = catalog(parseConfig({ ...config, notifications: { platforms } }), true);
-    assert.deepEqual(events, []);
+    assert.deepEqual(
+      events.map(({ name }) => name),
+      ["imdot.notification"],
+    );
     assert.deepEqual(
       tools.map((t) => t.name),
       [getSettings, setSettings],
@@ -158,7 +164,7 @@ test("preferences disclose only owner coverage, preserve native IDs, and honor d
   assert.deepEqual(get(p).overrides, []);
 });
 
-test("restarts retain overrides only for the same account and recipient; untrusted databases fail closed", (t) => {
+test("restarts isolate preferences by platform account and reject untrusted databases", (t) => {
   const file = configFile(t, config);
   function open(data = config) {
     writeFileSync(file, JSON.stringify(data));
@@ -180,7 +186,7 @@ test("restarts retain overrides only for the same account and recipient; untrust
     ...config,
     mandatory: { ...config.mandatory, email: { ...email, dot: "other@example.com" } },
   });
-  assert.deepEqual(get(otherDot).overrides, []);
+  assert.equal(get(otherDot).overrides.length, 2);
   otherDot.close();
   const db = join(loadConfig(file).dir, "notifications.sqlite");
   assert.equal(statSync(db).mode & 0o777, 0o600);
@@ -192,3 +198,62 @@ test("restarts retain overrides only for the same account and recipient; untrust
   assert.throws(() => open(), /自主通知偏好/);
   assert.equal(readFileSync(db, "utf8"), "not sqlite");
 });
+
+test("configuration edits that preserve the recipient leave the preference store to the daemon", (t) => {
+  const file = configFile(t, config);
+  const ctx = loadConfig(file);
+  new NotificationPreferences(ctx).close();
+  const db = join(ctx.dir, "notifications.sqlite");
+  chmodSync(db, 0o644);
+  const draft = new Draft(file);
+  draft.config.notifications.timeZone = "UTC";
+  draft.save();
+  assert.equal(loadConfig(file).config.notifications.timeZone, "UTC");
+  assert.throws(() => new NotificationPreferences(ctx), /自主通知偏好/);
+});
+
+for (const via of ["daemon", "setup", "mandatory", "setup changing the recipient"]) {
+  test("v1 overrides migrate once per account through " + via, (t) => {
+    const old =
+      via === "mandatory" || via === "setup changing the recipient"
+        ? config
+        : {
+            ...config,
+            mandatory: undefined,
+            notifications: { ...config.notifications, email },
+          };
+    const file = configFile(t, old);
+    const ctx = loadConfig(file);
+    const original = readFileSync(file, "utf8");
+    const seed = new NotificationPreferences(ctx);
+    seed.close();
+    const db = new DatabaseSync(join(ctx.dir, "notifications.sqlite"));
+    db.exec("DROP TABLE account_preferences");
+    const previous = createHash("sha256")
+      .update(JSON.stringify(["snowluma", 99, email.dot.toLowerCase()]))
+      .digest("hex");
+    db.prepare("INSERT INTO preferences(owner,target,mode,expires) VALUES(?,?,?,?)").run(
+      previous,
+      JSON.stringify(dm.target),
+      "muted",
+      null,
+    );
+    db.close();
+    if (via.startsWith("setup")) {
+      const draft = new Draft(file);
+      if (draft.config.mandatory) draft.config.mandatory.email.dot = "different@example.invalid";
+      draft.save();
+      if (via === "setup") assert.doesNotMatch(readFileSync(file, "utf8"), /example.com|smtp/);
+    }
+    const p = new NotificationPreferences(loadConfig(file));
+    assert.equal(p.mode(dm), "muted");
+    assert.equal(p.mode(tg(77)), "normal");
+    set(p, dm, "normal");
+    p.close();
+    if (!via.startsWith("setup")) assert.equal(readFileSync(file, "utf8"), original);
+    writeFileSync(file, original);
+    const again = new NotificationPreferences(loadConfig(file));
+    assert.equal(again.mode(dm), "normal");
+    again.close();
+  });
+}

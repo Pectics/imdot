@@ -101,7 +101,7 @@ node dist/cli.js start
 }
 ```
 
-`events` 默认为 `false`，仅在 `polling: true` 时可开启。`callbackHosts` 限制 MCP 订阅的回调主机。所有者邮件规则只需开启轮询。具体条件与载荷见 [Telegram 消息与频道事件](telegram-events.md)。
+`events` 默认 `false`，仅在 `polling: true` 时可以启用[细粒度事件](telegram-events.md)。同一轮询连接还可用于[通知中心](notifications.md)和[强制邮件](delivery.md)。`callbackHosts` 同时限制平台事件和纳入此机器人的通知中心回调。
 
 - Telegram 的 webhook 与 [getUpdates](https://core.telegram.org/bots/api#getupdates) 互斥。启动和重连前会用 [getWebhookInfo](https://core.telegram.org/bots/api#getwebhookinfo) 检查。若已有 webhook，imdot 保留它并暂停轮询。切换接收方式前请自行确认原服务已停用，保留待处理更新。
 - 第一次从最早未确认的更新开始，不使用负偏移，不清空队列，不改 `allowed_updates`。若以前的服务限制过更新类型，Telegram 会沿用该设置。群消息可见性还受[隐私模式](https://core.telegram.org/bots/features#privacy-mode)影响。

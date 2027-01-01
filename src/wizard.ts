@@ -1,16 +1,14 @@
 import { defaultTimeZone } from "./notifications/display.js";
 import { Draft } from "./wizard-draft.js";
-import { emailSetup, mailboxSetup, setupRules } from "./wizard-email.js";
+import { emailSetup, setupRules } from "./wizard-email.js";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { styleText } from "node:util";
 import { z } from "zod";
 import {
   bearerPattern,
-  digestIncludesText,
   hostName,
   loadConfig,
-  notificationEmail,
   parseConfig,
   publicOrigin,
   snowTokenPattern,
@@ -95,9 +93,7 @@ function accountChanged(draft: Draft, platform: NotificationPlatform) {
   console.log("  账号变更，请重新选择写权限，并核对保留的强制通知规则和目标。");
   const { notifications } = draft.config;
   if (!notifications?.platforms.includes(platform)) return;
-  draft.setNotifications(notificationEmail(draft.config)!, {
-    platforms: notifications.platforms.filter((name) => name !== platform),
-  });
+  draft.setNotifications(notifications.platforms.filter((name) => name !== platform));
   console.log("  已关闭该平台的自主通知。可在核对配置时为新账号重新开启。");
 }
 
@@ -149,7 +145,10 @@ async function setupQQ(q: Questions, draft: Draft) {
 }
 
 async function setupEvents(q: Questions, platform: NonNullable<Config["snowluma"] | Config["telegram"]>) {
-  platform.events = await q.yes("允许 Agent 使用 MCP Events？", platform.events);
+  platform.events = await q.yes(
+    "允许 Agent 订阅" + ("botId" in platform ? " Telegram " : " QQ ") + "细粒度事件？",
+    platform.events,
+  );
   if (!platform.events) return;
   const hosts = await q.ask(
     "限制回调域名",
@@ -292,28 +291,27 @@ async function firstSetup(q: Questions, draft: Draft) {
   if (platform !== "qq") await setupTelegram(q, draft);
   if (draft.config.snowluma || draft.config.telegram?.polling) {
     heading("独立通知");
-    if (q.interactive) console.log("  仅需 Dot 自主通知时，请在下项选「否」，再到核对菜单末项选择平台。");
+    if (q.interactive) console.log("  通知中心可在核对菜单末项选择平台，Dot 通过 imdot.notification 订阅。");
     if (await q.yes("启用所有者指定的邮件通知？")) await emailSetup(q, draft);
   }
 }
 
-const notificationScope = "  仅管理 imdot 邮件通知，不更改 QQ、Telegram 的原生通知设置或 MCP Events。";
+const notificationScope =
+  "  Dot 订阅 imdot.notification 接收单条通知。免打扰仅影响通知中心，强制邮件和平台事件独立投递。";
 
 function mailPrivacy(email: EmailConfig) {
   const preview = email.includeText ? "已开启 · 邮件含聊天内容片段" : "关闭 · 邮件仍含来源、时间等信息";
   const copy = email.sentCopy === "bcc-owner" ? "额外密送给自己" : "由服务商管理";
-  return "邮箱默认正文预览  " + preview + " · 发件副本" + copy;
+  return "强制邮件正文预览  " + preview + " · 发件副本" + copy;
 }
 
 async function setupNotifications(q: Questions, draft: Draft) {
   const { snowluma, telegram, notifications } = draft.config;
-  const current = notificationEmail(draft.config);
   heading("Dot 自主通知");
   console.log("  默认范围为所选平台所有会话的全部入站消息。Dot 可设置免打扰。");
   console.log(notificationScope);
-  if (draft.config.mcp.publicOrigin) console.log("  改变自主通知平台或收件 Dot 后，远端连接需要重新配对。");
-  if (draft.config.mandatory) console.log("  自主通知独立于强制规则，关闭后强制规则仍有效。");
-  if (current) console.log("  沿用当前邮箱。" + mailPrivacy(current));
+  console.log("  通知中心回调须同时符合所选平台的 callbackHosts 限制。");
+  if (draft.config.mcp.publicOrigin) console.log("  改变通知平台或预览权限后，远端连接需要重新配对、订阅。");
   if (!snowluma?.selfId) console.log("  QQ 需先配置登录 QQ 号。");
   if (!telegram?.polling) console.log("  Telegram 需先开启长轮询。");
   const platforms = await q.multi(
@@ -324,9 +322,7 @@ async function setupNotifications(q: Questions, draft: Draft) {
     ],
     notifications?.platforms ?? [],
   );
-  if (!platforms.length && !notifications) return;
-  const email = current ?? (await mailboxSetup(q, draft));
-  if (email) draft.setNotifications(email, { platforms });
+  draft.setNotifications(platforms);
 }
 
 async function review(q: Questions, draft: Draft): Promise<boolean> {
@@ -335,7 +331,7 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
   for (;;) {
     const qq = config.snowluma;
     const active = qq && effectiveGrants(qq);
-    const email = notificationEmail(config);
+    const email = config.mandatory?.email;
     heading("核对配置");
     console.log(
       "  MCP    " +
@@ -375,7 +371,8 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
           : "未接入"),
     );
     console.log(
-      "  事件   " + ([qq?.events && "QQ", bot?.events && "Telegram"].filter(Boolean).join("、") || "关闭"),
+      "  平台事件   " +
+        ([qq?.events && "QQ", bot?.events && "Telegram"].filter(Boolean).join("、") || "关闭"),
     );
     console.log("  邮件   " + (email ? email.provider + " · " + email.owner + " → " + email.dot : "关闭"));
     if (email) console.log("  " + mailPrivacy(email));
@@ -392,13 +389,15 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
           : "关闭 · " + (unavailable ?? "可在菜单末项选择平台")),
     );
     if (config.notifications) {
-      const mode = digestIncludesText(config) ? "已开启 · 每条最多 50 字" : "关闭 · 仍显示消息类型和来源";
-      const inherited = config.notifications.includeText === undefined;
-      console.log("  自主通知正文预览  " + mode + (inherited ? "（沿用邮箱设置）" : "（单独设置）"));
-      if (digestIncludesText(config)) console.log("  正文预览包含昵称、会话名称和合并转发卡片的前 4 行。");
+      const mode = config.notifications.includeText
+        ? "已开启 · 每条最多 50 字"
+        : "关闭 · 仍显示消息类型和来源";
+      console.log("  自主通知正文预览  " + mode);
+      if (config.notifications.includeText)
+        console.log("  正文预览包含昵称、会话名称和合并转发卡片的前 4 行。");
       console.log(
         "  自主通知缩略图  " +
-          (config.notifications.includeMedia ? "已开启 · 每封最多 4 张" : "关闭") +
+          (config.notifications.includeMedia ? "已开启 · 每条最多 4 张" : "关闭") +
           " · 显示时区 " +
           (config.notifications.timeZone ?? defaultTimeZone),
       );
@@ -421,7 +420,7 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
               {
                 value: "email" as const,
                 name: email ? "配置邮件或重新授权" : "配置邮件和强制通知规则",
-                description: "设置共用发件邮箱、默认正文预览和发件副本。自主通知可以单独设置预览。",
+                description: "设置强制通知的发件邮箱、正文预览和发件副本。",
                 disabled: unavailable,
               },
             ]
@@ -439,7 +438,7 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
           ? [
               {
                 value: "rules" as const,
-                name: config.mandatory ? "重新设置强制通知规则" : "添加强制通知规则",
+                name: "重新设置强制通知规则",
               },
             ]
           : []),
@@ -448,17 +447,17 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
         ...(config.notifications
           ? [
               {
-                value: "digestPreview" as const,
-                name: "单独设置自主通知正文预览",
+                value: "notificationPreview" as const,
+                name: "设置自主通知正文预览",
                 description: "控制昵称、会话名称、聊天片段和转发卡片。强制邮件保持原有设置。",
               },
               {
-                value: "digestMedia" as const,
+                value: "notificationMedia" as const,
                 name: "设置自主通知图片和视频缩略图",
-                description: "独立于正文预览。开启后，邮件和发件副本会带小图，需安装 FFmpeg。",
+                description: "在通知中心事件中附带小图，需安装 FFmpeg。",
               },
               {
-                value: "digestTimeZone" as const,
+                value: "notificationTimeZone" as const,
                 name: "设置自主通知显示时区",
               },
             ]
@@ -512,13 +511,15 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
         );
         if (which === "back" || !(await q.yes("确认停用该平台并移除对应的强制规则和自主通知？"))) break;
         delete config[which];
-        if (email)
-          draft.setNotifications(email, {
-            rules: config.mandatory?.rules.filter((rule) =>
+        if (config.mandatory)
+          draft.setMandatory({
+            email: config.mandatory.email,
+            rules: config.mandatory.rules.filter((rule) =>
               which === "telegram" ? !("telegram" in rule) : "telegram" in rule,
             ),
-            platforms: config.notifications?.platforms.filter((platform) => platform !== which),
           });
+        if (config.notifications)
+          draft.setNotifications(config.notifications.platforms.filter((platform) => platform !== which));
         break;
       }
       case "events":
@@ -531,19 +532,19 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
         await setupRules(q, draft, email!);
         break;
       case "disable":
-        draft.setNotifications(email!, { rules: [] });
+        draft.setMandatory();
         break;
       case "notifications":
         await setupNotifications(q, draft);
         break;
-      case "digestMedia": {
+      case "notificationMedia": {
         const settings = config.notifications!;
-        console.log("  会从启用的平台读取图片和视频预览，转成小图附在发往 Dot 的邮件中。");
-        console.log("  即使关闭正文预览，缩略图也可能含有文字。服务商或密送收件人可能保留副本。");
+        console.log("  从启用的平台读取图片和视频预览，转成小图附在 imdot.notification 中。");
+        console.log("  缩略图可能含有文字。回调接收方可保存副本。");
         settings.includeMedia = await q.yes("附带图片缩略图和视频封面？", settings.includeMedia ?? false);
         break;
       }
-      case "digestTimeZone": {
+      case "notificationTimeZone": {
         const settings = config.notifications!;
         settings.timeZone = await q.ask(
           "自主通知显示时区",
@@ -553,23 +554,21 @@ async function review(q: Questions, draft: Draft): Promise<boolean> {
         );
         break;
       }
-      case "digestPreview": {
+      case "notificationPreview": {
         const settings = config.notifications!;
         const value = await q.choose(
           "自主通知正文预览",
           [
-            { value: "inherit", name: "沿用邮箱设置" },
             {
               value: "on",
               name: "开启 · 每条最多 50 字",
-              description: "通知和发件副本会带会话名称、昵称、聊天片段及转发卡片的前 4 行。",
+              description: "事件会带会话名称、昵称、聊天片段及转发卡片的前 4 行。",
             },
             { value: "off", name: "关闭 · 隐藏名称、正文和转发卡片，缩略图单独设置" },
           ],
-          settings.includeText === undefined ? "inherit" : settings.includeText ? "on" : "off",
+          settings.includeText ? "on" : "off",
         );
-        if (value === "inherit") delete settings.includeText;
-        else settings.includeText = value === "on";
+        settings.includeText = value === "on";
         break;
       }
       case "cancel":

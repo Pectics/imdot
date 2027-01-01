@@ -1,17 +1,11 @@
 import { lstatSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
-import {
-  loadConfig,
-  notificationEmail,
-  parseConfig,
-  type Config,
-  type EmailConfig,
-  type NotificationPlatform,
-} from "./config.js";
+import { loadConfig, parseConfig, type Config, type Context, type NotificationPlatform } from "./config.js";
 import { commit, envPath, localSettings, readLocal, updateEnv, type Update } from "./credentials.js";
 import { cacheKeyName, encryptedCache, type Login } from "./microsoft.js";
 import { gmailCache, gmailKeyName, type GmailLogin } from "./gmail.js";
+import { NotificationPreferences } from "./notifications/preferences.js";
 import type { Questions } from "./prompts.js";
 
 const randomKey = () => randomBytes(32).toString("base64url");
@@ -19,6 +13,7 @@ const randomKey = () => randomBytes(32).toString("base64url");
 export class Draft {
   readonly original: string | undefined;
   readonly config: Config;
+  private readonly originalContext?: Context;
   private readonly env: string | undefined;
   private readonly saved: ReturnType<typeof localSettings>;
   private readonly changes = new Map<string, string>();
@@ -26,7 +21,11 @@ export class Draft {
 
   constructor(readonly file: string) {
     this.original = readLocal(file);
-    this.config = this.original === undefined ? parseConfig({ version: 1 }) : loadConfig(file).config;
+    if (this.original === undefined) this.config = parseConfig({ version: 1 });
+    else {
+      this.originalContext = loadConfig(file);
+      this.config = structuredClone(this.originalContext.config);
+    }
     this.env = readLocal(envPath(file));
     this.saved = localSettings(this.env ?? "");
   }
@@ -64,36 +63,19 @@ export class Draft {
     return next;
   }
 
-  setNotifications(
-    email: EmailConfig,
-    {
-      rules = this.config.mandatory?.rules ?? [],
-      platforms = this.config.notifications?.platforms ?? [],
-    }: {
-      rules?: NonNullable<Config["mandatory"]>["rules"];
-      platforms?: NotificationPlatform[];
-    } = {},
-  ) {
-    // Both channels share one mailbox. Keep it with the owner rules while any remain.
-    this.config.mandatory = rules.length ? { email, rules } : undefined;
-    const { includeText, includeMedia, timeZone } = this.config.notifications ?? {};
-    this.config.notifications = platforms.length
-      ? {
-          platforms,
-          ...(rules.length ? {} : { email }),
-          ...(includeText === undefined ? {} : { includeText }),
-          ...(includeMedia === undefined ? {} : { includeMedia }),
-          ...(timeZone && { timeZone }),
-        }
-      : undefined;
-    if ((!rules.length && !platforms.length) || this.login?.provider !== email.provider)
-      this.login = undefined;
+  setNotifications(platforms: NotificationPlatform[]) {
+    this.config.notifications = platforms.length ? { ...this.config.notifications, platforms } : undefined;
+  }
+
+  setMandatory(mandatory?: Config["mandatory"]) {
+    this.config.mandatory = mandatory?.rules.length ? mandatory : undefined;
+    if (this.login?.provider !== this.config.mandatory?.email.provider) this.login = undefined;
   }
 
   save() {
     const config = parseConfig(this.config);
     const { mcp, snowluma } = config;
-    const email = notificationEmail(config);
+    const email = config.mandatory?.email;
     const active = [
       mcp.transport === "http" && !mcp.publicOrigin && mcp.bearerEnv,
       config.telegram?.tokenEnv,
@@ -124,6 +106,18 @@ export class Draft {
       !!(mode & 0o077);
     if (changes.size || protect) updates.push(updateEnv(this.file, this.env, changes));
     updates.push({ path: this.file, before: this.original, after: JSON.stringify(config, null, 2) + "\n" });
+    // Seed v1 preferences before saving away the recipient needed to find them.
+    // Ordinary edits leave the daemon's preference database alone.
+    const old = this.originalContext;
+    const recipient = old?.config.mandatory?.email.dot.toLowerCase();
+    if (
+      old &&
+      (!recipient || recipient !== email?.dot.toLowerCase()) &&
+      Object.keys(old.previousOwners).length &&
+      lstatSync(join(old.dir, "notifications.sqlite"), { throwIfNoEntry: false })
+    ) {
+      new NotificationPreferences(old).close();
+    }
     commit(updates);
     console.log("\n✓ 已保存 " + this.file);
     if (changes.size || protect) console.log("✓ 凭证已保存到 " + envPath(this.file));

@@ -1,8 +1,8 @@
 import { z } from "zod";
 import type { Config } from "./config.js";
 import { PublicError } from "./errors.js";
-import { eventName, parseFilter } from "./events/protocol.js";
-import { matchesEvent } from "./events/routing.js";
+import { parseFilter } from "./events/protocol.js";
+import { matchesEvent, sourceName } from "./events/routing.js";
 import { readJson } from "./ipc.js";
 import { decodeEvent } from "./snowluma/messages.js";
 import { decodeUpdate } from "./telegram/events.js";
@@ -36,12 +36,9 @@ export function evaluate(config: Config, input: unknown) {
       ignored: true,
       reason: "未识别的事件、字段无效、账号不符或自身操作。私聊撤回须先提供对应入站消息。",
     };
-  const name =
-    "telegram" in decoded
-      ? "telegram." + decoded.telegram
-      : "text" in decoded
-        ? eventName({ message_type: "group_id" in decoded.data ? "group" : "private" })
-        : eventName(decoded.data);
+  const name = sourceName(decoded);
+  if (rule && "notification" in rule)
+    throw new PublicError("match 用于试算单条平台事件。请用 imdot_get_notification_settings 查询会话偏好。");
   const matchedRules =
     config.mandatory?.rules.flatMap((r, i) => (matchesEvent(r, decoded) ? [i + 1] : [])) ?? [];
   const enabled = !!config[platform]?.events;

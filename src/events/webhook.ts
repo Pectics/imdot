@@ -11,6 +11,8 @@ import {
 } from "../public-https.js";
 export { isPublicAddress, safeLookup } from "../public-https.js";
 
+export const webhookBodyLimit = 256 * 1024;
+
 export interface Destination {
   id: string;
   url: string;
@@ -159,7 +161,7 @@ async function readResponse(status: number, stream: Readable, verify: boolean, p
 
 export function httpsPost(hosts?: string[]): Post {
   return async (row, id, body, verify, signal = AbortSignal.timeout(timeout), progress) => {
-    if (Buffer.byteLength(body) > 256 * 1024) throw callbackError("payload_too_large");
+    if (Buffer.byteLength(body) > webhookBodyLimit) throw callbackError("payload_too_large");
     const url = callbackUrl(row.url, hosts);
     const headers = signedHeaders(row, id, body);
     try {
@@ -207,7 +209,7 @@ export class CallbackVerifier {
   constructor(private readonly post: Post) {}
 
   async verify(
-    owner: number,
+    owner: number | string,
     destination: Destination,
     signal?: AbortSignal,
     grant?: string,

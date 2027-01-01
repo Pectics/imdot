@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
-import { loadConfig, notificationEmail, parseConfig } from "../dist/config.js";
+import { configSchema, loadConfig, parseConfig } from "../dist/config.js";
+import { z } from "zod";
 import { Grants } from "../dist/oauth/store.js";
 import { child, configFile } from "./support.mjs";
 
@@ -19,34 +20,48 @@ const telegram = { botId: 73, polling: true };
 const base = { version: 1, snowluma, telegram };
 const platforms = ["snowluma", "telegram"];
 
-test("autonomous notifications require opt-in, one mailbox, identified owners and enabled updates", async (t) => {
-  assert.equal(notificationEmail(parseConfig(base)), undefined);
+test("notification accounts need verified identity and inbound updates", async (t) => {
+  assert.equal(parseConfig(base).notifications, undefined);
   const both = parseConfig({ ...base, mandatory, notifications: { platforms } });
-  assert.equal(notificationEmail(both), both.mandatory.email);
-  assert.equal(
-    parseConfig({ ...base, notifications: { platforms, email } }).notifications.email.includeText,
-    false,
+  assert.deepEqual(both.notifications, { platforms });
+  assert.equal(both.mandatory.email.dot, email.dot);
+  assert.deepEqual(
+    Object.keys(z.toJSONSchema(configSchema, { io: "input" }).properties.notifications.properties).sort(),
+    ["includeMedia", "includeText", "platforms", "timeZone"],
   );
   for (const overrides of [
-    { notifications: { platforms } },
     { mandatory, notifications: { platforms, email } },
-    { notifications: { platforms: [], email } },
-    { notifications: { platforms: ["snowluma", "snowluma"], email } },
-    { notifications: { platforms: ["elsewhere"], email } },
-    { notifications: { platforms, email }, snowluma: { ...snowluma, selfId: undefined } },
-    { notifications: { platforms, email }, telegram: { botId: 73, polling: false } },
-    { notifications: { platforms, email: { ...email, owner: email.dot } } },
-    { notifications: { platforms, email: { ...email, passwordEnv: "IMDOT_TELEGRAM_TOKEN" } } },
-    { notifications: { platforms, email, interval: 2 } },
-    { notifications: { platforms, email, timeZone: "not-a-zone" } },
-    { notifications: { platforms, email, includeMedia: "true" } },
+    { notifications: { platforms: [] } },
+    { notifications: { platforms: ["snowluma", "snowluma"] } },
+    { notifications: { platforms: ["elsewhere"] } },
+    { notifications: { platforms }, snowluma: { ...snowluma, selfId: undefined } },
+    { notifications: { platforms }, telegram: { botId: 73, polling: false } },
+    { notifications: { platforms, email: { secret: "unknown" } } },
+    { notifications: { platforms, interval: 2 } },
+    { notifications: { platforms, timeZone: "not-a-zone" } },
+    { notifications: { platforms, includeMedia: "true" } },
   ])
     assert.throws(() => parseConfig({ ...base, ...overrides }), /配置有误/);
-  const file = configFile(t, { ...base, notifications: { platforms, email } });
+  const file = configFile(t, { ...base, notifications: { platforms } });
   const r = await child(t, "doctor", file, ["--offline"]).done;
   assert.equal(r.code, 0, r.stderr);
-  assert.match(r.stdout, /自主通知.*snowluma.*telegram/);
+  assert.match(r.stdout, /自主通知.*snowluma.*telegram.*MCP Events.*1 项/);
   assert.ok(!r.stdout.includes(email.dot));
+  const mail = await child(t, "test-mail", file).done;
+  assert.equal(mail.code, 1);
+  assert.match(mail.stderr, /尚未启用强制邮件/);
+});
+
+test("v1 configuration upgrades retain explicit notification choices", () => {
+  const legacy = { ...base, notifications: { platforms, email: { ...email, includeText: true } } };
+  const config = parseConfig(legacy);
+  assert.deepEqual(config.notifications, { platforms });
+  assert.equal(config.mandatory, undefined);
+  assert.ok(legacy.notifications.email);
+  assert.deepEqual(
+    parseConfig({ ...base, notifications: { platforms, email, includeText: true } }).notifications,
+    { platforms, includeText: true },
+  );
 });
 
 test("a tools-only grant cannot change notification settings after enabling the feature", (t) => {
@@ -78,12 +93,15 @@ test("a tools-only grant cannot change notification settings after enabling the 
     ...c,
     notifications: { platforms, includeText: true, includeMedia: true, timeZone: "UTC" },
   });
-  assert.ok(preview.grants.authenticate("Bearer " + updated.access_token));
-  assert.equal(preview.ctx.fingerprint, next.ctx.fingerprint);
+  assert.equal(preview.grants.authenticate("Bearer " + updated.access_token), undefined);
+  assert.notEqual(preview.ctx.fingerprint, next.ctx.fingerprint);
+  const zone = context({ ...c, notifications: { platforms, timeZone: "UTC" } });
+  assert.ok(zone.grants.authenticate("Bearer " + updated.access_token));
+  assert.equal(zone.ctx.fingerprint, next.ctx.fingerprint);
   const changed = context({
     ...c,
     notifications: { platforms },
     mandatory: { ...mandatory, email: { ...email, dot: "elsewhere@example.com" } },
   });
-  assert.equal(changed.grants.authenticate("Bearer " + updated.access_token), undefined);
+  assert.ok(changed.grants.authenticate("Bearer " + updated.access_token));
 });

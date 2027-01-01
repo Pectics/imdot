@@ -2,13 +2,7 @@ import { createTransport, type NodemailerError } from "nodemailer";
 import { secret, type Context, type SmtpConfig } from "./config.js";
 import { PublicError } from "./errors.js";
 import { outbound } from "./proxy.js";
-import {
-  mailConcurrency,
-  mimeContent,
-  MailFailure,
-  type OutgoingMail,
-  withMailTimeout,
-} from "./mail-transport.js";
+import { mailConcurrency, MailFailure, type OutgoingMail, withMailTimeout } from "./mail-transport.js";
 
 function smtpProblem(info: Partial<NodemailerError>) {
   if (info.code === "EPROXY") return "SMTP 代理连接失败，请检查代理网关和目标端口权限。";
@@ -90,8 +84,8 @@ export function smtpTransport(ctx: Context, config: SmtpConfig) {
     async send(message: OutgoingMail, submitting?: () => void) {
       submitting?.();
       const info = await withMailTimeout(stop.signal, 60_000, (signal) => {
-        const { from, to, bcc, subject, headers } = message;
-        return client.sendMail({ from, to, bcc, subject, headers, ...mimeContent(message), signal });
+        const { from, to, bcc, subject, headers, text } = message;
+        return client.sendMail({ from, to, bcc, subject, headers, text, signal });
       }).catch((error) => {
         throw smtpFailure(error, message);
       });

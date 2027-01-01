@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [工具与事件](reference.md) · [配置指南](setup.md) · [本机验证](verification.md)
 
-已有的 `snowluma.group_message`、`snowluma.private_message` 只匹配消息，订阅 ID、续期、取消和正文筛选方式保持不变。需要感知撤回、成员变动或戳一戳时，单独订阅下表中的事件，或将规则写入 `mandatory.rules`。两条路径独立运行。
+已有的 `snowluma.group_message`、`snowluma.private_message` 只匹配消息，订阅 ID、续期、取消和正文筛选方式保持不变。[通知中心](notifications.md)按会话处理撤回、成员变动和戳一戳。需要针对特定条件处理时，可单独订阅下表中的事件，或将规则写入 `mandatory.rules`。两条路径独立运行。
 
 ## 只在群里有人戳我时通知
 

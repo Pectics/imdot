@@ -102,7 +102,7 @@ pnpm run doctor --remote --client-mode cimd
 1. 在打开的授权页核对地址栏域名，确认是刚才自己从 ChatGPT 发起的连接。授权期限默认选中「长期有效，直到撤销」。**长期令牌泄露后可一直被使用，直到撤销。** 临时测试可改选「仅 1 小时」。
 2. 在项目终端运行 `pnpm run pair`。自定义配置时加 `-c /绝对路径/imdot.json`。核对终端显示的权限，把一次性配对码粘到**自己域名下的授权页**，确认期限后选择「允许连接」。不要把配对码贴进聊天或发给他人。
 3. 配置了平台时运行 `pnpm run status --check`，检查 `ready` 和 `oauth.clients`。回到 ChatGPT，在新会话中选中 imdot。QQ 可用这句做只读验收，**“只调用一次 imdot 的 snowluma_get_status，返回 online、good 和 retcode。”** 再看 `calls.oauth.succeeded` 是否增加。空服务没有平台工具，可参考[只读配置](../examples/chatgpt.json)。
-4. 检查工具及事件范围后，将插件提供给已有的 Dot。若需验证订阅，请使用专用测试会话，分别观察 `events.subscriptions` 和 `events.accepted`。
+4. 检查工具及事件范围后，将插件提供给已有的 Dot。若需验证订阅，请使用专用测试会话，分别观察对应[回调队列](webhooks.md#排查未收到事件)的 `subscriptions` 和 `accepted`。
 
 授权页有效期 10 分钟，终端配对码有效期 5 分钟，重新生成会替换旧码。授权码限一次使用，有效期 60 秒。不要接受来自聊天、邮件或第三方的授权链接。
 
@@ -110,9 +110,11 @@ pnpm run doctor --remote --client-mode cimd
 
 按 [OpenAI 的 MCP Events 指南](https://developers.openai.com/plugins/build/mcp-events#test-in-chatgpt)刷新插件工具，在有权使用 imdot 的云端会话或 Dot 中测试。使用 `pnpm start` 合并启动时，运行 `pnpm run status`，查看 `httpRequests` 下的 `events/list`、`events/subscribe`、`events/unsubscribe`。目录可能被缓存，HTTP 200 也可能包含协议错误。
 
-订阅和取消分别看 `lastRpc.outcome`，用 `lastRpc.httpSeq` 在 [`subscriptionChanges.recent`](webhooks.md#订阅诊断) 中找到同一次请求。若订阅记录为 `created`，随后取消记录为 `removed` 且 `previousSubscribe` 指向该订阅的 `seq`，说明订阅已保存又被取消。若订阅返回 `error`，先看 `code`、`reason` 和 `challenge`。通过 `events.subscriptions` 确认有有效订阅，再验证匹配的消息能否唤醒对话。
+订阅和取消分别看 `lastRpc.outcome`，用 `lastRpc.httpSeq` 在 [`subscriptionChanges.recent`](webhooks.md#订阅诊断) 中找到同一次请求。若订阅记录为 `created`，随后取消记录为 `removed` 且 `previousSubscribe` 指向该订阅的 `seq`，说明订阅已保存又被取消。若订阅返回 `error`，先看 `code`、`reason` 和 `challenge`。通过对应队列的 `subscriptions` 确认有有效订阅，再验证匹配的消息能否唤醒对话。
 
-如果当前客户端无法创建自定义事件订阅，可选择[自主邮件通知](notifications.md)。两个管理工具不要求客户端具备原生订阅能力。启用或关闭该功能、更改自主通知平台集合或更换收件 Dot 时，远程授权范围会变化，需要重新配对并刷新工具。已绑定旧授权的原生事件会暂停，需核实并按需重新订阅。
+日常提醒订阅一次 [`imdot.notification`](notifications.md)，`arguments` 传 `{}`。核对 `notifications.delivery.subscriptions` 和 `notifications.delivery.accepted`。Dot 可通过两个会话工具管理免打扰。专门任务仍使用 QQ、Telegram 细粒度事件。
+
+启用、关闭通知中心或更改来源平台、正文、媒体权限时，远程授权范围会变化。请重新配对并刷新工具，核对和续订所需的事件。旧授权下的订阅会暂停。
 
 ## 4　确认授权边界
 
@@ -123,7 +125,7 @@ pnpm run doctor --remote --client-mode cimd
 - `oauth.activeAccess` 为未过期的访问令牌数，`oauth.nextAccessExpiry` 为其中最早到期时间。空闲期间访问令牌过期时，可续期授权仍能保留。下次由 ChatGPT 发起调用后，检查 `oauth.refreshes` 是否增加。该值只统计当前有效授权的成功轮换，授权到期或撤销后对应计数也会移除。
 - 备用客户端文件格式错误或权限不符合要求时，HTTP 前端停用自定义客户端注册，保留独立的 CIMD 流程。修复本机文件后即可重新使用自定义客户端。
 - HTTP 前端重启后已发放的令牌仍可使用。正在填写的浏览器表单需要重开。变更公网域名、平台账号或平台权限后，需要重启并重新授权。只改本地端口或所有者邮件规则不会改变 OAuth 授权范围。
-- `pnpm run revoke` 撤销当前配置目录下的**所有** OAuth 连接、待用配对码和未交换的授权码。切换回本机模式后也可以执行。关联的事件停止后续投递，`events.suspended` 显示暂停的订阅数。已发往网络的请求无法撤回。所有者邮件、自主通知投递、其他本机授权和本机客户端订阅独立运行。撤销远端授权不会关闭邮件。
+- `pnpm run revoke` 撤销当前配置目录下的**所有** OAuth 连接、待用配对码和未交换的授权码。切换回本机模式后也可以执行。关联的事件停止后续投递，平台事件及通知中心的 `suspended` 分别显示暂停的订阅数。已发往网络的请求无法撤回。所有者强制邮件和本机客户端订阅独立运行。
 - 仅向可信所有者开放。不要把自己的账号做成共享服务。命令行、代理和客户端都不应记录凭据、请求体或包含授权参数的查询串。
 
 ### 排查反复要求重新配对

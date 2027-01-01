@@ -9,7 +9,7 @@
 | 命令 | 责任 |
 | --- | --- |
 | `start` | 按配置启动 IM 连接、通知和 HTTP 前端。stdio 前端由客户端拉起 |
-| `daemon` | 持有平台连接、执行原生工具、匹配与投递两条通知链。需要平台及已启用的通知凭据 |
+| `daemon` | 持有平台连接、执行原生工具、投递通知中心事件、细粒度事件和强制邮件。需要平台及已启用的通知凭据 |
 | `mcp --transport stdio` | 在 stdin/stdout 处理协议，日志仅写 stderr。仅向同一可信系统用户开放 |
 | `mcp --transport http` | 固定监听回环地址，使用本机 Bearer 或远程 OAuth，前端无需平台和邮箱令牌 |
 
@@ -73,7 +73,7 @@ pnpm start
 
 - `ready` 要求已配置的平台连接全部就绪、已启用的事件服务已加载且没有待持久删除的订阅、已配置的邮件组件可接收任务。某个平台离线时，其他平台可继续工作。此检查不验证外部邮件送达、订阅是否匹配或远端 HTTPS 的可达性。
 - `snowluma.state` 和 `telegram.state` 分别显示连接状态。QQ 断开后按 1–30 秒退避重连。Telegram 遇到 429 时尊重上游等待时间，遇到已注册 webhook 时暂停轮询并定期复查。
-- 仅接入一个平台时，查看 `events`。双平台时查看 `events.snowluma` 与 `events.telegram`。所有者邮件共用 `mandatory`。详细计数见[事件](webhooks.md)与[邮件](delivery.md)。
+- 通知中心看 `notifications.delivery`。细粒度事件在单平台时看 `events`，双平台时看 `events.snowluma` 与 `events.telegram`。强制邮件看 `mandatory`。详细计数见[事件](webhooks.md)与[邮件](delivery.md)。
 - `calls` 只统计到达 daemon 的工具请求，包括已复用的回执。可查看 `succeeded`、`failed`、`pending`、并发峰值 `highWatermark` 和最近耗时 `lastDurationMs`。其中 `calls.oauth` 单独统计通过有效 OAuth 授权执行的成功和失败次数，方便区分远程调用与本机测试。计数随 daemon 重启归零，不保存工具名、参数或结果。
 - 正常 SIGINT / SIGTERM 会先停止接收新工具请求，给在途工具最多 5 秒返回回执，再给邮件和回调最多 8 秒并行排空。保留 socket 直到投递组件关闭。强制停止可能丢失内存任务。已在途的写请求、邮件或回调可能已生效，结果不明时请先查上游。
 
@@ -84,7 +84,7 @@ pnpm start
 启用[长期 OAuth 授权](chatgpt.md#完成配对)时，请同时升级常驻进程、HTTP 前端和用于配对的 CLI。新版本读取旧授权时保留原有效期。旧版不识别长期授权，混用旧版进程或回退时可能将它清理，之后需重新配对。
 
 1. 在独立的源码目录运行 `pnpm install --frozen-lockfile --ignore-scripts`、`pnpm run check`、`pnpm test`。保留上一版源码、锁文件和原始私有配置。不要将真实凭据复制到测试目录。
-2. 用新 CLI 对原始配置运行 `doctor --offline` 和 `catalog`。v1 旧配置可直接加载。从 0.4 升级到 0.5 时，省略 `snowluma.reads` 仍提供 53 项基础读取。需要[扩展读取](snowluma-actions.md)时在向导核对页添加，显式列表保持不变。所有写操作仍逐项授权。先确认 `events.pendingRemovals` 为零，再停止旧服务。
+2. 用新 CLI 对原始配置运行 `doctor --offline` 和 `catalog`。v1 旧配置可直接加载。已启用通知中心时，请先阅读[偏好导入和重新订阅步骤](notifications.md#升级已有配置)。从 0.4 升级到 0.5 时，省略 `snowluma.reads` 仍提供 53 项基础读取。需要[扩展读取](snowluma-actions.md)时在向导核对页添加，显式列表保持不变。所有写操作仍逐项授权。先确认每个[回调队列](webhooks.md#排查未收到事件)的 `pendingRemovals` 为零，再停止旧服务。
 3. 停机后将 `imdot.json`、`.env`、`.imdot/` 作为同一私有备份加密保管，跳过临时 socket。订阅文件含筛选条件、回调地址和密钥。授权缓存与密钥都须保护。保持旧服务停止，先启动新 daemon，再启动对应版本的 MCP 前端，或仅用 `start` 合并启动。
 4. 用 `status --check` 和客户端只读查询验证。如曾临时关闭 HTTP 鉴权，请在启用新版本前更换本地 Bearer，复核旧订阅及平台授权。不要沿用无认证的反向代理入口。
 5. 回退前先停机，使用旧代码、旧配置和匹配的状态格式。不要用旧备份恢复已经撤销的授权或订阅。升级后若已发生新操作，应核实 Telegram 更新位置、未确认的写请求与邮件受理情况，避免重复处理。

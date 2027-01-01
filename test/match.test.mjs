@@ -9,6 +9,16 @@ import { loadConfig } from "../dist/config.js";
 const sample = (file) => JSON.parse(readFileSync("examples/" + file + ".json", "utf8"));
 const run = (t, file, input) => child(t, "match", file, [], {}, JSON.stringify(input)).done;
 
+test("match directs notification center queries to the live conversation settings tool", async (t) => {
+  const file = configFile(t, sample("dot-notifications"));
+  const { event } = sample("qq-event");
+  const result = await run(t, file, { event, subscription: { name: "imdot.notification", arguments: {} } });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /imdot_get_notification_settings/);
+  assert.doesNotMatch(result.stdout + result.stderr, /周三|10001/);
+  assert.equal(existsSync(join(dirname(file), ".imdot")), false);
+});
+
 test("public examples are valid, match is local and the two paths can disagree", async (t) => {
   for (const name of readdirSync("examples").filter((f) => f.endsWith(".json") && !f.endsWith("-event.json")))
     assert.ok(loadConfig("examples/" + name));

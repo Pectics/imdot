@@ -383,7 +383,7 @@ export class SnowLumaConnection {
 
   // Large forwards, cached downloads and voice conversions must not disconnect
   // the primary WS, acknowledge writes or replay incoming messages. Keep
-  // separate limits so a digest can't consume the voice conversion slots.
+  // separate limits so a notification can't consume the voice conversion slots.
   private async isolatedRead(
     action: "get_record" | PreviewQuery["action"],
     params: Record<string, unknown>,

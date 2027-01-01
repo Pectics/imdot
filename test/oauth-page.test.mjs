@@ -20,5 +20,5 @@ test("a pairing error is announced beside the field without losing the selected 
   assert.match(page, /aria-describedby="pair-help pair-error" aria-invalid="true"/);
   assert.match(page, /id="pair-error" role="alert">配对码无效/);
   assert.match(page, /value="rotate" selected/);
-  assert.match(page, /免打扰.*无法更改.*强制通知/);
+  assert.match(page, /订阅通知中心.*管理会话免打扰.*强制邮件规则由所有者独立管理/);
 });

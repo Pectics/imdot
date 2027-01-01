@@ -57,7 +57,7 @@ type Effect =
   "unchanged" | "created" | "renewed" | "removed" | "not_found" | "cancelled_pending" | "removal_pending";
 
 export class SubscriptionChange {
-  platform?: "snowluma" | "telegram";
+  platform?: "snowluma" | "telegram" | "imdot";
   challenge: ChallengeReport = { outcome: "not_started" };
   effect: Effect = "unchanged";
   previousSubscribe?: number;

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="330" viewBox="0 0 1120 330" role="img" aria-labelledby="title desc">
   <title id="title">初次接入的三个步骤</title>
-  <desc id="desc">从 SnowLuma 找到 WS 地址和登录账号。在向导直接粘贴令牌。经过只读验证后按需开启两种通知。</desc>
+  <desc id="desc">从 SnowLuma 找到 WS 地址和登录账号。在向导直接粘贴令牌。经过只读验证后按需开启通知和写操作。</desc>
   <style>
     text {font-family:"DejaVu Sans", "Noto Sans CJK SC", "Droid Sans Fallback", sans-serif;fill:#203349}
     .h {font-size:21px;font-weight:bold}

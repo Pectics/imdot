@@ -119,10 +119,13 @@ export function qqNotification(
   const title = groupId === undefined ? "私聊 QQ " + d.user_id : "群 " + groupId;
   const chatName =
     groupId === undefined ? name : includeText && matches ? excerpt(raw.group_name, 40) : undefined;
-  const qq = includeText
-    ? { group_id: groupId, user_id: "notice_type" in d ? undefined : d.user_id }
-    : undefined;
-  const base = { target, title, chatName, qq, timestamp: event.timestamp };
+  const base = {
+    target,
+    title,
+    chatName,
+    timestamp: event.timestamp,
+    messageId: "message_id" in d ? d.message_id : undefined,
+  };
   if ("notice_type" in d) {
     const personal =
       d.notice_type === "notify"
@@ -134,7 +137,16 @@ export function qqNotification(
     if ("message_id" in d) reference.push("消息 ID " + d.message_id);
     if ("operator_id" in d && d.operator_id !== d.user_id) reference.push("操作者 " + d.operator_id);
     if ("target_id" in d) reference.push("目标 " + d.target_id);
-    return { ...base, urgent: groupId === undefined || personal, reference: reference.join(" · ") };
+    return {
+      ...base,
+      urgent: groupId === undefined || personal,
+      notice: {
+        user_id: d.user_id,
+        operator_id: "operator_id" in d ? d.operator_id : undefined,
+        target_id: "target_id" in d ? d.target_id : undefined,
+      },
+      reference: reference.join(" · "),
+    };
   }
   const reply = groupId !== undefined && d.reply_to !== undefined && sent?.has(groupId, d.reply_to);
   const reference = ["消息 ID " + d.message_id];
@@ -146,9 +158,10 @@ export function qqNotification(
   if (tags) reference.push(tags);
   return {
     ...base,
-    author: groupId === undefined ? undefined : { name, id: "QQ " + d.user_id },
-    sequence: d.message_seq,
-    messageId: d.message_id,
+    senderName: groupId === undefined ? undefined : name,
+    contentTypes: d.segment_types,
+    senderId: d.user_id,
+    replyTo: d.reply_to,
     media:
       includeMedia && matches && (d.segment_types.includes("image") || d.segment_types.includes("video"))
         ? qqMedia(raw.message)

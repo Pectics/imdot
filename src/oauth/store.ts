@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { notificationEmail, type Context } from "../config.js";
+import { notificationScope, type Context } from "../config.js";
 import { PublicError } from "../errors.js";
 import { effectiveGrants } from "../snowluma/extended/index.js";
 import { openPrivateDb } from "../private-db.js";
@@ -41,7 +41,7 @@ export class Grants {
     if (!origin) throw new PublicError("请先在 setup 中选择 ChatGPT 远程接入并配置公网 HTTPS 域名。");
     // The consent covers platform permissions. Editing owner-only email rules
     // or the local proxy port must not silently invalidate independent subscriptions.
-    const { version, snowluma, telegram, notifications } = ctx.config;
+    const { version, snowluma, telegram } = ctx.config;
     this.issuer = digest(origin);
     // An existing tools-only grant must not gain permission to silence notifications.
     // Omit this key for legacy configs to preserve their exact binding.
@@ -51,10 +51,7 @@ export class Grants {
         version,
         snowluma,
         telegram,
-        notifications: notifications && {
-          platforms: notifications.platforms.toSorted(),
-          recipient: notificationEmail(ctx.config)!.dot.toLowerCase(),
-        },
+        notifications: notificationScope(ctx.config),
       }),
     );
     try {
@@ -412,9 +409,12 @@ export function ownerCommand(ctx: Context, command: "pair" | "revoke") {
     }
     if (ctx.config.notifications)
       console.log(
-        "  允许管理自主通知免打扰 · " +
+        "  允许订阅 imdot.notification 并管理会话免打扰 · " +
           ctx.config.notifications.platforms.join("、") +
-          "。不能修改强制规则。",
+          " · 正文预览" +
+          (ctx.config.notifications.includeText ? "开启" : "关闭") +
+          " · 缩略图" +
+          (ctx.config.notifications.includeMedia ? "开启" : "关闭"),
       );
     console.log("默认长期授权，直至主动撤销。请在授权页核对期限，必要时运行 pnpm run revoke 撤销所有连接。");
     console.log("一次性配对码（5 分钟内有效）  " + grants.pair());

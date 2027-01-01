@@ -17,7 +17,10 @@ export type Change = z.output<(typeof channels)[number]["change" | "restore"]>;
 
 const query = z.strictObject({ platform: z.string().optional() });
 const call = z.object({ name: z.enum([getSettings, setSettings]), arguments: z.unknown() });
-const schema = (s: z.ZodType) => z.toJSONSchema(s, { target: "draft-7", io: "input" });
+const schema = (s: z.ZodType) => {
+  const { $schema, ...value } = z.toJSONSchema(s, { io: "input" });
+  return value;
+};
 
 export function parseSettings(platforms: NotificationPlatform[], params: unknown) {
   const parsed = call.safeParse(params);
@@ -60,7 +63,7 @@ export function notificationTools(config: Config): Tool[] {
   // same strict object schemas used by the daemon, including per-target modes.
   const platform = z.enum(platforms);
   const target = { type: "object", anyOf: active.map((c) => schema(c.address.shape.target)) };
-  const scope = "只影响 imdot 自主邮件通知，不改变平台原生设置、主动读取、所有者强制通知或 MCP Events。";
+  const scope = "仅管理 imdot.notification 的会话偏好，全部订阅共享。所有者强制邮件和平台事件各自独立。";
   const references = [
     platforms.includes("snowluma") ? "QQ 的 target 只传 group_id 或 user_id。" : "",
     platforms.includes("telegram") ? "Telegram 传 chat_id，可加 message_thread_id 指定话题。" : "",

@@ -4,8 +4,6 @@ import { mailConcurrency, MailFailure, type MailTransport, type OutgoingMail } f
 
 export { mailConcurrency, MailFailure, type OutgoingMail };
 
-type Prepare = (signal: AbortSignal) => Promise<Pick<OutgoingMail, "text" | "rich">>;
-type Job = { message: OutgoingMail; prepare?: Prepare };
 type Worker = { phase: "preparing" | "submitting" | "waiting" };
 const capacity = 256;
 const maxRetries = 2;
@@ -13,13 +11,12 @@ const maxDelay = 60_000;
 const throttled = "邮件服务要求等待超过 60 秒，已停止本次投递。";
 
 export class MailQueue {
-  private readonly queue: Job[] = [];
+  private readonly queue: OutgoingMail[] = [];
   private readonly active = new Set<Worker>();
   private readonly waiters = new Set<() => void>();
   private readonly stop = new AbortController();
   private state: "open" | "draining" | "closed" = "open";
-  private readonly concurrency: number;
-  private nextBatch = 0;
+  private cooldown = 0;
   private readonly counts = {
     attempts: 0,
     accepted: 0,
@@ -41,23 +38,8 @@ export class MailQueue {
   constructor(
     private readonly transport?: MailTransport,
     private readonly unavailable = "邮件服务未就绪，请检查配置和凭据。",
-    private readonly channel: "mandatory" | "notifications" = "mandatory",
-    private readonly account = { cooldown: 0 },
   ) {
-    this.concurrency = channel === "notifications" ? 1 : mailConcurrency;
     if (!transport) this.report(unavailable);
-  }
-
-  // Share the authenticated provider (including token refresh) and provider
-  // Retry-After only. The owner keeps its own queue, workers and retry budget.
-  forNotifications() {
-    const client = this.transport;
-    return new MailQueue(
-      client && { send: (mail, submit) => client.send(mail, submit), close() {} },
-      this.unavailable,
-      "notifications",
-      this.account,
-    );
   }
 
   private get pending() {
@@ -65,7 +47,7 @@ export class MailQueue {
   }
 
   private get cooldownMs() {
-    return Math.max(0, Math.ceil(this.account.cooldown - performance.now()));
+    return Math.max(0, Math.ceil(this.cooldown - performance.now()));
   }
 
   get status() {
@@ -78,7 +60,7 @@ export class MailQueue {
       capacity,
       queued: this.queue.length,
       inFlight: this.active.size - waiting,
-      concurrency: this.concurrency,
+      concurrency: mailConcurrency,
       waiting,
       cooldownMs: this.cooldownMs,
       problem: this.problem,
@@ -87,7 +69,7 @@ export class MailQueue {
     };
   }
 
-  enqueue(message: OutgoingMail, prepare?: Prepare): boolean {
+  enqueue(message: OutgoingMail): boolean {
     if (this.state !== "open") return false;
     this.counts.attempts++;
     if (!this.transport) {
@@ -102,7 +84,7 @@ export class MailQueue {
       this.fail("dropped", "邮件队列已满，已丢弃新通知，请检查投递压力及通知规则。");
       return false;
     }
-    this.queue.push({ message, prepare });
+    this.queue.push(message);
     this.counts.highWatermark = Math.max(this.counts.highWatermark, this.pending);
     this.pump();
     return true;
@@ -113,7 +95,7 @@ export class MailQueue {
       this.fail("exhausted", throttled, this.queue.length);
       this.queue.length = 0;
     }
-    while (!this.stop.signal.aborted && this.active.size < this.concurrency && this.queue.length) {
+    while (!this.stop.signal.aborted && this.active.size < mailConcurrency && this.queue.length) {
       const worker: Worker = { phase: "preparing" };
       this.active.add(worker);
       void this.deliver(worker, this.queue.shift()!);
@@ -134,39 +116,25 @@ export class MailQueue {
     const now = performance.now();
     if (now < this.nextLog && this.state !== "closed") return;
     this.nextLog = now + 5000;
-    log((this.channel === "mandatory" ? "Mandatory Email · " : "自主通知 · ") + message);
+    log("Mandatory Email · " + message);
   }
 
-  private async deliver(worker: Worker, { message, prepare }: Job) {
+  private async deliver(worker: Worker, message: OutgoingMail) {
     const { signal } = this.stop;
-    // A slow login or provider stall can leave several already-rendered
-    // batches queued. Keep them spaced even after connectivity returns.
-    let next = this.nextBatch;
+    let next = 0;
     let copyRejected = false;
     try {
       for (let attempt = 0; !signal.aborted; attempt++) {
         // A provider throttle applies to subsequent work on this account too.
         // Recheck after waking in case the other worker extended the delay.
         let pause: number;
-        while ((pause = Math.ceil(Math.max(next, this.account.cooldown) - performance.now())) > 0) {
+        while ((pause = Math.ceil(Math.max(next, this.cooldown) - performance.now())) > 0) {
           if (pause > maxDelay) return this.fail("exhausted", throttled);
           worker.phase = "waiting";
           await delay(pause, undefined, { signal }).catch(() => {});
           if (signal.aborted) return;
         }
         worker.phase = "preparing";
-        if (prepare) {
-          // Only the active worker may fetch optional previews. Retain one
-          // snapshot across retries and bind the envelope to the original mail.
-          try {
-            const { text, rich } = await prepare(signal);
-            message = { ...message, text, rich };
-          } catch {
-            // Optional data must never suppress a notification.
-          }
-          prepare = undefined;
-          if (signal.aborted) return;
-        }
         if (attempt) this.counts.retries++;
         try {
           const result = await this.transport!.send(message, () => {
@@ -178,7 +146,6 @@ export class MailQueue {
                 retryAfterMs: pause,
               });
             signal.throwIfAborted();
-            if (this.channel === "notifications") this.nextBatch = performance.now() + 5000;
             worker.phase = "submitting";
           });
           if (signal.aborted) return;
@@ -199,7 +166,7 @@ export class MailQueue {
           const backoff = Math.max(1000 * 2 ** attempt, retryAfterMs ?? 0);
           if (retryAfterMs !== undefined) {
             const pause = Number.isSafeInteger(backoff) ? backoff : maxDelay;
-            this.account.cooldown = Math.max(this.account.cooldown, performance.now() + pause);
+            this.cooldown = Math.max(this.cooldown, performance.now() + pause);
           }
           if (failure.kind === "temporary" && attempt < maxRetries && backoff <= maxDelay) {
             if (copy) {

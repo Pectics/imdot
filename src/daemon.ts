@@ -11,6 +11,7 @@ import type { IncomingEvent } from "./events/routing.js";
 import { TelegramConnection } from "./telegram/connection.js";
 import { TelegramTools } from "./telegram/tools.js";
 import { decodeUpdate } from "./telegram/events.js";
+import { notificationName } from "./notifications/event.js";
 import { Notifications } from "./notifications/service.js";
 import { getSettings, setSettings } from "./notifications/tools.js";
 import { MandatoryEmail } from "./email.js";
@@ -53,8 +54,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
 
   function receive(event: IncomingEvent, update?: unknown, username?: string) {
     incoming++;
-    // Each sink owns its queue. A filter or transport failure in either path
-    // must not prevent the other from trying the same event.
+    // Evaluate all three independent routes, isolating each queue and failure.
     try {
       email?.dispatch(event);
     } catch {
@@ -81,9 +81,10 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
         const parsed = named.safeParse(params);
         if (!parsed.success) throw new SubscriptionError("invalid_name", "请指定工具或事件名。", -32602);
         const tg = parsed.data.name.startsWith("telegram.");
-        change.platform = tg ? "telegram" : "snowluma";
-        const events = tg ? botEvents : qqEvents;
-        const problem = tg ? botEventsProblem : qqEventsProblem;
+        const center = parsed.data.name === notificationName;
+        change.platform = center ? "imdot" : tg ? "telegram" : "snowluma";
+        const events = center ? notifications?.events : tg ? botEvents : qqEvents;
+        const problem = center ? notificationProblem : tg ? botEventsProblem : qqEventsProblem;
         if (problem) throw new SubscriptionError("store_unavailable", problem.message, problem.code);
         if (!events) throw new SubscriptionError("not_enabled", "此平台未启用 MCP Events。", -32602);
         return events.change(params, method === "events/unsubscribe", grant, change);
@@ -109,7 +110,7 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
         (!snowluma || qq?.online === true) &&
         (!telegram || bot?.online === true) &&
         (!mandatory || mailStatus?.available === true) &&
-        (!ctx.config.notifications || notices?.delivery.available === true) &&
+        (!ctx.config.notifications || notices?.delivery.pendingRemovals === 0) &&
         (!snowluma?.events ||
           (snowStatus && "pendingRemovals" in snowStatus && !snowStatus.pendingRemovals)) &&
         (!telegram?.events ||
@@ -250,7 +251,12 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
     if (mandatory) email = new MandatoryEmail(ctx, mandatory);
     if (ctx.config.notifications) {
       try {
-        notifications = new Notifications(ctx, email, { qq, telegram: bot });
+        notifications = new Notifications(ctx, {
+          sources: { qq, telegram: bot },
+          online: (platform) =>
+            platform === "telegram" ? (drainBot ?? !!bot?.online) : (drainQQ ?? !!qq?.online),
+          grantActive: granted,
+        });
       } catch (error) {
         notificationProblem = safeError(error);
         log(notificationProblem.message);

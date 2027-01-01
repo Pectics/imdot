@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { z } from "zod";
-import { hostName, notificationEmail, type EmailConfig, type SmtpConfig } from "./config.js";
+import { hostName, type EmailConfig, type SmtpConfig } from "./config.js";
 import { PublicError, safeError } from "./errors.js";
 import { bundledClientId, type Login } from "./microsoft.js";
 import { authorizeGmail } from "./gmail.js";
@@ -149,8 +149,8 @@ async function gmailSetup(q: Questions, draft: Draft, existing?: EmailConfig) {
   }
 }
 
-export async function mailboxSetup(q: Questions, draft: Draft): Promise<EmailConfig | undefined> {
-  const old = notificationEmail(draft.config);
+async function mailboxSetup(q: Questions, draft: Draft): Promise<EmailConfig | undefined> {
+  const old = draft.config.mandatory?.email;
   for (;;) {
     const provider = await q.choose(
       "发件服务商",
@@ -207,16 +207,14 @@ export async function mailboxSetup(q: Questions, draft: Draft): Promise<EmailCon
 export async function setupRules(q: Questions, draft: Draft, email: EmailConfig) {
   const config = draft.config;
   const eligible = config.snowluma?.selfId ? config : { ...config, snowluma: undefined };
-  draft.setNotifications(email, { rules: await ownerRules(q, eligible) });
+  draft.setMandatory({ email, rules: await ownerRules(q, eligible) });
 }
 
 export async function emailSetup(q: Questions, draft: Draft) {
-  const { mandatory, notifications } = draft.config;
+  const { mandatory } = draft.config;
   const email = await mailboxSetup(q, draft);
   if (!email) return;
-  const keep = mandatory
-    ? await q.yes("保留已有的 " + mandatory.rules.length + " 条通知规则？", true)
-    : !!notifications;
-  if (keep) draft.setNotifications(email);
+  if (mandatory && (await q.yes("保留已有的 " + mandatory.rules.length + " 条通知规则？", true)))
+    draft.setMandatory({ email, rules: mandatory.rules });
   else await setupRules(q, draft, email);
 }
