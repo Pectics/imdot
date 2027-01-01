@@ -11,7 +11,7 @@ import type { IncomingEvent } from "./events/routing.js";
 import { TelegramConnection } from "./telegram/connection.js";
 import { TelegramTools } from "./telegram/tools.js";
 import { decodeUpdate } from "./telegram/events.js";
-import { listenName, ackName } from "./notifications/listen-tools.js";
+import { listenName } from "./notifications/listen-tools.js";
 import { notificationName } from "./notifications/event.js";
 import { Notifications } from "./notifications/service.js";
 import { getSettings, setSettings } from "./notifications/tools.js";
@@ -149,11 +149,11 @@ export async function startDaemon(ctx: Context, { http = false } = {}) {
     const parsed = named.safeParse(params);
     if (!parsed.success) throw new PublicError("请指定工具或事件名。", -32602);
     const { name } = parsed.data;
-    if (name === getSettings || name === setSettings || name === listenName || name === ackName) {
+    if (name === getSettings || name === setSettings || name === listenName) {
       if (notificationProblem) throw notificationProblem;
       const service = notifications;
       if (service) {
-        if (name === listenName || name === ackName)
+        if (name === listenName)
           return calls.track(() => service.listener.call(params, grant, signal), !!grant);
         return calls.track(async () => service.call(params), !!grant);
       }
