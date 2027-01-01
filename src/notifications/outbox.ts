@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { Context } from "../config.js";
+import { webhookBodyLimit } from "../events/webhook.js";
 import { conversationId } from "../conversation.js";
 import { openPrivateDb } from "../private-db.js";
 import { eventId, notificationData, subscriptionId } from "./event.js";
@@ -15,8 +16,6 @@ const fallback = z.strictObject({
 });
 export type Fallback = z.output<typeof fallback>;
 
-export const capacity = 128;
-const maxBytes = 16 * 1024;
 const retention = 24 * 60 * 60 * 1000;
 const receiptWindow = 15 * 60 * 1000;
 const maxSettled = 2048;
@@ -66,13 +65,15 @@ export class ListenOutbox {
   recover(now: number) {
     this.db.prepare("DELETE FROM receipts WHERE owner<>? OR expires<=?").run(this.scope, now);
     const rows = this.db
-      .prepare("SELECT digest, event_id, expires, payload FROM receipts WHERE status='pending' LIMIT ?")
-      .all(capacity + 1);
-    if (rows.length > capacity) throw new Error();
+      .prepare(
+        "SELECT digest, event_id, expires, payload FROM receipts WHERE status='pending' ORDER BY rowid",
+      )
+      .all();
     return rows.map((row) => {
       const key = hash.parse(row.digest);
       const expires = z.int().positive().parse(row.expires);
-      if (typeof row.payload !== "string" || Buffer.byteLength(row.payload) > maxBytes) throw new Error();
+      if (typeof row.payload !== "string" || Buffer.byteLength(row.payload) > webhookBodyLimit)
+        throw new Error();
       const entry = fallback.parse(JSON.parse(row.payload));
       const groups = entry.data.groups;
       const group = groups[0];
@@ -98,7 +99,7 @@ export class ListenOutbox {
 
   hold(key: string, entry: Fallback, now: number) {
     const payload = JSON.stringify(entry);
-    if (Buffer.byteLength(payload) > maxBytes) throw new Error();
+    if (Buffer.byteLength(payload) > webhookBodyLimit) throw new Error();
     const expires = now + retention;
     const id = entry.data.groups[0]!.chats[0]!.items[0]!.event_id;
     this.db
@@ -109,8 +110,26 @@ export class ListenOutbox {
     return expires;
   }
 
-  // One conditional UPDATE both consumes this exact lease and erases the
-  // preview. Never infer acknowledgment of preceding or subsequent events.
+  // Only the first digest was exposed as a receipt. Drop the rest of the
+  // delivered prefix in the same transaction as its idempotency record.
+  acknowledge(rows: { key: string }[], count: number, now: number) {
+    const first = rows[0]!.key;
+    if (count === 1) return this.settle(first, "acked", now);
+    const remove = this.db.prepare("DELETE FROM receipts WHERE digest=? AND owner=? AND status='pending'");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (let i = 1; i < count; i++) {
+        if (remove.run(rows[i]!.key, this.scope).changes !== 1) throw new Error();
+      }
+      const id = this.settle(first, "acked", now);
+      this.db.exec("COMMIT");
+      return id;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   settle(key: string, status: "acked" | "expired", now: number) {
     const row = this.db
       .prepare(

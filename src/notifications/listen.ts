@@ -4,8 +4,9 @@ import { conversationId } from "../conversation.js";
 import { invalid, log, PublicError } from "../errors.js";
 import type { McpEvents, NotificationTarget } from "../events/service.js";
 import { notificationData } from "./event.js";
-import { leaseMs, maxWaitSeconds, parseListen } from "./listen-tools.js";
-import { capacity, ListenOutbox, receiptKey, type Fallback } from "./outbox.js";
+import { fitPrefix } from "./batch.js";
+import { maxWaitSeconds, parseListen } from "./listen-tools.js";
+import { ListenOutbox, receiptKey, type Fallback } from "./outbox.js";
 import { previewTimeoutMs, type prepareNotification } from "./prepare.js";
 import { render, type Card } from "./render.js";
 
@@ -13,18 +14,20 @@ type Result = Record<string, unknown>;
 type Waiter = {
   target: NotificationTarget;
   due: number;
-  finish: (result: Result | PublicError) => void;
+  finish: (row?: Deferred | PublicError) => void;
 };
 type Deferred = {
   key: string;
   entry: Fallback;
   expires: number;
-  lease?: { until: number; due: number };
+  token?: string;
   // Live-only enrichment is optional; recovery uses the durable projection.
   prepare?: ReturnType<typeof prepareNotification>;
   queued?: boolean;
   delivered?: boolean;
 };
+
+type Lease = { key: string; rows: Deferred[]; count: number; until: number; due: number };
 
 const handoffMs = 1000;
 const inactive = () => new PublicError("等待已取消，或原有订阅与授权已失效。");
@@ -37,6 +40,8 @@ const route = (id: string, conversation: string) => id + "/" + conversation;
 // one fallback and publishing the receipt, or between checking and settling it.
 export class ConversationListener {
   private readonly waiters = new Map<string, Waiter>();
+  private readonly sessions = new Map<string, Lease>();
+  private readonly receipts = new Map<string, Lease>();
   private readonly pending = new Map<string, Deferred>();
   private readonly store?: ListenOutbox;
   private readonly timer?: NodeJS.Timeout;
@@ -77,12 +82,18 @@ export class ConversationListener {
   }
 
   get status() {
+    let held = 0;
+    let buffered = 0;
+    for (const lease of this.sessions.values()) {
+      held += lease.count;
+      buffered += lease.rows.length - lease.count;
+    }
     return {
       available: !!this.store,
       waiting: this.waiters.size,
-      pending: this.pending.size,
-      held: [...this.pending.values()].filter((row) => row.lease).length,
-      capacity,
+      pending: this.pending.size + held + buffered,
+      held,
+      buffered,
       ...this.stats,
     };
   }
@@ -93,8 +104,12 @@ export class ConversationListener {
     const platforms = this.ctx.config.notifications!.platforms;
     const input = parseListen(platforms, params);
     const id = input.conversation_id;
-    // A final ACK must work even when the platform is offline or all wait slots are taken.
-    if (input.timeout_seconds === 0) return this.ack(id, input.ack!, grant);
+    // Final ACKs work even when the platform is offline or all wait slots are taken.
+    if (input.timeout_seconds === 0) {
+      const { result, remaining } = this.ack(id, input.ack!, grant);
+      this.release(remaining);
+      return result;
+    }
     const platform = platforms.find((p) => id.startsWith(p + ":"));
     if (!platform || !this.online(platform)) throw new PublicError("该会话所属平台尚未就绪。");
     const matches = [...this.events.notificationTargets(false)].filter(
@@ -103,9 +118,10 @@ export class ConversationListener {
     const [target] = matches;
     if (!target) return invalid("需要当前授权下有效的 imdot.notification 订阅。");
     if (matches.length > 1) return invalid("此授权有多个通知订阅，请同时从目标通知复制 subscription_id。");
-    const key = route(target.id, id);
-    const existing = this.waiters.get(key);
-    if (existing && existing.target.generation !== target.generation) existing.finish(inactive());
+    const key = route(target.binding, id);
+    const active = this.current(key, target);
+    if (active && (!input.ack || receiptKey(input.ack, id, grant) !== active.rows[0]!.key))
+      return invalid("本会话尚有待确认的批次，请用对应的 receipt 作为 ack。");
     if (
       this.waiters.has(key) ||
       this.waiters.size >= 64 ||
@@ -113,137 +129,201 @@ export class ConversationListener {
     )
       throw busy();
 
-    const acknowledged = input.ack && this.ack(id, input.ack, grant, target);
-    const duration = (input.timeout_seconds ?? maxWaitSeconds) * 1000;
+    const previous = input.ack ? this.ack(id, input.ack, grant, target) : undefined;
+    const seconds = input.timeout_seconds ?? maxWaitSeconds;
     const start = performance.now();
     const started_at = new Date().toISOString();
+    const timing = () => ({
+      conversation_id: id,
+      started_at,
+      ended_at: new Date().toISOString(),
+      elapsed_ms: Math.round(performance.now() - start),
+      ...(previous && { acknowledged: previous.result }),
+    });
+    const publish = (rows: Deferred[]) => {
+      try {
+        const live = this.events.notificationTarget(target.id);
+        if (live?.generation !== target.generation || signal.aborted) throw inactive();
+        return this.publish(key, live, rows, input.ack_timeout_seconds ?? seconds, timing());
+      } catch (error) {
+        this.release(rows);
+        throw error;
+      }
+    };
+    // No async gap between settling the previous receipt and handing off its
+    // tail. If there is no tail, arm a waiter in the same turn.
+    if (previous?.remaining.length) return publish(previous.remaining);
     return new Promise<Result>((resolve, reject) => {
       const abort = () => finish(inactive());
-      const timer = setTimeout(() => finish({ status: "timeout" }), duration);
-      const finish = (result: Result | PublicError) => {
+      const timer = setTimeout(() => finish(), seconds * 1000);
+      const finish = (row?: Deferred | PublicError) => {
         clearTimeout(timer);
         signal.removeEventListener("abort", abort);
         this.waiters.delete(key);
-        if (result instanceof PublicError) return reject(result);
-        if (result.status === "timeout") {
-          if (this.events.notificationTarget(target.id)?.generation !== target.generation)
-            return reject(inactive());
-          this.stats.timeouts++;
+        if (row instanceof PublicError) return reject(row);
+        if (row) {
+          try {
+            resolve(publish([row]));
+          } catch (error) {
+            reject(error);
+          }
+          return;
         }
-        resolve({
-          conversation_id: id,
-          started_at,
-          ended_at: new Date().toISOString(),
-          elapsed_ms: Math.round(performance.now() - start),
-          ...(acknowledged && { acknowledged }),
-          ...result,
-        });
+        if (this.events.notificationTarget(target.id)?.generation !== target.generation)
+          return reject(inactive());
+        this.stats.timeouts++;
+        resolve({ ...timing(), status: "timeout" });
       };
-      this.waiters.set(key, { target, due: start + duration, finish });
+      this.waiters.set(key, { target, due: start + seconds * 1000, finish });
       signal.addEventListener("abort", abort, { once: true });
     });
   }
 
-  // No wait backlog: a burst's second arrival goes straight to the native
-  // queue unless another call has actually taken its place.
+  private publish(
+    key: string,
+    target: NotificationTarget,
+    rows: Deferred[],
+    seconds: number,
+    timing: Result,
+  ) {
+    const first = rows[0]!;
+    const group = first.entry.data.groups[0]!;
+    const chat = group.chats[0]!;
+    const base = {
+      ...timing,
+      status: "event",
+      platform: group.platform,
+      target: chat.target,
+      title: chat.title,
+      chat_name: chat.name,
+      subscription_id: target.id,
+      event_id: chat.items[0]!.event_id,
+      receipt: first.token!,
+      ack_deadline: new Date().toISOString(),
+    };
+    const { count, value } = fitPrefix(
+      rows.length,
+      (n) => {
+        const items = rows.slice(0, n).map((r) => r.entry.data.groups[0]!.chats[0]!.items[0]!);
+        return { ...base, ...(n === 1 ? items[0] : {}), items, has_more: n < rows.length };
+      },
+      (r) => Buffer.byteLength(JSON.stringify(r)),
+    );
+    // Start the ACK window at handoff, after persistence and packing. New
+    // arrivals can append to rows but cannot extend this batch's deadline.
+    const now = Date.now();
+    const until = Math.min(now + seconds * 1000, target.expires - handoffMs, first.expires - handoffMs);
+    if (until <= now) throw inactive();
+    value.ack_deadline = new Date(until).toISOString();
+    const lease = { key, rows, count, until, due: performance.now() + until - now };
+    this.sessions.set(key, lease);
+    this.receipts.set(first.key, lease);
+    this.stats.leased += count;
+    return value;
+  }
+
+  private current(key: string, target: NotificationTarget) {
+    const lease = this.sessions.get(key);
+    if (!lease) return;
+    if (this.live(lease, target)) return lease;
+    this.release(this.detach(lease));
+  }
+
+  private live(lease: Lease, target: NotificationTarget) {
+    return Date.now() < Math.min(lease.until, target.expires - handoffMs) && performance.now() < lease.due;
+  }
+
+  private detach(lease: Lease) {
+    this.sessions.delete(lease.key);
+    this.receipts.delete(lease.rows[0]!.key);
+    return lease.rows;
+  }
+
+  private release(rows: Deferred[]) {
+    if (!rows.length) return;
+    for (const row of rows) this.pending.set(row.key, row);
+    this.sweep();
+  }
+
   offer(
     target: NotificationTarget,
     card: Card,
     delivery: Fallback["delivery"],
     prepare: ReturnType<typeof prepareNotification>,
   ) {
-    if (!this.waiters.size || !this.store) return false;
+    if ((!this.waiters.size && !this.sessions.size) || !this.store || this.stopping) return false;
     const id = conversationId(card.target, card.directTopicId);
-    const waiter = this.waiters.get(route(target.id, id));
-    if (!waiter || waiter.target.generation !== target.generation) return false;
-    if (performance.now() >= waiter.due) {
-      waiter.finish({ status: "timeout" });
+    const key = route(target.binding, id);
+    const waiter = this.waiters.get(key);
+    const lease = this.current(key, target);
+    if (!waiter && !lease) return false;
+    if (waiter && performance.now() >= waiter.due) {
+      waiter.finish();
       return false;
     }
-    if (this.pending.size >= capacity) {
-      waiter.finish(busy());
+    if (target.expires - handoffMs <= Date.now()) {
+      waiter?.finish(inactive());
       return false;
     }
-    const now = Date.now();
-    const until = Math.min(now + leaseMs, target.expires - handoffMs);
-    if (until <= now) {
-      waiter.finish(inactive());
-      return false;
-    }
+    let row: Deferred;
     try {
-      // Do not hold up the conversation or persist raw media references while
-      // waiting for optional enrichment. Keep the same projection on recovery.
       const data = notificationData.parse(render(card));
-      const chat = data.groups[0]!.chats[0]!;
       const token = "rcpt_" + randomBytes(32).toString("base64url");
-      const key = receiptKey(token, id, target.grant);
+      const digest = receiptKey(token, id, target.grant);
       const entry = { subscription: target.id, binding: target.binding, delivery, data };
-      const expires = this.store.hold(key, entry, now);
-      const row: Deferred = { key, entry, expires, prepare };
-      this.pending.set(key, row);
-      // If the disk write took us across a deadline or revocation, publish
-      // no receipt. The committed fallback now owns this single delivery.
-      if (
-        performance.now() >= waiter.due ||
-        Date.now() >= until ||
-        this.events.notificationTarget(target.id)?.generation !== target.generation
-      ) {
-        waiter.finish(performance.now() >= waiter.due ? { status: "timeout" } : inactive());
-        return true;
-      }
-      row.lease = { until, due: performance.now() + until - Date.now() };
-      this.stats.leased++;
-      waiter.finish({
-        status: "event",
-        platform: card.platform,
-        target: chat.target,
-        title: chat.title,
-        chat_name: chat.name,
-        subscription_id: target.id,
-        ...chat.items[0]!,
-        receipt: token,
-        ack_deadline: new Date(until).toISOString(),
-      });
-      return true;
+      const expires = this.store.hold(digest, entry, Date.now());
+      row = { key: digest, token, entry, expires, prepare };
     } catch {
-      waiter.finish(this.storageError());
+      const failure = this.storageError();
+      if (lease) this.release(this.detach(lease));
+      waiter?.finish(failure);
       return false;
     }
+    if (lease) {
+      lease.rows.push(row);
+      if (!this.live(lease, target)) this.release(this.detach(lease));
+    } else if (waiter && performance.now() < waiter.due) {
+      waiter.finish(row);
+    } else {
+      waiter?.finish();
+      this.release([row]);
+    }
+    return true;
   }
 
   private ack(id: string, token: string, grant?: string, target?: NotificationTarget) {
     const key = receiptKey(token, id, grant);
-    const row = this.pending.get(key);
-    const now = Date.now();
+    const lease = this.receipts.get(key);
+    const row = lease?.rows[0] ?? this.pending.get(key);
     if (row && target && row.entry.binding !== target.binding) return invalid("回执与当前订阅不匹配。");
-    if (row?.lease) {
+    if (lease && row) {
       const current = this.events.notificationTarget(row.entry.subscription);
       if (current?.binding !== row.entry.binding || current.grant !== grant) throw inactive();
-      if (row.lease.until > now && row.lease.due > performance.now()) {
+      if (this.live(lease, current)) {
+        let event_id;
         try {
-          const event_id = this.store!.settle(key, "acked", now);
-          this.pending.delete(key);
-          this.stats.acked++;
-          return { status: "acked", conversation_id: id, event_id };
+          event_id = this.store!.acknowledge(lease.rows, lease.count, Date.now());
         } catch {
           throw this.storageError();
         }
+        const remaining = this.detach(lease);
+        remaining.splice(0, lease.count);
+        this.stats.acked += lease.count;
+        return { result: { status: "acked", conversation_id: id, event_id }, remaining };
       }
-      // Even if the interval hasn't fired, ACK cannot win after expiration.
-      row.lease = undefined;
+      this.release(this.detach(lease));
     }
     let result;
     try {
-      result = this.store!.previous(key, now);
+      result = this.store!.previous(key, Date.now());
     } catch {
       throw this.storageError();
     }
     if (!result) return invalid("回执无效或不属于此会话及授权。");
-    return { conversation_id: id, ...result };
+    return { result: { conversation_id: id, ...result }, remaining: [] };
   }
 
   private retire(row: Deferred) {
-    row.lease = undefined;
     row.delivered = true;
     try {
       this.store!.settle(row.key, "expired", Date.now());
@@ -266,7 +346,7 @@ export class ConversationListener {
         this.storageError();
       }
     }
-    if (!this.waiters.size && !this.pending.size) return;
+    if (!this.waiters.size && !this.pending.size && !this.sessions.size) return;
     // A failed grant lookup cannot authorize a send, nor prove revocation.
     // Check each subscription just once per sweep, even during a burst.
     const targets = new Map<string, NotificationTarget | undefined | null>();
@@ -283,6 +363,13 @@ export class ConversationListener {
     for (const waiter of this.waiters.values()) {
       if (current(waiter.target.id)?.generation !== waiter.target.generation) waiter.finish(inactive());
     }
+    for (const lease of this.sessions.values()) {
+      const entry = lease.rows[0]!.entry;
+      const target = current(entry.subscription);
+      if (!force && target === null && now < lease.until) continue;
+      if (!force && target?.binding === entry.binding && this.live(lease, target)) continue;
+      for (const row of this.detach(lease)) this.pending.set(row.key, row);
+    }
     for (const row of this.pending.values()) {
       if (row.queued) continue;
       if (row.delivered) {
@@ -297,17 +384,7 @@ export class ConversationListener {
         this.retire(row);
         continue;
       }
-      // A same-grant renewal can shorten the remaining subscription TTL.
-      if (
-        !force &&
-        row.lease &&
-        now < Math.min(row.lease.until, target.expires - handoffMs) &&
-        performance.now() < row.lease.due
-      )
-        continue;
-      // Irreversible in memory. A restart likewise recovers directly into the
-      // native path. No late ACK can retract an enqueued or in-flight webhook.
-      row.lease = undefined;
+      // Once handed off, an expired ACK cannot retract a queued callback.
       const prepare = row.prepare;
       row.prepare = undefined;
       if (!this.online(data.groups[0]!.platform)) continue;
