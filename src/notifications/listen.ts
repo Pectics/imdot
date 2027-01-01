@@ -4,10 +4,9 @@ import { conversationId } from "../conversation.js";
 import { invalid, log, PublicError } from "../errors.js";
 import type { McpEvents, NotificationTarget } from "../events/service.js";
 import { notificationData } from "./event.js";
-import { fitPrefix } from "./batch.js";
+import { fitPrefix, previewTimeoutMs, type Prepare } from "./batch.js";
 import { maxWaitSeconds, parseListen } from "./listen-tools.js";
 import { ListenOutbox, receiptKey, type Fallback } from "./outbox.js";
-import { previewTimeoutMs, type prepareNotification } from "./prepare.js";
 import { render, type Card } from "./render.js";
 
 type Result = Record<string, unknown>;
@@ -22,7 +21,7 @@ type Deferred = {
   expires: number;
   token?: string;
   // Live-only enrichment is optional; recovery uses the durable projection.
-  prepare?: ReturnType<typeof prepareNotification>;
+  prepare?: Prepare;
   queued?: boolean;
 };
 
@@ -245,12 +244,7 @@ export class ConversationListener {
     this.sweep();
   }
 
-  offer(
-    target: NotificationTarget,
-    card: Card,
-    delivery: Fallback["delivery"],
-    prepare: ReturnType<typeof prepareNotification>,
-  ) {
+  offer(target: NotificationTarget, card: Card, delivery: Fallback["delivery"], prepare: Prepare) {
     if ((!this.waiters.size && !this.sessions.size) || !this.store || this.stopping) return false;
     const id = conversationId(card.target, card.directTopicId);
     const key = route(target.binding, id);
@@ -394,10 +388,10 @@ export class ConversationListener {
       row.queued = true;
       // Recheck at actual dequeue. A slow optional lookup must not consume
       // what remains of a short or recently shortened subscription.
-      const build = async (signal: AbortSignal) => {
+      const build = async (signal: AbortSignal, deadline: number) => {
         const live = prepare && this.events.notificationTarget(subscription);
         if (!live || live.expires - Date.now() <= previewTimeoutMs + handoffMs) return data;
-        return prepare(signal);
+        return prepare(signal, deadline);
       };
       const accepted = this.events.enqueueNotification(target, build, {
         ...delivery,

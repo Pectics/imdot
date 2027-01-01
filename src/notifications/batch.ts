@@ -3,9 +3,10 @@ import { webhookBodyLimit } from "../events/webhook.js";
 import { notificationName, type NotificationData } from "./event.js";
 
 export const debounceMs = 100;
+export const previewTimeoutMs = 2500;
 
 export type DeliveryId = { eventId: string; timestamp: string };
-export type Prepare = (signal: AbortSignal) => Promise<NotificationData>;
+export type Prepare = (signal: AbortSignal, deadline: number) => Promise<NotificationData>;
 export type NotificationPart = DeliveryId & {
   prepare: Prepare;
   // A fallback is settled only by a terminal HTTP result for its own part.
@@ -43,7 +44,7 @@ export function fitPrefix<T>(length: number, build: (count: number) => T, bytes:
     }
     next = high === length ? Math.min(high, next * 2) : Math.ceil((high + count) / 2);
   }
-  if (!value) throw new Error("A single notification exceeds the wire limit.");
+  if (value === undefined) throw new Error("A single notification exceeds the wire limit.");
   return { count, value };
 }
 
@@ -103,10 +104,14 @@ export function packetReader(parts: NotificationPart[]) {
   let lowerBound = 0;
   let start = 0;
   let next = 0;
+  let deadline: number | undefined;
   return async (signal: AbortSignal) => {
+    // Share the existing optional enrichment budget across this window.
+    // A slow name lookup must not add another 2.5 s for each set of items.
+    const end = (deadline ??= performance.now() + previewTimeoutMs);
     while (next < parts.length && lowerBound <= webhookBodyLimit) {
       signal.throwIfAborted();
-      const prepared = await Promise.all(parts.slice(next, next + 4).map((p) => p.prepare(signal)));
+      const prepared = await Promise.all(parts.slice(next, next + 4).map((p) => p.prepare(signal, end)));
       for (const item of prepared) {
         data.push(item);
         lowerBound += Buffer.byteLength(JSON.stringify(item.groups[0]!.chats[0]!.items[0]));

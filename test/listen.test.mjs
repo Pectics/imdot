@@ -604,20 +604,30 @@ test("a saturated queue defers a durable fallback without consuming a slot or lo
     },
   });
   await f.events.change(subscribe(), false);
-  const wait = f.invoke(listen());
+  const wait = f.invoke(listen(groupId, { ack_timeout_seconds: 200 }));
   f.emit(25);
   const hit = await wait;
-  const saved = t.mock.method(f.events, "enqueueNotification", () => false);
-  await tick(leaseMs);
+  const size = f.events.status.capacity + 4;
+  await tick(200000 - size * debounceMs - 500);
+  // Saturate the real queue using separate DM windows. Avoid advancing
+  // the HTTP deadlines until the simulated requests have started.
+  for (let i = 0; i < size; i++) {
+    f.emit(100 + i, "busy", true);
+    t.mock.timers.tick(debounceMs);
+  }
+  await settle();
+  assert.equal(f.events.status.queued, size - 4);
+  await tick(500);
   assert.equal(f.events.status.dropped, 0);
   assert.equal(f.service.status.listen.pending, 1);
   assert.equal((await f.invoke(ack(hit))).status, "expired");
-  assert.equal(delivered.length, 0);
-  saved.mock.restore();
+  assert.equal(delivered.length, 4);
   gate.resolve(ok);
+  await settle();
+  assert.equal(delivered.length, size);
   await tick(500);
   await tick(debounceMs);
-  assert.equal(delivered.length, 1);
+  assert.equal(delivered.length, size + 1);
   assert.equal(delivered.at(-1), hit.event_id);
   assert.equal(f.service.status.listen.pending, 0);
 });

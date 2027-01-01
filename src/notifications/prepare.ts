@@ -15,7 +15,6 @@ export type PreviewSources = {
   telegram?: Pick<TelegramConnection, "readPreview">;
 };
 type Job = (signal: AbortSignal) => Promise<void>;
-export const previewTimeoutMs = 2500;
 
 const groupInfo = z.object({ group_id: z.int(), group_name: z.string() });
 const userInfo = z.object({
@@ -28,10 +27,10 @@ const forwardInfo = z.object({ messages: z.unknown() });
 
 // A single deadline includes identity checks, lookups, downloads and decoding.
 // Ignore late results even when a provider does not honour cancellation.
-async function run(jobs: Job[], parent: AbortSignal) {
+async function run(jobs: Job[], parent: AbortSignal, remainingMs: number) {
   const stop = new AbortController();
   const signal = AbortSignal.any([parent, stop.signal]);
-  const deadline = setTimeout(() => stop.abort(), previewTimeoutMs);
+  const deadline = setTimeout(() => stop.abort(), remainingMs);
   const done = Promise.withResolvers<void>();
   const abort = () => done.resolve();
   signal.addEventListener("abort", abort, { once: true });
@@ -61,7 +60,7 @@ export function prepareNotification(
   sources: PreviewSources,
   stats: { rendered: number; unavailable: number },
 ) {
-  return async (signal: AbortSignal) => {
+  return async (signal: AbortSignal, deadline: number) => {
     signal.throwIfAborted();
     const card = { ...source };
     const jobs: Job[] = [];
@@ -131,7 +130,8 @@ export function prepareNotification(
         });
       }
     }
-    if (jobs.length) await run(jobs, signal);
+    const remaining = deadline - performance.now();
+    if (jobs.length && remaining > 0) await run(jobs, signal, remaining);
     signal.throwIfAborted();
     const data = notificationData.parse(render(card, images));
     const rendered = data.groups[0]!.chats[0]!.items[0]!.thumbnails?.length ?? 0;
