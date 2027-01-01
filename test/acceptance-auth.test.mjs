@@ -52,6 +52,14 @@ test("OAuth HTTP 订阅诊断区分协议错误、挑战失败、实际写盘和
   assert.equal(service.proc.exitCode, null, service.capture.stderr);
   const state = () => rpc(ctx, "status");
   await until(async () => (await state()).ready, "SnowLuma");
+  const doctor = async (exitCode) => {
+    const report = await child(t, "doctor", file, ["--events"], {
+      NODE_OPTIONS: "--import=" + new URL("./events-doctor-hook.mjs", import.meta.url).href,
+      IMDOT_FIXTURE_IPC: "1",
+    }).done;
+    assert.equal(report.code, exitCode, report.stdout + report.stderr);
+    return report.stdout + report.stderr;
+  };
 
   const subscribe = "events/subscribe";
   const unsubscribe = "events/unsubscribe";
@@ -113,6 +121,9 @@ test("OAuth HTTP 订阅诊断区分协议错误、挑战失败、实际写盘和
     reason: "challenge_failed",
   });
   assert.equal(failures.events.subscriptions, 0);
+  const failedCheck = await doctor(1);
+  assert.match(failedCheck, /HTTP 200 · JSON-RPC error · -32015.*回调 HTTP 200 · mismatch.*challenge/s);
+  assert.deepEqual((await state()).httpRequests, failures.httpRequests);
 
   hook.badChallenge = false;
   const modern = (method, params, name = params.name) =>
@@ -158,8 +169,23 @@ test("OAuth HTTP 订阅诊断区分协议错误、挑战失败、实际写盘和
   }
   assert.equal(hook.events.length, 0);
   assert.equal(hook.challenges.length, 2);
+  const cancelledCheck = await doctor(0);
+  assert.match(cancelledCheck, /challenge passed · 回调 HTTP 200 · created/);
+  assert.match(cancelledCheck, /removed.*已取消订阅/);
+  assert.match(cancelledCheck, /当前有效订阅 0/);
+  assert.deepEqual((await state()).subscriptionChanges, report.subscriptionChanges);
+  assert.equal(hook.challenges.length, 2);
+  assert.equal(hook.events.length, 0);
   assert.match(service.capture.stderr, /MCP Events · .*"effect":"created"/);
-  const diagnostic = JSON.stringify([early, failures, rejectedHeader, report, service.capture]);
+  const diagnostic = JSON.stringify([
+    early,
+    failures,
+    rejectedHeader,
+    report,
+    failedCheck,
+    cancelledCheck,
+    service.capture,
+  ]);
   for (const secret of [
     tokens.access_token,
     tokens.refresh_token,

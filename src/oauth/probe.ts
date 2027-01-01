@@ -7,6 +7,23 @@ import { readDocument } from "./document.js";
 
 export type ClientMode = "auto" | "cimd" | "provided";
 
+// fetch wraps network failures. Keep error text, addresses and certificates
+// private, including when the failing peer is a configured proxy.
+function networkHint(error: unknown) {
+  const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+  if (!(cause instanceof Error)) return;
+  const code = (cause as NodeJS.ErrnoException).code ?? "";
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN")
+    return "DNS 解析失败。检查本机系统解析、代理主机与公网 DNS。";
+  if (
+    /^(?:ERR_TLS_|ERR_SSL_|CERT_|DEPTH_ZERO_|SELF_SIGNED_|UNABLE_TO_VERIFY_|UNABLE_TO_GET_ISSUER_)/.test(code)
+  )
+    return "TLS 校验或握手失败。核对系统 DNS、站点和 HTTPS 代理的证书链、主机名与系统时间。";
+  if (code === "ECONNREFUSED") return "连接被拒绝。检查公网 HTTPS 监听端口和出站代理。";
+  if (cause.name === "TimeoutError" || code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT")
+    return "请求超时。检查防火墙、代理选路与上游响应时间。";
+}
+
 // CIMD must work even with an unreadable backup. Only expose public fields
 // of a matching registration to the exporter and the diagnostic requests.
 export function selectCustomClient(ctx: Context, mode: ClientMode) {
@@ -31,6 +48,7 @@ export async function probePublic(ctx: Context, mode: ClientMode = "auto") {
   const { randomId } = await import("./store.js");
   const resource = origin + "/mcp";
   const metadata = origin + "/.well-known/oauth-protected-resource/mcp";
+  console.log("公网 OAuth · 从本机访问公开域名。ChatGPT 的入站可达性仍需从客户端发起请求核对。");
   let stage = "公网 HTTPS 与 /mcp";
   const request = async (url: string, options: RequestInit = {}) => {
     const response = await fetch(url, {
@@ -76,7 +94,7 @@ export async function probePublic(ctx: Context, mode: ClientMode = "auto") {
           res.status +
           "）。请检查认证、Host、路径和代理响应头。",
       );
-    console.log("✓ 公网 MCP 要求 OAuth 授权");
+    console.log("✓ 公网 /mcp · 未授权请求返回 HTTP 401 和 OAuth 发现地址");
     stage = "受保护资源元数据";
     const info = OAuthProtectedResourceMetadataSchema.parse(await readDocument(await request(metadata)));
     if (info.resource !== resource || info.authorization_servers?.[0] !== origin) throw new Error();
@@ -115,7 +133,9 @@ export async function probePublic(ctx: Context, mode: ClientMode = "auto") {
         ))
     )
       throw new Error();
-    console.log("✓ 授权服务器与资源地址一致，支持 ChatGPT 客户端与 PKCE · " + (custom ? "provided" : "cimd"));
+    console.log(
+      "✓ OAuth 元数据 HTTP 200 · 授权服务器与资源地址一致，支持 PKCE · " + (custom ? "provided" : "cimd"),
+    );
     stage = custom ? "自定义 OAuth 客户端授权页" : "授权页与 ChatGPT 客户端元数据";
     const fields = new URLSearchParams({
       client_id,
@@ -156,6 +176,8 @@ export async function probePublic(ctx: Context, mode: ClientMode = "auto") {
     );
   } catch (error) {
     if (error instanceof PublicError) throw error;
+    const hint = networkHint(error);
+    if (hint) throw new PublicError(stage + " · " + hint);
     throw new PublicError(stage + "检查失败。请检查 DNS、TLS、反向代理的路由与响应头及服务出站网络。");
   }
 }

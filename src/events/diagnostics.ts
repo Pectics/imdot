@@ -113,7 +113,7 @@ export class SubscriptionDiagnostics {
       throw error;
     } finally {
       counts.pending--;
-      const { outcome, phase, status, detail } = change.challenge;
+      const { outcome, phase, route, status, detail } = change.challenge;
       const entry: Entry = {
         seq: change.seq,
         httpSeq,
@@ -122,7 +122,7 @@ export class SubscriptionDiagnostics {
         at: new Date().toISOString(),
         durationMs: Math.round(performance.now() - start),
         ...result,
-        challenge: { outcome, phase, status, detail },
+        challenge: { outcome, phase, route, status, detail },
         effect: change.effect,
         previousSubscribe: change.previousSubscribe,
       };

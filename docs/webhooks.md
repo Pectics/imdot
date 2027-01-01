@@ -29,9 +29,32 @@ OAuth 订阅只额外保存授权记录 ID。daemon 在订阅验证前后、匹�
 
 每个平台账号和通知中心各有独立的内存队列。不同订阅轮流获得发送机会，总并发上限为 8，同一回调地址最多占 4 个。退避中的任务释放并发位。待发送和退避合计上限 1024，另有最多 8 个在途请求。满载时，如果新任务所属订阅的积压明显较少，会从积压最多的订阅中丢弃一个等待项，否则丢弃新任务。两种情况均计入 `dropped` 和 `failed`。并发和重试可能改变到达顺序。
 
+## 用 doctor 定位问题
+
+保持服务运行，另开终端执行 `imdot doctor --events`。源码版用 `pnpm run doctor --events`。自定义配置加上与服务相同的 `-c /绝对路径/imdot.json`。先看标有 `✗` 的步骤，再看 `·` 后的观察范围和建议。
+
+| 命令 | 检查范围 |
+| --- | --- |
+| `imdot doctor --events --offline` | 按本机配置在内存中运行两代 MCP 发现和 `events/list`，编译每个事件的 `inputSchema`、`payloadSchema`，核对通知中心的回调主机交集 |
+| `imdot doctor --events` | 加查本机常驻进程的只读 `status`。用原有私有 socket 校验目录、权限和配置指纹。不会读取凭据文件、重连平台、轮询更新、写入订阅或发出回调 |
+| `imdot doctor --events --remote` | 再从这台机器执行[公网 OAuth 检查](chatgpt.md#检查事件订阅)，包括授权页和无效授权码拒绝。可选 `--client-mode cimd` 跳过本机自定义客户端文件。公网检查使用执行命令的代理环境 |
+| `imdot status \| imdot doctor --events --status-stdin` | 仅分析管道传入的状态 JSON（上限 512 KiB），不加载配置。升级期间若新旧版本的配置指纹不同，管道左侧用与运行服务匹配的 CLI 和配置，右侧用新版 CLI。快照反映采集时刻的状态 |
+
+命令出现明确故障、最近一次操作失败、输入无效或无法读取所需状态时返回 1。没有失败项时返回 0。尚未订阅、历史已清空或客户端侧尚待确认的项目会给出提示。退出码只适用于所检查的步骤。
+
+| 现象 | 先看哪里 |
+| --- | --- |
+| 插件里缺少事件或提示 schema invalid | 看本机目录数量、两代 `capabilities.events` 和 2020-12 编译结果。确认运行前端已部署同一版本，再从插件重新扫描 |
+| OAuth 探测通过，入站计数没有变化 | 从 ChatGPT 刷新并调用一次只读工具，按时间检查公网 DNS、TLS、代理路由、访问策略和鉴权。只有已鉴权的请求才进入计数。独立前端与 stdio 需另外查看前端记录 |
+| 有事件列表，缺少订阅入口 | 在有权访问插件的云端会话或 Dot 中明确请求监控某个事件。核对工作区的插件和事件任务权限，观察 `events/subscribe`。仅凭服务端计数无法判断某个账号的界面或权限 |
+| 订阅返回 HTTP 200 但失败 | 看 JSON-RPC 结果。若是 `-32015`，按同一次 `httpSeq` 的 `challenge` 排查。直连 `tcp` 超时先核对常驻进程的出口、`HTTPS_PROXY` 和 `NO_PROXY`。代理 `proxy_connect` 失败查 CONNECT 权限。目标 `tls` 失败时核对系统 DNS、证书链、主机名和时钟。保持地址与证书校验开启 |
+| 挑战通过，仍未收到消息 | 查是否有 `created` 或 `renewed`，再查关联的 `removed` 和当前有效订阅数。按平台核对新入站、筛选条件、通知偏好和受理数变化。2xx 只表示回调接收端受理，任务是否触发要在客户端确认 |
+
+本机检查使用当前 CLI 的 MCP 处理逻辑，不启动监听端口，也不增加在线服务的请求计数。按 [MCP 的 JSON Schema 规则](https://modelcontextprotocol.io/specification/2026-07-28/basic#json-schema-usage)，省略根 `$schema` 时默认使用 2020-12。显式指定 Draft-07 需要接收端支持该方言。诊断用 Ajv 的 2020-12 实现编译本机事件目录，不下载远程引用。10 个 QQ 事件对应 20 份 schema。客户端的可用条件和验证步骤见 [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events#test-in-chatgpt)。
+
 ## 订阅诊断
 
-在服务所在机器运行 `pnpm run status`。合并启动时，`httpRequests["events/subscribe"]` 和 `httpRequests["events/unsubscribe"]` 各自记录最近一次完成的已鉴权 HTTP 请求。`lastStatus` 是 HTTP 状态码，`lastRpc.outcome` 从实际返回的 JSON-RPC 响应读取，取值为 `success`、`error` 或 `unknown`（没有可识别的响应）。HTTP 200 仍可能有 `lastRpc.code` 和 `lastRpc.reason`。
+在服务所在机器运行 `pnpm run status`。合并启动时，`httpRequests` 分别记录 `initialize`、`server/discover`、`events/list`、`events/subscribe` 和 `events/unsubscribe` 最近一次完成的已鉴权 HTTP 请求。旧版状态可能缺少发现请求的 `lastRpc`。`lastStatus` 是 HTTP 状态码，`lastRpc.outcome` 从实际返回的 JSON-RPC 响应读取，取值为 `success`、`error` 或 `unknown`（没有可识别的响应）。HTTP 200 仍可能有 `lastRpc.code` 和 `lastRpc.reason`。
 
 `subscriptionChanges` 汇总常驻进程收到的变更，`platform` 为 `imdot` 时对应通知中心，其余为 `snowluma` 或 `telegram`。诊断适用于合并启动、独立前端和 stdio。`subscribe` 和 `unsubscribe` 分别统计进行中的 `pending`、成功的 `succeeded` 和失败的 `failed`。`recent` 按完成顺序保留最近 16 条，`at` 为完成时间，`durationMs` 为处理耗时。合并启动时用 `httpSeq` 关联同一次 HTTP 请求。SDK 在分派前拒绝请求时，只有 HTTP 记录。
 
@@ -52,7 +75,7 @@ OAuth 订阅只额外保存授权记录 ID。daemon 在订阅验证前后、匹�
 - 直连时，`tcp` 表示正在连接回调目标。
 - 通过网关时，`proxy_tcp` 表示连接代理，`proxy_tls` 表示校验 HTTPS 代理的 TLS，`proxy_connect` 表示等待 CONNECT 应答。遇到 `reason: "proxy_rejected"`，检查网关认证、IP 隧道及目标端口权限。网关超时仍记为 `timeout`。
 
-后续阶段依次为目标 TLS 握手 `tls`、发送请求并等待响应头 `request`、读取响应 `response`、核对挑战值 `challenge`。无法进一步定位的传输问题标为 `transport`。收到回调响应后可查看 `challenge.status`，以及 `detail` 中的 `http_status`、`body_too_large`、`invalid_json` 或 `mismatch`。这些字段描述服务端观察到的阶段，无法单独判定远端任务服务失败的原因。
+后续阶段依次为目标 TLS 握手 `tls`、发送请求并等待响应头 `request`、读取响应 `response`、核对挑战值 `challenge`。目标 TLS 握手失败时，`challenge.route` 可标记 `direct`（直连）或 `proxy`（已通过 CONNECT）。无法进一步定位的传输问题标为 `transport`。收到回调响应后可查看 `challenge.status`，以及 `detail` 中的 `http_status`、`body_too_large`、`invalid_json` 或 `mismatch`。这些字段描述服务端观察到的阶段，无法单独判定远端任务服务失败的原因。
 
 序号、计数和历史随常驻进程重启清零。每种操作按成功和失败分别限频，5 秒内最多向 stderr 写一条摘要。诊断仅供本机所有者查看，不随 MCP 响应返回。摘要不含订阅 ID、回调地址、授权标识、签名密钥、请求和响应正文、用户参数或原始异常。
 

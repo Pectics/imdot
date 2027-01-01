@@ -5,6 +5,7 @@ import { createServer } from "node:https";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { loadConfig } from "../dist/config.js";
+import { listenIpc } from "../dist/ipc.js";
 import { ChatGptAuth, clientId, redirect } from "../dist/oauth/server.js";
 import { probePublic } from "../dist/oauth/probe.js";
 import { child, configFile } from "./support.mjs";
@@ -72,6 +73,29 @@ test("公网检查区分未启动、发现故障和无法自动续期，不回�
     return !error.message.includes("private proxy diagnostic");
   });
   assert.equal(extra, 0);
+});
+
+test("公网探测只显示 DNS、TCP、TLS 或超时分类", async (t) => {
+  const ctx = loadConfig(configFile(t, config));
+  let code;
+  t.mock.method(globalThis, "fetch", async () => {
+    const cause = Object.assign(new Error("PRIVATE_NETWORK_OR_CERT"), { code });
+    throw new Error("PRIVATE_URL", { cause });
+  });
+  for (const [value, hint] of [
+    ["ENOTFOUND", /DNS 解析失败/],
+    ["ECONNREFUSED", /连接被拒绝/],
+    ["ERR_TLS_CERT_ALTNAME_INVALID", /TLS 校验.*证书链/],
+    ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", /TLS 校验/],
+    ["UND_ERR_CONNECT_TIMEOUT", /请求超时/],
+  ]) {
+    code = value;
+    await assert.rejects(probePublic(ctx, "cimd"), (error) => {
+      assert.match(error.message, hint);
+      assert.doesNotMatch(error.message, /PRIVATE|example.invalid/);
+      return true;
+    });
+  }
 });
 
 async function fixture(t) {
@@ -176,6 +200,9 @@ test("remote doctor uses the selected client and callback at both OAuth endpoint
     const result = await child(t, "doctor", file, ["--remote", "--client-mode", mode], env).done;
     assert.equal(result.code, 0, result.stderr + result.stdout);
     assert.ok(!(result.stdout + result.stderr).includes(backup.client_secret));
+    assert.match(result.stdout, /从本机访问公开域名.*入站可达性.*客户端/);
+    assert.match(result.stdout, /HTTP 401.*OAuth/);
+    assert.match(result.stdout, /元数据 HTTP 200/);
     assert.equal(requests.length, 2);
     assert.equal(requests[0].get("scope"), "imdot");
     for (const fields of requests.splice(0)) {
@@ -185,4 +212,25 @@ test("remote doctor uses the selected client and callback at both OAuth endpoint
     }
     assert.equal(metadata.mock.callCount(), mode === "cimd" ? 1 : 0);
   }
+  const events = configFile(t, {
+    ...config,
+    snowluma: { selfId: 23987456, url: "ws://127.0.0.1:9" },
+  });
+  const ipc = await listenIpc(loadConfig(events), async ({ method }) => {
+    assert.equal(method, "status");
+    return { ready: true, oauth: { sessions: 1, activeAccess: 1 }, events: { subscriptions: 0 } };
+  });
+  t.after(() => ipc.close());
+  const checked = await child(t, "doctor", events, ["--events", "--remote", "--client-mode", "cimd"], env)
+    .done;
+  assert.equal(checked.code, 0, checked.stderr + checked.stdout);
+  assert.match(checked.stdout, /2020-12.*20 项/);
+  assert.match(checked.stdout, /有效授权 1/);
+  assert.match(checked.stdout, /元数据 HTTP 200/);
+  assert.equal(requests.length, 2);
+  assert.equal(auth.grants.status.sessions, 0);
+  assert.doesNotMatch(
+    checked.stdout + checked.stderr,
+    /23987456|example.invalid|connector_platform_oauth_redirect/,
+  );
 });

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   notificationAccount,
+  notificationCallbackHosts,
   notificationScope,
   type Context,
   type NotificationPlatform,
@@ -33,14 +34,7 @@ function scopeFor({ config }: Context) {
       .update(JSON.stringify({ ...scope, accounts }))
       .digest("hex");
 
-  // A single callback can receive data from every selected account.
-  // An empty intersection blocks delivery, an absent list allows any public host.
-  let callbackHosts: string[] | undefined;
-  for (const platform of scope.platforms) {
-    const allowed = config[platform]?.callbackHosts?.map((host) => host.toLowerCase());
-    if (allowed) callbackHosts = callbackHosts?.filter((host) => allowed.includes(host)) ?? allowed;
-  }
-  return { notificationOwner, callbackHosts };
+  return { notificationOwner, callbackHosts: notificationCallbackHosts(config) };
 }
 
 // Conversation preferences are shared by the configured accounts and checked

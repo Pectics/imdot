@@ -238,6 +238,17 @@ export function notificationAccount(config: Config, platform: NotificationPlatfo
   return platform === "snowluma" ? config.snowluma!.selfId! : config.telegram!.botId;
 }
 
+// A notification can include every selected account. An empty intersection
+// blocks delivery, an absent list allows any public host.
+export function notificationCallbackHosts(config: Config) {
+  let hosts: string[] | undefined;
+  for (const platform of config.notifications?.platforms ?? []) {
+    const allowed = config[platform]?.callbackHosts?.map((host) => host.toLowerCase());
+    if (allowed) hosts = hosts?.filter((host) => allowed.includes(host)) ?? allowed;
+  }
+  return hosts;
+}
+
 // Pick the matching native branch for diagnostics without echoing input values,
 // arbitrary unknown keys or platform error text.
 const issueHints: Partial<Record<z.core.$ZodIssue["code"], string>> = {

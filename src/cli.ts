@@ -12,6 +12,9 @@ const help = `imdot ${version} · I'm Dot. Everywhere.
   imdot init    [--config imdot.json]  交互创建或修改配置
   imdot start                          按配置启动服务，HTTP 模式自动监听 MCP 端口
   imdot doctor  [--offline | --remote]  默认做只读连接测试，可选离线检查或公网入口检查
+  imdot doctor --events                检查本机事件目录，读取常驻进程的授权、订阅与投递诊断
+                [--offline | --remote]  仅检查本机目录，或额外从本机探测公网 OAuth 入口
+  imdot doctor --events --status-stdin  仅分析 stdin 中的 imdot status JSON
   imdot test-mail                       用 mandatory.email 发送一封测试邮件
   imdot schema                          输出本地配置的 JSON Schema
   imdot match                           从 stdin 读样例 JSON，离线试算通知规则
@@ -30,6 +33,7 @@ const help = `imdot ${version} · I'm Dot. Everywhere.
 plugin 和 doctor 可用 --client-mode auto|cimd|provided 选择 OAuth 客户端。
 auto（默认）优先使用匹配的自定义客户端，cimd 使用 ChatGPT 元数据，provided 要求已配置匹配的自定义客户端。
 doctor --offline 不读取凭据，不能与 --client-mode provided 同用。
+doctor --events 默认只读本地数据。与 --remote 同用时可指定 --client-mode。
 从源码运行时将 imdot 替换为 node dist/cli.js 。`;
 
 function stopOnSignal(stop: () => Promise<void>) {
@@ -53,6 +57,8 @@ async function main() {
       config: { type: "string", short: "c", default: "imdot.json" },
       transport: { type: "string" },
       offline: { type: "boolean" },
+      events: { type: "boolean" },
+      "status-stdin": { type: "boolean" },
       snowluma: { type: "boolean" },
       remote: { type: "boolean" },
       "client-mode": { type: "string" },
@@ -76,7 +82,9 @@ async function main() {
     positionals.length !== 1 ||
     (values.transport && command !== "mcp") ||
     (values.snowluma && command !== "catalog") ||
-    ((values.offline || values.remote) && command !== "doctor") ||
+    ((values.offline || values.remote || values.events) && command !== "doctor") ||
+    (values["status-stdin"] && (!values.events || values.offline || values.remote)) ||
+    (values.events && !values.remote && values["client-mode"] !== undefined) ||
     (values.offline && values.remote) ||
     (values["client-mode"] !== undefined && command !== "plugin" && command !== "doctor") ||
     (values.output !== undefined && command !== "plugin") ||
@@ -98,7 +106,12 @@ async function main() {
     console.log(JSON.stringify(snowLumaInventory(), null, 2));
     return;
   }
-  if (["init", "start", "daemon", "mcp", "test-mail", "doctor"].includes(command) && !values.offline)
+  if (values["status-stdin"]) return (await import("./events/doctor.js")).doctorSnapshot();
+  if (
+    ["init", "start", "daemon", "mcp", "test-mail", "doctor"].includes(command) &&
+    !values.offline &&
+    !values.events
+  )
     outbound().install();
   if (command === "init") return (await import("./wizard.js")).wizard(values.config);
   const ctx = loadConfig(values.config);
@@ -140,6 +153,11 @@ async function main() {
     case "test-mail":
       return (await import("./email.js")).testMail(ctx);
     case "doctor":
+      if (values.events) {
+        await (await import("./events/doctor.js")).doctorEvents(ctx, !!values.offline, !!values.remote);
+        if (!values.remote) return;
+        outbound().install();
+      }
       if (values.remote) return (await import("./oauth/probe.js")).probePublic(ctx, clientMode);
       return (await import("./doctor.js")).doctor(ctx, values.offline === true, clientMode);
     case "daemon":

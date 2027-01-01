@@ -53,7 +53,7 @@ pnpm run doctor --remote --client-mode cimd
 
 若需经网关访问 ChatGPT，请先配置[出站代理](deployment.md#出站代理)，让检查命令与服务使用相同环境。签名回调还要求网关允许向已校验的公网 IP 建立 CONNECT 隧道。订阅时可从[挑战诊断](webhooks.md)核对回调连接阶段。
 
-`doctor`、`doctor --remote` 和 `plugin` 共用 `--client-mode`。默认 `auto` 优先选择与当前域名匹配的本机自定义客户端。指定 `cimd` 可跳过备用凭据，指定 `provided` 则必须有匹配的客户端。离线检查不读取凭据，不能与 `provided` 同用。
+`doctor`、`doctor --remote` 和 `plugin` 共用 `--client-mode`。默认 `auto` 优先选择与当前域名匹配的本机自定义客户端。指定 `cimd` 可跳过备用凭据，指定 `provided` 则必须有匹配的客户端。离线检查不读取凭据，不能与 `provided` 同用。事件诊断只在加 `--remote` 时接受 `--client-mode`。
 
 ## 3　从 ChatGPT 发起连接
 
@@ -107,6 +107,8 @@ pnpm run doctor --remote --client-mode cimd
 授权页有效期 10 分钟，终端配对码有效期 5 分钟，重新生成会替换旧码。授权码限一次使用，有效期 60 秒。不要接受来自聊天、邮件或第三方的授权链接。
 
 ### 检查事件订阅
+
+在服务所在机器运行 [`pnpm run doctor --events`](webhooks.md#用-doctor-定位问题)。需要同时核对公网 OAuth 时可用 `pnpm run doctor --events --remote --client-mode cimd`，使用自定义客户端时换成 `provided`。本机请求元数据得到 HTTP 200、未授权访问 `/mcp` 得到 401，说明从这台机器能走通对应的发现步骤。ChatGPT 的入站路径需要从客户端发起请求，按时间核对反向代理日志和已鉴权的 HTTP 计数。
 
 按 [OpenAI 的 MCP Events 指南](https://developers.openai.com/plugins/build/mcp-events#test-in-chatgpt)刷新插件工具，在有权使用 imdot 的云端会话或 Dot 中测试。使用 `pnpm start` 合并启动时，运行 `pnpm run status`，查看 `httpRequests` 下的 `events/list`、`events/subscribe`、`events/unsubscribe`。目录可能被缓存，HTTP 200 也可能包含协议错误。
 

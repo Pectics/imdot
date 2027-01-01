@@ -4,7 +4,9 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, dirname } from "node:path";
-import { child, configFile, connect, freePort, httpFrontend, post, until } from "./support.mjs";
+import { loadConfig } from "../dist/config.js";
+import { localEventDiscovery } from "../dist/mcp.js";
+import { child, configFile, connect, freePort, headers, httpFrontend, post, until } from "./support.mjs";
 import { env, snowFixture, status } from "./snowluma.mjs";
 
 async function waitForService(t, file, command = "start") {
@@ -37,13 +39,25 @@ test("start serves authenticated HTTP, QQ and event discovery together and relea
   assert.equal((await post(port, "tools/list", {}, { headers: {} })).status, 401);
   const client = await connect(t, file, port);
   assert.equal((await client.listTools()).tools.length, 53);
-  assert.equal((await post(port, "events/list")).body.result.events.length, 10);
+  const listed = (await post(port, "events/list")).body.result.events;
+  assert.equal(listed.length, 10);
+  for (const era of ["modern", "legacy"]) {
+    const { discovery, list } = await localEventDiscovery(loadConfig(file), era);
+    assert.deepEqual(discovery.capabilities.events, {});
+    assert.deepEqual(list.events, listed);
+  }
   const { httpRequests } = await status(t, file);
   assert.equal(httpRequests["tools/list"].received, 1);
   assert.equal(httpRequests["events/list"].received, 1);
   assert.equal(httpRequests["events/list"].lastStatus, 200);
+  assert.deepEqual(httpRequests["events/list"].lastRpc, { outcome: "success" });
   assert.ok(Date.parse(httpRequests["events/list"].lastAt));
   assert.equal(httpRequests["events/subscribe"].received, 0);
+  const bad = await post(port, "events/list", {}, { headers: { ...headers, "Content-Type": "text/plain" } });
+  assert.equal(bad.status, 415);
+  const rejected = (await status(t, file)).httpRequests["events/list"];
+  assert.equal(rejected.lastRpc.outcome, "error");
+  assert.equal(rejected.lastRpc.code, bad.body.error.code);
   const call = await client.callTool({ name: "snowluma_get_status", arguments: {} });
   assert.equal(call.structuredContent.data.online, true);
 
