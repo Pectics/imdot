@@ -114,7 +114,7 @@ pnpm run doctor --remote --client-mode cimd
 
 订阅和取消分别看 `lastRpc.outcome`，用 `lastRpc.httpSeq` 在 [`subscriptionChanges.recent`](webhooks.md#订阅诊断) 中找到同一次请求。若订阅记录为 `created`，随后取消记录为 `removed` 且 `previousSubscribe` 指向该订阅的 `seq`，说明订阅已保存又被取消。若订阅返回 `error`，先看 `code`、`reason` 和 `challenge`。通过对应队列的 `subscriptions` 确认有有效订阅，再验证匹配的消息能否唤醒对话。
 
-日常提醒订阅一次 [`imdot.notification`](notifications.md)，`arguments` 传 `{}`。核对 `notifications.delivery.subscriptions` 和 `notifications.delivery.accepted`。Dot 可通过两个偏好工具管理免打扰。连续聊天时可用 [imdot_listen](listen.md) 确认上一条并等待下一条，结束时带上 `ack` 并设 `timeout_seconds: 0` 只做确认。专门任务仍使用 QQ、Telegram 细粒度事件。
+日常提醒订阅一次 [`imdot.notification`](notifications.md)，`arguments` 传 `{}`。核对 `notifications.delivery.subscriptions` 和 `notifications.delivery.accepted`。Dot 可通过两个偏好工具管理免打扰。连续聊天时可用 [imdot_listen](listen.md) 确认上一批并优先提取积压，结束时带上 `ack` 并设 `timeout_seconds: 0` 只做确认。专门任务仍使用 QQ、Telegram 细粒度事件。
 
 启用、关闭通知中心或更改来源平台、正文、媒体权限时，远程授权范围会变化。请重新配对并刷新工具，核对和续订所需的事件。旧授权下的订阅会暂停。
 
