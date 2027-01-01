@@ -37,7 +37,7 @@ node dist/cli.js doctor --events --status-stdin < test/fixtures/events-status.js
 | [QQ 扩展目录](../test/snowluma-catalog.test.mjs) | 核对 SDK 230 个动作名的集合和分类，逐项验证 MCP 输入、独立授权和未接入项。用[隔离的双前端测试](../test/snowluma-e2e.test.mjs)验证申请、防重、临时引用、流式分帧、断线与账号核验 |
 | [SnowLuma 工具](../test/native.test.mjs) | 配合[互动测试](../test/native-interactions.test.mjs)，通过 CLI 和正向 WS 核对原有 64 项工具的动作名和参数映射。覆盖乱序回执、运行时换号、断线重连、实时历史、写操作防重和错误边界 |
 | [Microsoft 邮件](../test/microsoft.test.mjs) | 使用真实 MSAL 与模拟授权服务，覆盖设备码、浏览器回调及 PKCE、缓存加密与刷新、Graph 发件与错误隔离 |
-| [自主通知](../test/notification-e2e.test.mjs) | 两代 MCP、OAuth 校验、跨平台逐条投递、静音与恢复、重启、三路同时命中及故障隔离。另有[逐条入队与容量边界](../test/notification-delivery.test.mjs)与[订阅并发、续期和重试](../test/notification-subscriptions.test.mjs)测试 |
+| [自主通知](../test/notification-e2e.test.mjs) | 两代 MCP、OAuth 校验、跨平台合并投递、静音与恢复、重启、三路同时命中及故障隔离。另有[防抖与拆包边界](../test/notification-delivery.test.mjs)与[订阅并发、续期和重试](../test/notification-subscriptions.test.mjs)测试 |
 | [聊天预览](../test/notification-cards.test.mjs) | 合并转发前四行、外层 ID、转义、[媒体下载和发件](../test/notification-media.test.mjs)、[图片和视频解码](../test/notification-thumbnail.test.mjs) |
 | [通知集成](../test/integration.test.mjs) | 模拟 SMTP 直接 TLS 和 STARTTLS、HTTPS 签名挑战、订阅刷新与恢复、失败隔离、撤销、双路命中、压力、磁盘写入失败和数据留存边界 |
 | [进程与本地通道](../test/ipc.test.mjs) | 常驻进程异常退出后恢复、同名文件保护、私有目录和符号链接检查 |

@@ -22,7 +22,7 @@
 
 | &nbsp;路&nbsp;径&nbsp; | [这条 QQ 消息](examples/qq-event.json)的去向 |
 | --- | --- |
-| **通知** | Dot 订阅一次 [`imdot.notification`](docs/notifications.md)，两个平台的消息逐条投递。这条 @ 带有直接提及和优先标记。 |
+| **通知** | Dot 订阅一次 [`imdot.notification`](docs/notifications.md)，同一回调在 100 毫秒内的消息合并投递。这条 @ 带有直接提及和优先标记。 |
 | **任务** | 只订阅含「紧急」的群消息时，任务会跳过这条。可按 [QQ](docs/reference.md#qq-消息筛选) 或 [Telegram](docs/telegram-events.md) 的原生字段筛选。 |
 | **邮件** | 如果你为读书会里的直接提及设了[强制邮件规则](docs/delivery.md)，即使 Dot 静音或取消订阅，imdot 也会尝试发信。 |
 
@@ -62,7 +62,7 @@ pnpm run setup
 - **[QQ · SnowLuma](docs/native.md)**　准备正向 WebSocket 地址、登录 QQ 号和令牌。可选消息与历史查询、[好友申请、群管理和媒体操作](docs/snowluma-actions.md)，还支持[撤回、戳一戳等 8 类通知](docs/notices.md)。
 - **[Telegram · Bot API](docs/telegram.md)**　使用 BotFather 签发的令牌。可查成员、回复话题、表态和编辑消息。**接收更新会独占长轮询**，请先确认机器人由 imdot 接管。
 
-想逐条接收消息，可在核对页选择「开启或关闭 Dot 自主通知」。所选平台的现有和新增会话默认可达。Dot 可用[会话工具](docs/notifications.md#dot-能怎么设置)设置限时免打扰，到期自动恢复。正文和图片预览默认关闭。
+想接收消息，可在核对页选择「开启或关闭 Dot 自主通知」。所选平台的现有和新增会话默认可达。Dot 可用[会话工具](docs/notifications.md#dot-能怎么设置)设置限时免打扰，到期自动恢复。正文和图片预览默认关闭。
 
 ### 2. 启动并连接客户端
 
@@ -82,7 +82,7 @@ pnpm start
 
 运行 `pnpm run status`，查看 `notifications.delivery` 下的 `subscriptions`（有效订阅）和 `accepted`（回调受理数）。是否唤醒 Dot 请在客户端确认。[查看订阅诊断](docs/webhooks.md#订阅诊断)
 
-连续聊天时，Dot 可复制通知里的 `conversation_id`，[等待下一条并单独确认](docs/listen.md)。一次最多等 90 秒，未确认时由普通通知兜底。
+连续聊天时，Dot 可复制通知里的 `conversation_id`，[优先取积压并按批确认](docs/listen.md)。一次最多等 90 秒，未确认时由普通通知兜底。
 
 ## 你的权限和数据
 
@@ -90,7 +90,7 @@ pnpm start
 
 - **限制写入范围。** 平台写入默认关闭。可按动作、QQ 群、好友或 Telegram 聊天授权。相同写入意图复用 `idempotency_key`，结果不明时先到原平台核实。消息、昵称和附件都按不可信的外部数据处理。
 - **保护私有目录。** 向导将配置写入 `imdot.json`，凭证写入 `.env`。`.imdot/` 包含订阅密钥、授权及偏好。请妥善保管这三项。远程配对默认长期有效，`pnpm run revoke` 可撤销全部远程授权。
-- **留意消息副本。** 普通队列保留在内存中，队满或强制停机可能丢失。监听命中的单条通知会临时写入私有目录以便恢复，可能含已开启的预览。[签名回调](docs/webhooks.md)的接收方和邮箱服务商可能保留副本。强制邮件支持 Microsoft、[Gmail](docs/gmail.md) 和 SMTP。
+- **留意消息副本。** 普通队列保留在内存中，队满或强制停机可能丢失。监听命中及缓冲的通知会临时写入私有目录以便恢复，可能含已开启的预览。[签名回调](docs/webhooks.md)的接收方和邮箱服务商可能保留副本。强制邮件支持 Microsoft、[Gmail](docs/gmail.md) 和 SMTP。
 
 ## 部署与参考
 

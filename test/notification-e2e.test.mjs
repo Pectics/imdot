@@ -205,7 +205,7 @@ test("OAuth over HTTP scopes notification delivery and conversation preferences"
   );
 });
 
-test("a restored notification subscription sends 54 same-chat arrivals as 54 signed requests", async (t) => {
+test("a restored notification subscription delivers every item in a signed 54-message burst", async (t) => {
   const f = await fixture(t);
   const first = await f.start();
   const { hook, id } = await f.listen();
@@ -219,46 +219,47 @@ test("a restored notification subscription sends 54 same-chat arrivals as 54 sig
   }));
   for (const { id, urgent, text } of arrivals) f.snow.send((urgent ? incoming : ordinary)(id, text));
   await until(
-    async () => (await f.status()).notifications.delivery.accepted === arrivals.length,
-    "all individual notifications",
+    async () =>
+      hook.events.reduce((n, e) => n + e.body.data.total, 0) === arrivals.length &&
+      (await f.status()).notifications.delivery.pending === 0,
+    "all notifications",
     15000,
   );
   assert.equal(hook.challenges.length, 1);
-  assert.equal(hook.events.length, 54);
-  assert.equal(new Set(hook.events.map((e) => e.body.eventId)).size, 54);
-  const received = new Map();
+  assert.ok(hook.events.length < 54);
+  assert.equal(new Set(hook.events.map((e) => e.body.eventId)).size, hook.events.length);
+  const received = [];
   for (const event of hook.events) {
     verifySigned(event, id, key(7));
     const { data } = event.body;
     assert.equal(event.body.name, name);
-    assert.equal(data.total, 1);
     assert.equal(data.folded, 0);
     assert.equal(data.groups.length, 1);
     const [g] = data.groups;
-    assert.equal(g.total, 1);
+    assert.equal(g.total, data.total);
     assert.equal(g.chats.length, 1);
-    assert.equal(g.chats[0].total, 1);
-    assert.equal(g.chats[0].items.length, 1);
-    const [item] = items(data);
-    assert.equal(data.urgent, Number(item.urgent));
+    assert.equal(g.chats[0].total, data.total);
+    assert.equal(g.chats[0].items.length, data.total);
+    assert.equal(data.urgent, items(data).filter((v) => v.urgent).length);
     assert.equal(g.chats[0].urgent, data.urgent);
-    received.set(item.message_id, { id: item.message_id, urgent: item.urgent, text: item.preview });
+    received.push(...items(data));
   }
+  assert.equal(new Set(received.map((v) => v.event_id)).size, 54);
   assert.deepEqual(
-    arrivals.map(({ id }) => received.get(id)),
+    received.map((item) => ({ id: item.message_id, urgent: item.urgent, text: item.preview })),
     arrivals,
   );
   const { notifications: n } = await f.status();
   assert.equal(n.received, 54);
   assert.equal(n.enqueued, 54);
-  assert.equal(n.delivery.attempts, 54);
+  assert.equal(n.delivery.attempts, hook.events.length);
   assert.equal(n.delivery.retries, 0);
   assert.equal(n.delivery.dropped, 0);
   assert.equal(n.delivery.pending, 0);
   assert.equal((await active.stop()).code, 0);
 });
 
-test("one restored subscription delivers QQ and Telegram updates separately across a restart", async (t) => {
+test("one restored subscription preserves both QQ and Telegram groups across a restart", async (t) => {
   const f = await fixture(t, { bot: true });
   const update = {
     update_id: 1,
@@ -278,12 +279,13 @@ test("one restored subscription delivers QQ and Telegram updates separately acro
   await until(async () => (await f.status()).incoming === 2, "two platforms");
   assert.equal((await service.stop()).code, 0);
   assert.equal(f.mail.mails.length, 0);
-  assert.equal(hook.events.length, 2);
-  const groups = hook.events.map(({ body }) => {
-    assert.equal(body.data.total, 1);
+  assert.equal(
+    hook.events.reduce((n, e) => n + e.body.data.total, 0),
+    2,
+  );
+  const groups = hook.events.flatMap(({ body }) => {
     assert.equal(body.data.folded, 0);
-    assert.equal(body.data.groups.length, 1);
-    return body.data.groups[0];
+    return body.data.groups;
   });
   assert.deepEqual(groups.map((g) => g.platform).sort(), ["snowluma", "telegram"]);
   assert.deepEqual(groups.map((g) => g.chats[0].items[0].preview).sort(), ["qq-item", "telegram-item"]);

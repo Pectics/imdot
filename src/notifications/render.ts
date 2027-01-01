@@ -5,6 +5,7 @@ import type { QQMedia } from "../snowluma/media.js";
 import type { ForwardPreview } from "../snowluma/preview.js";
 import type { NotificationData, NotificationItem } from "./event.js";
 import type { Address } from "./tools.js";
+import { envelope } from "./batch.js";
 import { excerpt, line } from "./display.js";
 
 export type Card = {
@@ -37,7 +38,7 @@ export type Card = {
 
 export type PreviewImage = { type: "image" | "video"; content: Buffer };
 
-// Keep the subscribed wire shape. Every envelope describes exactly one arrival.
+// Build one item before assembling the subscription window.
 // Project public fields explicitly so lookup IDs and signed URLs stay local.
 export function render(card: Card, images: PreviewImage[] = []): NotificationData {
   const urgent = Number(card.urgent);
@@ -79,17 +80,14 @@ export function render(card: Card, images: PreviewImage[] = []): NotificationDat
     groups: [{ platform: card.platform, total: 1, chats: [chat] }],
   };
 
-  // Reserve room for the MCP envelope. Keep the message and its ID even if
-  // optional forward previews or JPEGs would exceed the request limit.
-  let remaining = webhookBodyLimit - 1024 - Buffer.byteLength(JSON.stringify(data));
+  // Measure the actual envelope, including JSON escapes and UTF-8. Generated
+  // timestamps and delivery IDs have the same width as the item's fields.
+  const fits = () => Buffer.byteLength(envelope(card, data)) <= webhookBodyLimit;
   const forward = card.forward;
   if (forward && (forward.title || forward.count || forward.lines.length)) {
     const { title, count, lines } = forward;
-    const size = Buffer.byteLength(JSON.stringify({ forward: { title, count, lines } }));
-    if (size <= remaining) {
-      item.forward = { title, count, lines };
-      remaining -= size;
-    }
+    item.forward = { title, count, lines };
+    if (!fits()) delete item.forward;
   }
   for (const image of images) {
     if (!image) continue;
@@ -98,10 +96,10 @@ export function render(card: Card, images: PreviewImage[] = []): NotificationDat
       mime_type: "image/jpeg" as const,
       base64: image.content.toString("base64"),
     };
-    const size = Buffer.byteLength(JSON.stringify({ thumbnails: [thumbnail] }));
-    if (size <= remaining) {
-      (item.thumbnails ??= []).push(thumbnail);
-      remaining -= size;
+    (item.thumbnails ??= []).push(thumbnail);
+    if (!fits()) {
+      item.thumbnails.pop();
+      if (!item.thumbnails.length) delete item.thumbnails;
     }
   }
   return data;

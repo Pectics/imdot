@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as settle } from "node:timers/promises";
 import { loadConfig } from "../dist/config.js";
+import { debounceMs } from "../dist/notifications/batch.js";
 import { webhookBodyLimit } from "../dist/events/webhook.js";
 import { notificationTime } from "../dist/notifications/display.js";
 import { notificationData } from "../dist/notifications/event.js";
@@ -42,30 +43,42 @@ async function start(t, post) {
   return { ...f, emit };
 }
 
-test("ordinary and priority arrivals enter the webhook queue synchronously, across all conversations", async (t) => {
+test("one short hook window combines ordinary and urgent arrivals across 150 conversations", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_800_000_000_000 });
   const { emit, service, sent } = await start(t);
-  for (let i = 1; i <= 150; i++) {
-    emit(i, { groupId: group + i, urgent: i % 2 === 0 });
-    assert.equal(service.status.enqueued, i);
-    assert.equal(service.status.delivery.pending, i);
-  }
+  emit(1, { groupId: group + 1 });
+  t.mock.timers.tick(debounceMs - 1);
+  for (let i = 2; i <= 150; i++) emit(i, { groupId: group + i, urgent: i % 2 === 0 });
+  assert.equal(service.status.enqueued, 150);
+  assert.equal(service.status.delivery.pending, 1);
+  assert.equal(service.status.delivery.debouncing, 1);
   await settle();
-  assert.equal(sent.length, 150);
+  assert.equal(sent.length, 0);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(sent.length, 1);
   assert.equal(service.status.delivery.pending, 0);
-  for (const { body } of sent) {
-    const { data } = body;
-    const [item] = items(data);
-    assert.equal(data.groups[0].chats[0].target.group_id, group + item.message_id);
+  const { data } = sent[0].body;
+  assert.equal(data.total, 150);
+  assert.equal(data.urgent, 75);
+  assert.equal(data.folded, 0);
+  assert.equal(data.groups[0].chats.length, 150);
+  for (const chat of data.groups[0].chats) {
+    const [item] = chat.items;
+    assert.equal(chat.target.group_id, group + item.message_id);
     assert.equal(item.urgent, item.message_id % 2 === 0);
-    assert.equal(data.total, 1);
-    assert.equal(data.folded, 0);
+    assert.equal(chat.total, 1);
+    assert.equal(chat.urgent, Number(item.urgent));
   }
-  await service.drain(1000);
   emit(151);
-  assert.equal(service.status.received, 150);
+  await service.drain(1000);
+  assert.equal(sent.length, 2);
+  emit(152);
+  assert.equal(service.status.received, 151);
 });
 
 test("a full endpoint respects the queue bound and cancellation releases queued and active requests", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const { service, emit } = await start(
     t,
     (_id, _raw, signal) =>
@@ -75,14 +88,17 @@ test("a full endpoint respects the queue bound and cancellation releases queued 
   );
   const { events } = service;
   const limit = events.status.capacity;
-  for (let i = 1; i <= limit + 8; i++) emit(i);
+  for (let i = 1; i <= limit + 8; i++) {
+    emit(i);
+    t.mock.timers.tick(debounceMs);
+  }
   await settle();
   const s = events.status;
   assert.equal(s.queued, limit);
   assert.equal(s.inFlight, 4);
   assert.equal(s.dropped, 4);
   assert.equal(s.lastFailure.reason, "queue_full");
-  assert.equal(service.status.enqueued, limit + 4);
+  assert.equal(service.status.enqueued, limit + 8);
   await events.change(cancel(), true);
   assert.equal(events.status.cancelled, limit);
   assert.equal(events.status.aborted, 4);
@@ -98,7 +114,7 @@ test("a 429 retries the same event while a later message is delivered independen
   emit(1);
   await until(() => service.status.delivery.waiting === 1, "rate limit retry");
   emit(2);
-  await settle();
+  await until(() => service.status.delivery.accepted === 1, "second window");
   assert.equal(service.status.delivery.accepted, 1);
   await service.drain(4000);
   assert.equal(calls.length, 3);
@@ -169,4 +185,70 @@ test("the 256 KiB limit preserves IDs and text while fitting optional images", (
   assert.equal(item.preview, wide);
   assert.equal(item.thumbnails.length, 1);
   assert.equal(item.forward.count, 17);
+});
+
+test("only the final UTF-8 envelope splits a burst, including supplementary characters and JSON escaping", async (t) => {
+  const text = '🐳"\\漢'.repeat(15);
+  const { emit, service, sent } = await start(t);
+  const count = 1600;
+  for (let i = 0; i < count; i++) emit(i + 1, { text });
+  await service.drain(10000);
+  const all = sent.flatMap((r) => items(r.body.data));
+  assert.equal(all.length, count);
+  assert.equal(new Set(all.map((v) => v.event_id)).size, count);
+  assert.deepEqual(
+    all.map((v) => v.message_id),
+    Array.from({ length: count }, (_, i) => i + 1),
+  );
+  assert.ok(sent.length >= 2);
+  assert.ok(items(sent[0].body.data).length > 128);
+  assert.equal(new Set(sent.map((r) => r.id)).size, sent.length);
+  for (const [i, r] of sent.entries()) {
+    const { data } = r.body;
+    assert.ok(Buffer.byteLength(r.raw) <= webhookBodyLimit);
+    assert.equal(data.folded, 0);
+    assert.equal(data.total, items(data).length);
+    if (!sent[i + 1]) continue;
+    const next = structuredClone(r.body);
+    next.data.total++;
+    next.data.summary = next.data.total + " 条通知";
+    const group = next.data.groups[0];
+    group.total++;
+    group.chats[0].total++;
+    group.chats[0].items.push(items(sent[i + 1].body.data)[0]);
+    assert.ok(Buffer.byteLength(JSON.stringify(next)) > webhookBodyLimit);
+  }
+});
+
+test("a split POST has independent retry state, keeps its ID and never replays a successful prefix", async (t) => {
+  const attempts = [];
+  const { service, emit } = await start(t, async (id, raw) => {
+    attempts.push({ id, raw });
+    return { status: attempts.length === 2 ? 503 : 202, body: "" };
+  });
+  for (let n = 1; n <= 240; n++) emit(n, { text: "一" + "\u20dd".repeat(511) });
+  await service.drain(5000);
+  assert.equal(attempts.length, 3);
+  assert.equal(service.status.delivery.accepted, 2);
+  assert.equal(service.status.delivery.retries, 1);
+  assert.notEqual(attempts[0].id, attempts[1].id);
+  assert.deepEqual(attempts[1], attempts[2]);
+  assert.deepEqual(
+    attempts.slice(0, 2).flatMap((a) => items(JSON.parse(a.raw).data).map((item) => item.message_id)),
+    Array.from({ length: 240 }, (_, i) => i + 1),
+  );
+});
+
+test("a cancelled or replaced subscription cannot inherit a pending window", async (t) => {
+  const { service, emit, sent } = await start(t);
+  emit(10);
+  await service.events.change(cancel(), true);
+  assert.equal(service.status.delivery.pending, 0);
+  await service.events.change(subscribe(), false);
+  emit(11);
+  await service.drain(2000);
+  assert.deepEqual(
+    sent.flatMap((r) => items(r.body.data).map((i) => i.message_id)),
+    [11],
+  );
 });

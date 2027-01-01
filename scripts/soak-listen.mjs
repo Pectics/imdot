@@ -1,5 +1,4 @@
-// Isolated CLI/HTTP exercise with synthetic IM, TLS and private SQLite files.
-// No production address, account, subscription or config can be supplied.
+// Synthetic WS, MCP, signed TLS and SQLite. Never reads a live configuration.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fixture } from "../test/notification-server.mjs";
@@ -9,84 +8,103 @@ import { group, incoming } from "../test/snowluma.mjs";
 import { verifySigned, key } from "../test/notifications.mjs";
 
 test(
-  "16 concurrent HTTP listens per wave, mixed ACK, immediate bursts, forced restart",
-  { timeout: 60000 },
+  "16 concurrent chats, ACK and resume or exit, forced restart with 168 unconfirmed items",
+  { timeout: 90000 },
   async (t) => {
     const f = await fixture(t);
     const first = await f.start();
     const { hook, id } = await f.listen();
-    const routes = Array.from({ length: 16 }, (_, index) => "snowluma:group:" + (group + index));
+    const routes = Array.from({ length: 16 }, (_, i) => "snowluma:group:" + (group + i));
     const listen = async (args) => {
       const { body } = await post(f.port, "tools/call", { name: "imdot_listen", arguments: args });
       assert.ok(!body.result.isError);
       return body.result.structuredContent;
     };
-    const all = new Set(),
-      outstanding = new Map(),
-      expectedNative = new Set();
+    const callbackItems = () => hook.events.flatMap((e) => items(e.body.data));
+    const native = [],
+      recovered = [],
+      acked = [];
+    const outstanding = new Map();
+    let serial = 0;
     for (let wave = 0; wave < 8; wave++) {
       const waits = routes.map((conversation_id) => listen({ conversation_id }));
+      await until(async () => (await f.status()).notifications.listen.waiting === 16, "registered", 10000);
+      const bursts = routes.map((_, i) => {
+        const messages = [];
+        const count = wave === 7 && i < 8 ? 21 : 3;
+        for (let j = 0; j < count; j++) {
+          const n = --serial;
+          messages.push(n);
+          f.snow.send({ ...incoming(n, "bulk" + n), group_id: group + i });
+        }
+        return messages;
+      });
+      const hits = await Promise.all(waits);
       await until(
-        async () => (await f.status()).notifications.listen.waiting === 16,
-        "all listeners registered",
-        10000,
+        async () => (await f.status()).notifications.listen.buffered === bursts.flat().length - 16,
+        "buffered",
+        20000,
       );
-      for (let i = 0; i < 16; i++) {
-        const msg = -(wave * 32 + i * 2 + 1);
-        const emit = (n) => f.snow.send({ ...incoming(n, "bulk" + n), group_id: group + i });
-        emit(msg);
-        emit(msg - 1);
-        expectedNative.add(msg - 1);
-      }
-      const events = await Promise.all(waits);
       await Promise.all(
-        events.map(async (hit, i) => {
-          assert.equal(hit.conversation_id, routes[i]);
-          assert.equal(hit.message_id, -(wave * 32 + i * 2 + 1));
-          assert.ok(!all.has(hit.event_id));
-          all.add(hit.event_id);
-          if (i === wave) {
-            outstanding.set(hit.event_id, hit.message_id);
+        hits.map(async (hit, i) => {
+          const conversation_id = routes[i];
+          assert.equal(hit.conversation_id, conversation_id);
+          const [first, ...tail] = bursts[i];
+          assert.deepEqual(
+            hit.items.map((v) => v.message_id),
+            [first],
+          );
+          if (wave === 7 && i < 8) {
+            outstanding.set(first, hit.event_id);
+            recovered.push(first, ...tail);
             return;
           }
-          const { conversation_id, receipt } = hit;
-          const confirmation = await listen({ conversation_id, ack: receipt, timeout_seconds: 0 });
-          assert.equal(confirmation.status, "acked");
-          assert.equal(confirmation.event_id, hit.event_id);
+          acked.push(first);
+          if (i % 2 === 0) {
+            const next = await listen({ conversation_id, ack: hit.receipt });
+            assert.equal(next.acknowledged.event_id, hit.event_id);
+            assert.deepEqual(
+              next.items.map((v) => v.message_id),
+              tail,
+            );
+            acked.push(...tail);
+            hit = next;
+          } else native.push(...tail);
+          const result = await listen({ conversation_id, ack: hit.receipt, timeout_seconds: 0 });
+          assert.equal(result.status, "acked");
+          assert.equal(result.event_id, hit.event_id);
         }),
       );
     }
     await until(
-      async () => (await f.status()).notifications.delivery.accepted === 128,
-      "unleased burst delivery",
+      async () =>
+        callbackItems().length === native.length && !(await f.status()).notifications.delivery.pending,
+      "exit tails",
       10000,
     );
-    const status = (await f.status()).notifications.listen;
-    assert.equal(status.held, 8);
-    assert.equal(status.acked, 120);
-    assert.deepEqual(new Set(hook.events.map((r) => items(r.body.data)[0].message_id)), expectedNative);
-    // The fixture owns this child process and its private temporary directory.
+    const before = (await f.status()).notifications.listen;
+    assert.equal(before.held, 8);
+    assert.equal(before.buffered, 160);
+    assert.equal(before.acked, acked.length);
+    assert.deepEqual(new Set(callbackItems().map((v) => v.message_id)), new Set(native));
+    // The fixture owns this child process and its temporary data directory.
     assert.ok(first.proc.kill("SIGKILL"));
     await first.done;
     const second = await f.start();
-    await until(
-      async () => (await f.status()).notifications.listen.pending === 0,
-      "recover pending leases",
-      10000,
+    await until(async () => !(await f.status()).notifications.listen.pending, "recover", 15000);
+    const after = (await f.status()).notifications.listen;
+    assert.equal(after.recovered, recovered.length);
+    const restored = callbackItems().slice(native.length);
+    assert.deepEqual(
+      restored.map((v) => v.message_id),
+      recovered,
     );
-    const actual = new Map(
-      hook.events.slice(128).map((r) => [r.body.eventId, items(r.body.data)[0].message_id]),
-    );
-    assert.deepEqual(actual, outstanding);
-    assert.equal(hook.events.length, 136);
+    for (const row of restored)
+      if (outstanding.has(row.message_id)) assert.equal(row.event_id, outstanding.get(row.message_id));
+    assert.equal(new Set(callbackItems().map((v) => v.event_id)).size, native.length + recovered.length);
+    assert.equal(new Set([...acked, ...callbackItems().map((v) => v.message_id)]).size, -serial);
     for (const r of hook.events) verifySigned(r, id, key(7));
-    t.diagnostic(
-      JSON.stringify({
-        before: status,
-        after: (await f.status()).notifications.listen,
-        webhooks: hook.events.length,
-      }),
-    );
     assert.equal((await second.stop()).code, 0);
+    t.diagnostic(JSON.stringify({ arrivals: -serial, before, after, webhooks: hook.events.length }));
   },
 );

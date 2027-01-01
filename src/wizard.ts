@@ -297,7 +297,7 @@ async function firstSetup(q: Questions, draft: Draft) {
 }
 
 const notificationScope =
-  "  Dot 订阅 imdot.notification 接收单条通知。免打扰仅影响通知中心，强制邮件和平台事件独立投递。";
+  "  Dot 订阅 imdot.notification 接收会话通知。免打扰仅影响通知中心，强制邮件和平台事件独立投递。";
 
 function mailPrivacy(email: EmailConfig) {
   const preview = email.includeText ? "已开启 · 邮件含聊天内容片段" : "关闭 · 邮件仍含来源、时间等信息";
